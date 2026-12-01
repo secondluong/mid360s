@@ -80,6 +80,10 @@ RUN if [ "${GIT_SSL_NO_VERIFY}" = "1" ]; then git config --global http.sslVerify
     && test -d livox_ros_driver2/.git \
     && cp -f livox_ros_driver2/package_ROS1.xml livox_ros_driver2/package.xml
 
+COPY scripts/patch-livox-driver.py /tmp/patch-livox-driver.py
+RUN python3 /tmp/patch-livox-driver.py ${CATKIN_WS}/src/livox_ros_driver2 \
+    && rm -f /tmp/patch-livox-driver.py
+
 # Point-LIO: empty POINT_LIO_REF = repo default branch.
 RUN if [ "${GIT_SSL_NO_VERIFY}" = "1" ]; then git config --global http.sslVerify false; fi \
     && if [ -n "${POINT_LIO_REF}" ]; then \

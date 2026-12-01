@@ -29,8 +29,11 @@
         name="livox_lidar_publisher2" respawn="true" output="screen"/>
 
   <!-- Launch params follow Point-LIO mapping_avia / Mid-360 practice. -->
+  <!-- RK3588: cpu0-3 are A55, cpu4-7 A76. On an A55 Point-LIO falls behind
+       while walking and diverges. -->
   <node pkg="point_lio" type="pointlio_mapping"
-        name="laserMapping" output="screen" respawn="true" respawn_delay="2">
+        name="laserMapping" output="screen" respawn="true" respawn_delay="2"
+        launch-prefix="taskset -c $(optenv LIO_CPUS 4-7)">
     <rosparam command="load" file="$(arg pointlio_config)"/>
 
     <param name="use_imu_as_input" type="bool" value="0"/>

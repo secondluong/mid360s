@@ -42,9 +42,9 @@
   scene.add(points);
 
   // LineBasicMaterial.linewidth is ignored on most WebGL, so the path is a ribbon.
-  const TRAJ_HALF_W_MIN = 0.025;
+  const TRAJ_HALF_W_MIN = 0.05;
   const trajMat = new THREE.MeshBasicMaterial({
-    color: 0xe53935,
+    color: 0xff0000,
     side: THREE.DoubleSide,
     depthTest: false,
   });
@@ -479,6 +479,8 @@
   let needFit = true;
   let paused = false;
   let viewDirty = true;
+  let horizZ = NaN;
+  let floorsAt = 0;
 
   const ui = {
     cloud: true,
@@ -553,7 +555,63 @@
     return [lo, hi];
   }
 
-  function detectFloors(pos, specifiedH) {
+  // Heights where the carried device spent its time are the storeys; stairs
+  // only pass through. Weighted by path length since points are 2 cm apart.
+  function walkLevels(traj) {
+    const n = traj.length / 3;
+    if (n < 10) return [];
+    let zmin = Infinity;
+    let zmax = -Infinity;
+    for (let i = 2; i < traj.length; i += 3) {
+      if (traj[i] < zmin) zmin = traj[i];
+      if (traj[i] > zmax) zmax = traj[i];
+    }
+    const bin = 0.25;
+    const nb = Math.ceil((zmax - zmin) / bin) + 1;
+    const hist = new Array(nb).fill(0);
+    for (let i = 2; i < traj.length; i += 3) hist[Math.floor((traj[i] - zmin) / bin)] += 1;
+    const top = Math.max(...hist);
+    const peaks = [];
+    for (let i = 0; i < nb; i++) {
+      const l = i > 0 ? hist[i - 1] : -1;
+      const r = i < nb - 1 ? hist[i + 1] : -1;
+      if (hist[i] >= l && hist[i] >= r && hist[i] >= Math.max(5, top * 0.1)) {
+        peaks.push({ z: zmin + (i + 0.5) * bin, c: hist[i] });
+      }
+    }
+    peaks.sort((a, b) => b.c - a.c);
+    const levels = [];
+    for (const p of peaks) {
+      if (levels.every((z) => Math.abs(z - p.z) >= 2.0)) levels.push(p.z);
+    }
+    return levels.map((lv) => {
+      let s = 0;
+      let k = 0;
+      for (let i = 2; i < traj.length; i += 3) {
+        if (Math.abs(traj[i] - lv) < 0.4) { s += traj[i]; k += 1; }
+      }
+      return k ? s / k : lv;
+    }).sort((a, b) => a - b);
+  }
+
+  // The floor under a walking level is the densest horizontal layer of
+  // points 0.3–2.2 m below the device.
+  function groundBelow(pos, level) {
+    const lo = level - 2.2;
+    const hi = level - 0.3;
+    const bin = 0.08;
+    const hist = new Array(Math.ceil((hi - lo) / bin)).fill(0);
+    const step = Math.max(1, Math.floor(pos.length / 3 / 300000)) * 3;
+    for (let i = 2; i < pos.length; i += step) {
+      const z = pos[i];
+      if (z >= lo && z < hi) hist[Math.floor((z - lo) / bin)] += 1;
+    }
+    let best = -1;
+    for (let i = 0; i < hist.length; i++) if (best < 0 || hist[i] > hist[best]) best = i;
+    return best >= 0 && hist[best] > 30 ? lo + (best + 0.5) * bin : null;
+  }
+
+  function detectFloors(pos, specifiedH, traj) {
     const zs = [];
     for (let i = 2; i < pos.length; i += 3) zs.push(pos[i]);
     if (!zs.length) return [];
@@ -563,12 +621,24 @@
       if (z < zmin) zmin = z;
       if (z > zmax) zmax = z;
     }
+    traj = traj || new Float32Array(0);
+    let levels = walkLevels(traj);
+    if (!levels.length && traj.length >= 3) levels = [traj[traj.length - 1]];
+    // The device rides at the same height above every floor. Measure it on the
+    // lowest level, where no ceiling of a storey below can be mistaken for it.
+    const g0 = levels.length ? groundBelow(pos, levels[0]) : null;
+    const carry = g0 != null ? levels[0] - g0 : 1.3;
+    const grounds = levels.map((lv) => lv - carry);
     if (specifiedH && specifiedH > 1.2) {
+      // Anchor the grid on a real floor, not on the lowest stray point.
+      const anchor = grounds.length ? grounds[0] : zmin;
       const out = [];
-      const top = zmax + 0.05;
-      for (let z = zmin; z < top; z += specifiedH) out.push(z);
+      let z = anchor;
+      while (z - specifiedH > zmin - 0.3) z -= specifiedH;
+      for (; z < zmax + 0.05; z += specifiedH) out.push(z);
       return out;
     }
+    if (grounds.length) return grounds;
     const bin = 0.12;
     const n = Math.max(1, Math.ceil((zmax - zmin) / bin) + 1);
     const hist = new Array(n).fill(0);
@@ -617,6 +687,7 @@
     }
     if (ui.horiz) {
       const mid = pose[2];
+      horizZ = mid;
       const b = ui.horizBand;
       const hLo = mid - b;
       const hHi = mid + b;
@@ -624,13 +695,17 @@
       hi = Math.min(hi, hHi);
     }
     if (!isFinite(lo) && !isFinite(hi)) return src;
-    const kept = [];
+    const kept = new Float32Array(src.length);
+    let k = 0;
     for (let i = 0; i < src.length; i += 3) {
       const z = src[i + 2];
       if (z < lo || z > hi) continue;
-      kept.push(src[i], src[i + 1], z);
+      kept[k] = src[i];
+      kept[k + 1] = src[i + 1];
+      kept[k + 2] = z;
+      k += 3;
     }
-    return new Float32Array(kept);
+    return kept.slice(0, k);
   }
 
   function livePoints() {
@@ -663,7 +738,7 @@
   }
 
   function trajHalfW() {
-    return Math.max(TRAJ_HALF_W_MIN, Math.min(0.18, (orbit.r || 12) * 0.0032));
+    return Math.max(TRAJ_HALF_W_MIN, Math.min(0.36, (orbit.r || 12) * 0.0064));
   }
 
   function trajWithTip(pos) {
@@ -974,10 +1049,10 @@
 
   function refreshFloors(force) {
     const h = ui.floorMode === "manual" ? ui.floorH : 0;
-    const found = detectFloors(persistPos, h);
+    const found = detectFloors(persistPos, h, trajPos);
     if (!force && found.length === ui.floors.length &&
         found.every((z, i) => Math.abs(z - (ui.floors[i] || 0)) < 0.15)) {
-      return;
+      return false;
     }
     ui.floors = found;
     floorMenu.innerHTML = "";
@@ -1004,6 +1079,7 @@
     if (ui.floor >= found.length) ui.floor = -1;
     floorBtn.textContent = ui.floor < 0 ? "楼层 全部" : `楼层 F${ui.floor + 1}`;
     refreshFloorHint();
+    return true;
   }
 
   function refreshFloorHint() {
@@ -1065,7 +1141,7 @@
       onDevicePose(msg.p, msg.q);
       elReady.className = "pill on";
       elReady.textContent = "里程计就绪";
-      if (ui.horiz) viewDirty = true;
+      if (ui.horiz && Math.abs(msg.p[2] - horizZ) > 0.05) viewDirty = true;
     }
   }
 
@@ -1264,6 +1340,11 @@
 
   function tick() {
     resize();
+    const now = performance.now();
+    if (now - floorsAt > 3000) {
+      floorsAt = now;
+      if (refreshFloors(false) && ui.section && ui.floor >= 0) viewDirty = true;
+    }
     if (viewDirty) applyView();
     if (needFit && persistPos.length > 90) {
       applyView();

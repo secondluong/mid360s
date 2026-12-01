@@ -42,6 +42,8 @@ MYVIEW_VIA="${MYVIEW_VIA:-wifi-first}"
 export MYVIEW_VIA SCRIPTS_DIR
 DRIVER_NODE="${DRIVER_NODE:-/livox_lidar_publisher2}"
 LIO_NODE="${LIO_NODE:-/laserMapping}"
+# Viewer and relay stay on the A55 cores; Point-LIO gets the A76s (LIO_CPUS).
+AUX_CPUS="${AUX_CPUS:-0-3}"
 
 LIDAR_WAIT_TIMEOUT_S="${LIDAR_WAIT_TIMEOUT_S:-0}"
 LAN_WAIT_TIMEOUT_S="${LAN_WAIT_TIMEOUT_S:-30}"
@@ -154,6 +156,7 @@ ROSCORE_PID=""
 LAUNCH_PID=""
 WATCHDOG_PID=""
 MEM_GUARD_PID=""
+LIO_GUARD_PID=""
 _LAST_ROUTE_FIX=0
 CONTAINER_START=$(date +%s)
 CONCURRENT_BOOT=0
@@ -474,7 +477,7 @@ start_relay() {
   local MYVIEW_HOST="" MYVIEW_PORT="" MYVIEW_ENABLED="" MYVIEW_SERVER_URL="" LIDAR_IP=""
   eval "$(python3 "${SCRIPTS_DIR}/myview_settings.py" shell 2>/dev/null || true)"
   echo "[relay-sup] starting relay → MyView ${MYVIEW_SERVER_URL}"
-  (cd "${RELAY_DIR}" && exec python3 relay.py) &
+  (cd "${RELAY_DIR}" && exec taskset -c "${AUX_CPUS}" python3 relay.py) &
   RELAY_PID=$!
 }
 
@@ -539,7 +542,7 @@ start_local_viewer() {
   fi
   echo "[entrypoint] starting on-board viewer http://0.0.0.0:${LOCAL_VIEWER_PORT:-8080}/"
   cd "${VIEWER_DIR}"
-  python3 server.py &
+  taskset -c "${AUX_CPUS}" python3 server.py &
   VIEWER_PID=$!
 }
 
@@ -562,6 +565,18 @@ pointlio_mem_guard() {
     fi
     sleep 5
   done
+}
+
+# Images built before patch-livox-driver.py existed stamp with the wall clock;
+# the T6 steps that clock at boot (no RTC battery) and Point-LIO diverges.
+ensure_driver_patched() {
+  local src="${CATKIN_WS:-/opt/catkin_ws}/src/livox_ros_driver2"
+  [ -d "${src}" ] || return 0
+  grep -q MONOTONIC_STAMPS "${src}/src/comm/pub_handler.cpp" && return 0
+  echo "[entrypoint] patching livox_ros_driver2 for monotonic timestamps…"
+  python3 "${SCRIPTS_DIR}/patch-livox-driver.py" "${src}" \
+    && (cd "${CATKIN_WS:-/opt/catkin_ws}" && catkin build --no-deps livox_ros_driver2 >/dev/null 2>&1) \
+    || echo "[entrypoint] WARN: livox driver patch/build failed — stamps follow the wall clock"
 }
 
 signal_recalibrate() {
@@ -618,6 +633,9 @@ cleanup() {
   if [ -n "${MEM_GUARD_PID}" ] && kill -0 "${MEM_GUARD_PID}" 2>/dev/null; then
     kill -TERM "${MEM_GUARD_PID}" 2>/dev/null || true
   fi
+  if [ -n "${LIO_GUARD_PID}" ] && kill -0 "${LIO_GUARD_PID}" 2>/dev/null; then
+    kill -TERM "${LIO_GUARD_PID}" 2>/dev/null || true
+  fi
   if [ -n "${LINK_MON_PID}" ] && kill -0 "${LINK_MON_PID}" 2>/dev/null; then
     kill -TERM "${LINK_MON_PID}" 2>/dev/null || true
   fi
@@ -666,11 +684,14 @@ wait_for_lidar
 # ── 5. Re-verify route, then start roslaunch ────────────────────────
 wait_for_lidar_route
 apply_routes true
+ensure_driver_patched
 echo "[entrypoint] starting roslaunch ${LAUNCH_FILE}"
 roslaunch --screen "${LAUNCH_FILE}" &
 LAUNCH_PID=$!
 
 wait_for_roscore || cleanup
+python3 "${SCRIPTS_DIR}/lio_watchdog.py" &
+LIO_GUARD_PID=$!
 
 # ── 6. First sensor window + settle ─────────────────────────────────
 wait_for_topic "${IMU_TOPIC}" "IMU" || cleanup
