@@ -10,12 +10,14 @@ import collections
 import math
 import os
 import subprocess
+import threading
 import time
 
 import rospy
 from nav_msgs.msg import Odometry
 
-ODOM_TOPIC = os.environ.get("RELAY_ODOM_TOPIC", "/pointlio/odom")
+# Point-LIO's own output: map_frame.py holds and reshapes what the relay sees.
+ODOM_TOPIC = os.environ.get("LIO_ODOM_OUT") or os.environ.get("RELAY_ODOM_TOPIC", "/pointlio/odom")
 LIO_NODE = os.environ.get("LIO_NODE", "/laserMapping")
 MAX_SPEED = float(os.environ.get("LIO_MAX_SPEED_MPS", "10"))
 DIVERGE_S = int(os.environ.get("LIO_DIVERGE_S", "3"))
@@ -23,20 +25,26 @@ MAX_RANGE = float(os.environ.get("LIO_MAX_RANGE_M", "5000"))
 COOLDOWN_S = float(os.environ.get("LIO_RESTART_COOLDOWN_S", "30"))
 
 samples = collections.deque()
+lock = threading.Lock()
 
 
 def on_odom(msg):
     p = msg.pose.pose.position
-    samples.append((time.monotonic(), p.x, p.y, p.z))
-    while samples and samples[0][0] < samples[-1][0] - 2.0:
-        samples.popleft()
+    with lock:
+        samples.append((time.monotonic(), p.x, p.y, p.z))
+        while samples and samples[0][0] < samples[-1][0] - 2.0:
+            samples.popleft()
 
 
 def speed_and_range():
-    if len(samples) < 2:
+    # Under the lock: iterating while on_odom appended ended the watchdog
+    # ("deque mutated during iteration"), and nothing restarts it.
+    with lock:
+        recent = list(samples)
+    if len(recent) < 2:
         return None, None
-    now, *pos = samples[-1]
-    old = next((s for s in samples if s[0] >= now - 1.0), samples[0])
+    now, *pos = recent[-1]
+    old = next((s for s in recent if s[0] >= now - 1.0), recent[0])
     dt = now - old[0]
     if dt < 0.5:
         return None, None
@@ -46,7 +54,8 @@ def speed_and_range():
 def restart(reason):
     rospy.logwarn(f"[lio-watchdog] Point-LIO diverged ({reason}) — restarting {LIO_NODE}")
     subprocess.run(["rosnode", "kill", LIO_NODE], capture_output=True, timeout=15)
-    samples.clear()
+    with lock:
+        samples.clear()
 
 
 def main():

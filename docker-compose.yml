@@ -35,6 +35,10 @@ services:
       - ./data/offline-buffer:/var/lib/myview-relay/offline-buffer
       # MyView settings from the :8080 page, chosen uplink, relay status.
       - ./data/settings:/var/lib/myview-relay/settings
+      # What the lift detector was fed (ELEVATOR_LOG_DIR), for scripts/replay_ride.py.
+      - ./data/elevator-log:/var/lib/myview-relay/elevator-log
+      # Raw lidar + IMU of a walk (LIDAR_BAG_DIR), for scripts/replay-walk.sh.
+      - ./data/bags:/var/lib/myview-relay/bags
       - ./data/gift:/opt/myview-relay/data/gift:ro
       - ./data/fireman:/opt/myview-relay/data/fireman:ro
     env_file:

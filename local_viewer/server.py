@@ -56,6 +56,10 @@ ODOM_TOPIC = env("RELAY_ODOM_TOPIC", "/pointlio/odom")
 BIND = env("LOCAL_VIEWER_BIND", "0.0.0.0")
 PORT = int(env("LOCAL_VIEWER_PORT", "8080"))
 VOXEL = float(env("LOCAL_VIEWER_VOXEL", "0.05"))
+# One point per cell of this size is taken from each scan (m, 0 = all of it).
+# Point-LIO localizes on a finer grid (LIO_FILTER_SURF_M) than the page needs,
+# and a scan that dense took this process four times as long as there is.
+CLOUD_VOXEL = float(env("CLOUD_OUT_VOXEL_M", "0.4"))
 MAX_POINTS = int(env("LOCAL_VIEWER_MAX_POINTS", "400000"))
 POSE_HZ = float(env("LOCAL_VIEWER_POSE_HZ", "20"))
 DELTA_HZ = float(env("LOCAL_VIEWER_DELTA_HZ", "8"))
@@ -109,6 +113,7 @@ class Hub:
         self.pose = None  # dict
         self.ready = False
         self._last_odom_seq: Optional[int] = None
+        self._odom_frame: Optional[str] = None
         self._last_odom_at: Optional[float] = None
         self._raw_pose = None
         self._rebase: Optional[Rebase] = None
@@ -297,8 +302,27 @@ class Hub:
         self.map.discard_points(pts)
 
 
+def cloud_xyz(msg) -> np.ndarray:
+    """x, y, z of a PointCloud2 as an (n, 3) float32 array, NaN points left out."""
+    off = {f.name: f.offset for f in msg.fields}
+    f4 = ">f4" if msg.is_bigendian else "<f4"
+    dtype = np.dtype({"names": ["x", "y", "z"], "formats": [f4] * 3,
+                      "offsets": [off["x"], off["y"], off["z"]], "itemsize": msg.point_step})
+    pts = np.frombuffer(msg.data, dtype=dtype, count=msg.width * msg.height)
+    xyz = np.stack([pts["x"], pts["y"], pts["z"]], axis=1).astype(np.float32)
+    return xyz[np.isfinite(xyz).all(axis=1)]
+
+
+def thin_cloud(xyz: np.ndarray, voxel: float) -> np.ndarray:
+    """The first point in each voxel-sized cell, in the order they came."""
+    if voxel <= 0 or len(xyz) < 2:
+        return xyz
+    k = np.floor(xyz / voxel).astype(np.int64) + (1 << 20)   # cells ±1M each way, one integer per cell
+    _, first = np.unique((k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2], return_index=True)
+    return xyz[np.sort(first)]
+
+
 def attach_ros(hub: Hub) -> None:
-    import sensor_msgs.point_cloud2 as pc2
     import rospy
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import PointCloud2
@@ -327,13 +351,10 @@ def attach_ros(hub: Hub) -> None:
             hub.on_new_voxels(xyz[i : i + step])
 
     def on_cloud(msg: PointCloud2):
-        names = {f.name for f in msg.fields}
-        wanted = ["x", "y", "z"]
-        rows = list(pc2.read_points(msg, field_names=wanted, skip_nans=True))
-        if not rows:
+        xyz = cloud_xyz(msg)
+        if not len(xyz):
             return
-        xyz = np.asarray(rows, dtype=np.float32).reshape(-1, 3)
-        xyz = hub.rebase_points(xyz)
+        xyz = hub.rebase_points(thin_cloud(xyz, CLOUD_VOXEL))
         added = hub.map.add_points(xyz)
         hub.cloud_frames += 1
         if len(added):
@@ -344,9 +365,15 @@ def attach_ros(hub: Hub) -> None:
     def on_odom(msg: Odometry):
         now = time.time()
         seq = int(msg.header.seq)
-        if hub._last_odom_seq is not None and seq < hub._last_odom_seq:
+        # map_frame.py renames the frame when Point-LIO restarted and the old
+        # map could not be carried over; without it the sequence starts again.
+        frame = msg.header.frame_id
+        if (hub._last_odom_seq is not None and seq < hub._last_odom_seq) or (
+            hub._odom_frame not in (None, frame)
+        ):
             hub.bump_session("pointlio-restart")
         hub._last_odom_seq = seq
+        hub._odom_frame = frame
         # A pause in odometry is not a new coordinate frame, so it must not
         # wipe the cloud the page has already drawn.
         hub._last_odom_at = now

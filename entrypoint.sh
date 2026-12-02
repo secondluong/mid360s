@@ -44,6 +44,15 @@ DRIVER_NODE="${DRIVER_NODE:-/livox_lidar_publisher2}"
 LIO_NODE="${LIO_NODE:-/laserMapping}"
 # Viewer and relay stay on the A55 cores; Point-LIO gets the A76s (LIO_CPUS).
 AUX_CPUS="${AUX_CPUS:-0-3}"
+# Lift rides: Point-LIO publishes under /pointlio/raw and map_frame.py turns
+# that into ODOM_TOPIC / the registered cloud, one map across floors.
+# watch = detect and log only; true = act on it. Off until proven in a real lift.
+ELEVATOR_GUARD="${ELEVATOR_GUARD:-false}"
+export ELEVATOR_GUARD
+if [ "${ELEVATOR_GUARD}" != "false" ]; then
+  export LIO_ODOM_OUT="/pointlio/raw/odom"
+  export LIO_CLOUD_OUT="/pointlio/raw/cloud_registered"
+fi
 
 LIDAR_WAIT_TIMEOUT_S="${LIDAR_WAIT_TIMEOUT_S:-0}"
 LAN_WAIT_TIMEOUT_S="${LAN_WAIT_TIMEOUT_S:-30}"
@@ -157,6 +166,8 @@ LAUNCH_PID=""
 WATCHDOG_PID=""
 MEM_GUARD_PID=""
 LIO_GUARD_PID=""
+MAP_FRAME_PID=""
+BAG_PID=""
 _LAST_ROUTE_FIX=0
 CONTAINER_START=$(date +%s)
 CONCURRENT_BOOT=0
@@ -546,6 +557,40 @@ start_local_viewer() {
   VIEWER_PID=$!
 }
 
+# The viewer and relay only see what map_frame.py publishes, so keep it up.
+map_frame_supervisor() {
+  local pid=""
+  trap '[ -n "${pid}" ] && kill -TERM "${pid}" 2>/dev/null; exit 0' TERM INT
+  while true; do
+    # -u: a ride should show in `docker logs` when it happens, not 8 KB later.
+    taskset -c "${AUX_CPUS}" python3 -u "${SCRIPTS_DIR}/map_frame.py" &
+    pid=$!
+    wait "${pid}" || true
+    echo "[entrypoint] map_frame exited — restarting"
+    sleep 2
+  done
+}
+
+# Raw lidar + IMU of a walk, to run it through Point-LIO again with other
+# settings (scripts/replay-walk.sh). About 175 MB a minute: for tuning, not
+# for leaving on.
+start_bag_recorder() {
+  [ -n "${LIDAR_BAG_DIR:-}" ] || return 0
+  mkdir -p "${LIDAR_BAG_DIR}" || return 0
+  local minutes="${LIDAR_BAG_MINUTES:-30}" oldest
+  # Delete the oldest until what is kept leaves room for this run.
+  local keep_kb=$(( (${LIDAR_BAG_MAX_MB:-8000} - minutes * 180) * 1024 ))
+  while [ "$(du -sk "${LIDAR_BAG_DIR}" | cut -f1)" -gt "${keep_kb}" ]; do
+    oldest="$(ls -tr "${LIDAR_BAG_DIR}"/*.bag* 2>/dev/null | head -1 || true)"
+    [ -n "${oldest}" ] || break
+    rm -f "${oldest}"
+  done
+  echo "[entrypoint] recording raw lidar + IMU to ${LIDAR_BAG_DIR} (last ${minutes} min)"
+  taskset -c "${AUX_CPUS}" rosbag record --lz4 --split --duration=60 --max-splits="${minutes}" -o "${LIDAR_BAG_DIR}/walk" \
+    "${IMU_TOPIC}" "${CLOUD_TOPIC}" "${LIO_ODOM_OUT:-${ODOM_TOPIC}}" __name:=lidar_bag >/dev/null 2>&1 &
+  BAG_PID=$!
+}
+
 # Point-LIO is respawned by roslaunch. Kill it before its RSS can fill the
 # board: the host OOM path freezes SSH and the viewer while ping still works.
 pointlio_mem_guard() {
@@ -636,6 +681,12 @@ cleanup() {
   if [ -n "${LIO_GUARD_PID}" ] && kill -0 "${LIO_GUARD_PID}" 2>/dev/null; then
     kill -TERM "${LIO_GUARD_PID}" 2>/dev/null || true
   fi
+  if [ -n "${MAP_FRAME_PID}" ] && kill -0 "${MAP_FRAME_PID}" 2>/dev/null; then
+    kill -TERM "${MAP_FRAME_PID}" 2>/dev/null || true
+  fi
+  if [ -n "${BAG_PID}" ] && kill -0 "${BAG_PID}" 2>/dev/null; then
+    kill -INT "${BAG_PID}" 2>/dev/null || true
+  fi
   if [ -n "${LINK_MON_PID}" ] && kill -0 "${LINK_MON_PID}" 2>/dev/null; then
     kill -TERM "${LINK_MON_PID}" 2>/dev/null || true
   fi
@@ -692,6 +743,10 @@ LAUNCH_PID=$!
 wait_for_roscore || cleanup
 python3 "${SCRIPTS_DIR}/lio_watchdog.py" &
 LIO_GUARD_PID=$!
+if [ "${ELEVATOR_GUARD}" != "false" ]; then
+  map_frame_supervisor &
+  MAP_FRAME_PID=$!
+fi
 
 # ── 6. First sensor window + settle ─────────────────────────────────
 wait_for_topic "${IMU_TOPIC}" "IMU" || cleanup
@@ -724,6 +779,7 @@ network_watchdog &
 WATCHDOG_PID=$!
 pointlio_mem_guard &
 MEM_GUARD_PID=$!
+start_bag_recorder
 
 # ── 9. Keep the on-board viewer as the main process ─────────────────
 start_local_viewer

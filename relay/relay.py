@@ -93,6 +93,9 @@ DEVICE_ID     = SETTINGS.get("deviceId") or env("MYVIEW_DEVICE_ID", "lidar-mid36
 # mapSession frames are never throttled.
 CLOUD_HZ         = float(SETTINGS.get("cloudHz") or env("RELAY_CLOUD_HZ", "5"))
 CLOUD_MAX_POINTS = int(SETTINGS.get("cloudMaxPoints") or env("RELAY_CLOUD_MAX_POINTS", "8000"))
+# One point per cell of this size is sent from each scan (m, 0 = all of it).
+# Point-LIO localizes on a finer grid (LIO_FILTER_SURF_M) than is worth sending.
+CLOUD_VOXEL      = float(env("CLOUD_OUT_VOXEL_M", "0.4"))
 
 # Topic names (overridable). Cloud defaults to Point-LIO world-frame
 # /pointlio/cloud_registered so it shares the odom frame.
@@ -607,6 +610,7 @@ class Relay:
         self.session = session
         self._pose_gate = PoseGate()
         self._last_odom_seq: Optional[int] = None
+        self._odom_frame: Optional[str] = None
         # Internal counters / cache for protocol fields that have no ROS
         # equivalent.
         self._cloud_frame_id = 0
@@ -674,6 +678,11 @@ class Relay:
             arr = np.zeros((0, 6), dtype=np.float32)
         else:
             arr = np.array(rows, dtype=np.float32)
+            if CLOUD_VOXEL > 0 and n > 1:
+                k = np.floor(arr[:, :3] / CLOUD_VOXEL).astype(np.int64) + (1 << 20)
+                _, first = np.unique((k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2], return_index=True)
+                arr = arr[np.sort(first)]
+                n = len(arr)
             if CLOUD_MAX_POINTS > 0 and n > CLOUD_MAX_POINTS:
                 arr = arr[:: int(np.ceil(n / CLOUD_MAX_POINTS))]
                 n = len(arr)
@@ -736,15 +745,21 @@ class Relay:
         try:
             # A respawned laserMapping restarts its sequence counter, which
             # is the only in-band hint that the world origin just moved.
+            # With map_frame.py in front the sequence keeps counting, and the
+            # frame name changes instead.
             seq = int(msg.header.seq)
-            if self._last_odom_seq is not None and seq < self._last_odom_seq:
+            frame = msg.header.frame_id
+            if (self._last_odom_seq is not None and seq < self._last_odom_seq) or (
+                self._odom_frame not in (None, frame)
+            ):
                 rospy.logwarn(
-                    "[relay] odom seq went backwards (%d -> %d) — Point-LIO restarted",
-                    self._last_odom_seq, seq,
+                    "[relay] odom restarted (seq %s -> %d, frame %s -> %s) — Point-LIO restarted",
+                    self._last_odom_seq, seq, self._odom_frame, frame,
                 )
                 self._pose_gate.recalibrate()
                 self._rebase_session("pointlio-restart")
             self._last_odom_seq = seq
+            self._odom_frame = frame
 
             just_ready, gap = self._pose_gate.on_odom()
             if gap:

@@ -1,0 +1,346 @@
+"""Tell a lift ride from the IMU, and measure how far it went.
+
+Inside a lift car the lidar sees only walls that travel with it. Point-LIO
+therefore holds its height while the car moves, and afterwards matches the new
+floor against its map of the old one. The accelerometer still feels the car:
+one push as it starts and an opposite one as it stops. RideDetector finds that
+pair and integrates the height in between.
+
+The push alone is not enough: picking the device up or turning it in the hand
+produced one in the field. A ride is only called when, during the push, the
+device was also held steady, Point-LIO saw it neither climb nor walk, and the
+lidar saw a space the size of a lift car.
+
+A hand that was not steady just then does not make the ride go away, and a
+ride that is missed draws the next floor on top of this one. So when only the
+hand was against it, the push is followed all the same, and if the matching
+push the other way comes, with Point-LIO and the lidar still seeing a
+standing car, the ride is reported then, as "late".
+
+No ROS and no numpy, so the logic can be tested anywhere.
+"""
+
+import collections
+import math
+
+G = 9.81
+
+IDLE, PUSH, RIDE = "idle", "push", "ride"
+
+
+class RideDetector:
+    BOX_S = 0.6          # smoothing window for the vertical acceleration
+    TILT_TAU_S = 2.0     # how fast "up" follows the accelerometer
+    BASE_TAU_S = 5.0     # how fast the at-rest level follows bias drift
+    WARMUP_S = 3.0
+    A_GATE = 0.08        # m/s²: below this the car is not accelerating
+    END_HOLD_S = 0.2     # quiet time that ends a push
+
+    # The first push of a lift
+    A_ON = 0.25          # m/s² at its peak
+    PUSH_MIN_S = 1.2     # a jerk of the hand is over sooner
+    PUSH_MAX_S = 8.0     # a longer one is a bias step
+    V_MIN = 0.4          # m/s gained
+    H_MIN = 0.2          # m travelled
+    ROUGH_MAX = 1.0      # m/s² RMS: walking shakes harder
+    TURN_MAX = 0.3       # rad/s RMS of tipping: the hand was not steady (rides: up to 0.2).
+                         # Turning on the spot does not count: people turn to the door
+                         # as the car starts, 0.45 rad/s on the ride that was missed for it.
+    TILT_MAX = 20.0      # degrees "up" moved in the body; a real ride had 8
+    LIO_FRESH_S = 0.6
+    LIO_MAX_XY = 0.3     # m: nobody walks while the car starts
+    SCANS_MIN = 3
+
+    # The ride
+    STOP_FRAC = 0.25     # of top speed: slower than this is stopped
+    STOP_V = 0.15        # m/s
+    MIN_DH = 0.8         # m: less is not a change of floor
+    RIDE_MAX_S = 90.0
+    RIDE_MAX_XY = 1.0    # m moved since the ride began: we left the car
+    OPEN_SCANS = 10      # this many scans in a row reaching past the car
+    IMU_GAP_S = 0.2
+
+    def __init__(self, car_max_m=2.5):
+        # How far the lidar may reach sideways inside a car (see add_scan).
+        self.car_max_m = car_max_m
+        self._poses = collections.deque()
+        self._scans = collections.deque()
+        self.reset()
+
+    def reset(self):
+        self.state = IDLE
+        self.up = None       # unit vector, body frame
+        self.v = 0.0         # m/s, up positive
+        self.h = 0.0         # m since the first push began
+        self._t = None
+        self._t_first = None
+        self._win = collections.deque()
+        self._sum = 0.0
+        self._sumsq = 0.0
+        self._base = None
+        self._in_push = False
+        self._unmatched = None   # (t, v) of a lift-like push that was turned down
+        self._shadow = None      # that push followed on, when only the hand was against it
+
+    @property
+    def riding(self):
+        return self.state == RIDE
+
+    def add_pose(self, t, x, y, z):
+        """Point-LIO's pose, on the IMU clock, in a frame that survives restarts."""
+        self._poses.append((t, x, y, z))
+        sh = self._shadow
+        if sh and sh["pose"] and math.dist(sh["pose"][1:3], (x, y)) > self.RIDE_MAX_XY:
+            self._shadow = None   # walked out: it was not a ride
+        while self._poses[0][0] < t - 30.0:
+            self._poses.popleft()
+
+    def add_scan(self, t, reach):
+        """How far the lidar sees sideways, m: the 80th percentile of the
+        horizontal range in one scan. About 1.5 in a lift car, more in a room."""
+        self._scans.append((t, reach))
+        if reach > self.car_max_m:
+            self._shadow = None
+        while self._scans[0][0] < t - 30.0:
+            self._scans.popleft()
+
+    def add_imu(self, t, ax, ay, az, gx, gy, gz):
+        """Feed one sample (m/s², rad/s). Returns a list of
+        ("start", t0) | ("stop", dh) | ("abort", why) | ("reject", why) | ("late", dh).
+
+        "reject" is a push that moved like a lift starting but failed one of
+        the other checks; nothing follows from it, unless it is "late": a
+        whole ride of dh, known only now that the car has stopped.
+        """
+        if self._t is None:
+            n = math.sqrt(ax * ax + ay * ay + az * az) or 1.0
+            self.up = (ax / n, ay / n, az / n)
+            self._t = self._t_first = t
+            return []
+        dt = t - self._t
+        if dt <= 0:
+            return []
+        if dt > self.IMU_GAP_S:
+            was_riding = self.riding
+            self.reset()
+            return [("abort", "imu gap")] if was_riding else []
+        self._t = t
+
+        mean, var = self._smooth(t, self._vertical(dt, ax, ay, az, gx, gy, gz))
+        if t - self._t_first < self.WARMUP_S:
+            self._base = mean
+            return []
+        u = mean - self._base
+
+        events = []
+        sh = self._shadow
+        if sh:
+            sh["v"] += u * dt
+            sh["h"] += sh["v"] * dt
+            sh["top"] = max(sh["top"], abs(sh["v"]))
+            if t - sh["t0"] > self.RIDE_MAX_S:
+                self._shadow = None
+        if self.state == IDLE:
+            if abs(u) <= self.A_GATE:
+                if not sh:   # as in a ride: the level it began with
+                    self._base += (mean - self._base) * dt / self.BASE_TAU_S
+            else:
+                self.state = PUSH
+                self._sign = 1.0 if u > 0 else -1.0
+                self._t0 = self._t_open = t
+                self.v = self.h = self._h_open = 0.0
+                self._v_all = self._h_all = 0.0
+                self._peak = self._rough = self._turn = 0.0
+                self._n = self._n_push = 0
+                self._up0 = self.up
+
+        if self.state != IDLE:
+            # Everything, gate or not: the height once the car has stopped.
+            self._v_all += u * dt
+            self._h_all += self._v_all * dt
+
+        if self.state == PUSH:
+            about_up = gx * self.up[0] + gy * self.up[1] + gz * self.up[2]
+            self._turn += gx * gx + gy * gy + gz * gz - about_up * about_up
+            self._n_push += 1
+            if self._sign * u > self.A_GATE:
+                self.v += u * dt
+                self._t_open = t
+                self._peak = max(self._peak, abs(u))
+                self._rough += var
+                self._n += 1
+            self.h += self.v * dt
+            if self._t_open == t:
+                self._h_open = self.h
+            if self._sign * u < -self.A_GATE or t - self._t_open >= self.END_HOLD_S:
+                start, why = self._lift_started(t)
+                if start is None:
+                    self.state = IDLE
+                    if isinstance(why, float):
+                        events.append(("late", why))
+                    elif why:
+                        events.append(("reject", why))
+                else:
+                    self.state = RIDE
+                    self._t_ride = t
+                    self._v_top = abs(self.v)
+                    self._xy = start[1:3]
+                    self._in_push = False
+                    events.append(("start", self._t0 - self.BOX_S / 2))
+            elif t - self._t0 > self.PUSH_MAX_S:
+                self._base = mean
+                self.state = IDLE
+
+        elif self.state == RIDE:
+            if abs(u) > self.A_GATE:
+                self.v += u * dt
+                self._t_open = t
+                self._in_push = True
+            self.h += self.v * dt
+            self._v_top = max(self._v_top, abs(self.v))
+            if self._in_push and t - self._t_open >= self.END_HOLD_S:
+                self._in_push = False
+                if abs(self.v) <= max(self.STOP_FRAC * self._v_top, self.STOP_V) or self.v * self._sign < 0:
+                    events.append(self._stopped(t))
+            if self.state == RIDE:
+                why = self._left_the_car(t)
+                if why:
+                    events.append(self._abort(why))
+        return events
+
+    def _vertical(self, dt, ax, ay, az, gx, gy, gz):
+        """Specific force along gravity. Projecting on a gyro-carried "up"
+        keeps hand shake from adding to it the way taking the norm would."""
+        ux, uy, uz = self.up
+        # A world-fixed direction seen from the turning body: du/dt = u × ω.
+        nx = ux + (uy * gz - uz * gy) * dt
+        ny = uy + (uz * gx - ux * gz) * dt
+        nz = uz + (ux * gy - uy * gx) * dt
+        n = math.sqrt(ax * ax + ay * ay + az * az)
+        if abs(n - G) < 1.5:
+            k = dt / self.TILT_TAU_S
+            nx += (ax / n - nx) * k
+            ny += (ay / n - ny) * k
+            nz += (az / n - nz) * k
+        n = math.sqrt(nx * nx + ny * ny + nz * nz)
+        self.up = (nx / n, ny / n, nz / n)
+        return ax * self.up[0] + ay * self.up[1] + az * self.up[2]
+
+    def _smooth(self, t, a):
+        d = a - G
+        self._win.append((t, d))
+        self._sum += d
+        self._sumsq += d * d
+        while self._win[0][0] < t - self.BOX_S:
+            _, old = self._win.popleft()
+            self._sum -= old
+            self._sumsq -= old * old
+        n = len(self._win)
+        mean = self._sum / n
+        return mean, max(0.0, self._sumsq / n - mean * mean)
+
+    def _pose_at(self, t):
+        for p in reversed(self._poses):
+            if p[0] <= t:
+                return p if t - p[0] <= self.LIO_FRESH_S else None
+        return None
+
+    def _lift_started(self, t):
+        """(pose where the first push ended, None) if that push was a lift
+        starting, else (None, why not). No reason when it did not even move
+        like one. (None, dh) when it was the stop of a ride whose start was
+        turned down for the hand alone: how far that ride went."""
+        if (self._peak < self.A_ON or abs(self.v) < self.V_MIN or abs(self._h_open) < self.H_MIN
+                or self._t_open - self._t0 < self.PUSH_MIN_S):
+            return None, None
+        # The car stopping pushes just like a car starting the other way.
+        # After a start that was turned down, that is what the next push is.
+        prev, self._unmatched = self._unmatched, None
+        sh, self._shadow = self._shadow, None
+        if prev and t - prev[0] < self.RIDE_MAX_S and -2.0 < self.v / prev[1] < -0.5:
+            return None, (sh and self._rode_unseen(t, sh)) or "the stop of a ride that was not followed"
+        hand, lidar = self._hand_busy(), self._lidar_disagrees(t)
+        if hand or lidar:
+            self._unmatched = (t, self.v)
+            if not lidar:
+                self._shadow = {"t0": self._t0, "v": self._v_all, "h": self._h_all, "top": abs(self.v),
+                                "pose": self._pose_at(self._t0 - self.BOX_S / 2)}
+            return None, hand or lidar
+        return self._pose_at(self._t_open - self.BOX_S / 2), None
+
+    def _hand_busy(self):
+        rough = math.sqrt(self._rough / max(self._n, 1))
+        if rough > self.ROUGH_MAX:
+            return "shaking %.1f m/s²" % rough
+        turn = math.sqrt(max(self._turn, 0.0) / max(self._n_push, 1))
+        if turn > self.TURN_MAX:
+            return "tipping %.2f rad/s" % turn
+        dot = sum(a * b for a, b in zip(self.up, self._up0))
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, dot))))
+        if tilt > self.TILT_MAX:
+            return "tilted %.0f°" % tilt
+        return None
+
+    def _lidar_disagrees(self, t):
+        # The smoothed signal trails the motion by half a window.
+        lag = self.BOX_S / 2
+        a = self._pose_at(self._t0 - lag)
+        b = self._pose_at(self._t_open - lag)
+        if a is None or b is None or b[0] - a[0] < 0.3 or self._pose_at(t) is None:
+            return "no Point-LIO pose"
+        if abs(b[3] - a[3]) > max(0.1, 0.2 * abs(self._h_open)):
+            # Stairs, a ramp, being picked up.
+            return "Point-LIO saw the height change %+.2f m" % (b[3] - a[3])
+        if math.dist(a[1:3], b[1:3]) > self.LIO_MAX_XY:
+            return "walking %.2f m" % math.dist(a[1:3], b[1:3])
+        reach = [r for ts, r in self._scans if ts >= self._t0 - lag]
+        if len(reach) < self.SCANS_MIN:
+            return "no scans"
+        if max(reach) > self.car_max_m:
+            return "lidar reaches %.1f m — wider than a lift car" % max(reach)
+        return None
+
+    def _rode_unseen(self, t, sh):
+        """How far the ride went that shadow sh followed, now that the car has
+        stopped; None if Point-LIO saw the height change with it. (A shadow
+        does not live to see the lidar reach past a car, or a walk.)"""
+        dh = self._height(sh["v"], sh["h"], sh["top"], t - sh["t0"])
+        a, b = sh["pose"], self._pose_at(t)
+        if abs(dh) < self.MIN_DH or a is None or b is None or abs(b[3] - a[3]) > max(0.2, 0.1 * abs(dh)):
+            return None
+        return dh
+
+    def _left_the_car(self, t):
+        if t - self._t_ride > self.RIDE_MAX_S:
+            return "no stop seen"
+        p = self._poses[-1] if self._poses else None
+        if p and p[0] > self._t_ride and math.dist(p[1:3], self._xy) > self.RIDE_MAX_XY:
+            return "walked away"
+        late = [r for ts, r in self._scans if ts > self._t_ride][-self.OPEN_SCANS:]
+        if len(late) == self.OPEN_SCANS and min(late) > 1.5 * self.car_max_m:
+            return "lidar reaches %.1f m" % min(late)
+        return None
+
+    def _stopped(self, t):
+        dh = self._height(self._v_all, self._h_all, self._v_top, t - self._t0)
+        if abs(dh) < self.MIN_DH:
+            return self._abort("only %.2f m" % dh)
+        self.state = IDLE
+        return ("stop", dh)
+
+    def _height(self, v, h, v_top, seconds):
+        """How far the car went, from speed v and height h added up over the ride.
+
+        The car stands still again, so whatever speed is left over is
+        accelerometer bias, and it was there from the start: it put
+        ½·bias·T² into the height. (Adding up only what is over the gate came
+        out 0.4 m apart for the same two floors down and up.) One ride began
+        while the device was still being turned about: 0.24 m/s left of 1.5,
+        and 1.1 m of height with it.
+        """
+        r = v if abs(v) <= max(self.STOP_FRAC * v_top, self.STOP_V) else 0.0
+        return h - 0.5 * r * seconds
+
+    def _abort(self, why):
+        self.state = IDLE
+        return ("abort", why)

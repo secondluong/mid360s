@@ -1,0 +1,230 @@
+"""Lift detection on synthetic IMU + Point-LIO data.
+
+Plain asserts: `python3 test_elevator.py` runs them, and so does pytest.
+"""
+
+import math
+import random
+
+from elevator import G, RideDetector
+
+HZ = 200
+
+
+def pushes(*segments):
+    """[(seconds, m/s²), ...] → vertical acceleration as a function of time."""
+    def acc(t):
+        for dur, a in segments:
+            if t < dur:
+                return a
+            t -= dur
+        return 0.0
+    return acc
+
+
+def run(acc, seconds, lio_follows=False, shake=0.03, bias=(0.0, 0.0, 0.0),
+        pitch=lambda t: 0.3, walk=None, lio=True, reach=lambda t: 1.3, seed=1, log=None,
+        spin=lambda t: 0.0):
+    """Hold the device `pitch` rad nose-up and move it vertically by `acc`.
+
+    spin: rad/s the holder turns on the spot.
+
+    lio_follows: Point-LIO reports the true height (stairs) instead of none (lift).
+    walk: (t_from, t_to, m/s) horizontal walking, with a walker's shake.
+    reach: how far the lidar sees sideways, m (a lift car: about 1.3).
+    log: a file to write what the detector is fed, in map_frame's format.
+    """
+    rng = random.Random(seed)
+    det = RideDetector()
+    events = []
+    v = h = x = 0.0
+    dt = 1.0 / HZ
+    for i in range(int(seconds * HZ)):
+        t = i * dt
+        a = acc(t)
+        v += a * dt
+        h += v * dt
+        walking = walk and walk[0] <= t < walk[1]
+        if walking:
+            x += walk[2] * dt
+            a += 3.0 * math.sin(2 * math.pi * 1.9 * t)
+        th = pitch(t)
+        rate = (pitch(t + dt) - th) / dt
+        f = G + a
+        n = 1.5 if walking else shake
+        sample = (
+            -math.sin(th) * f + bias[0] + rng.gauss(0, n),
+            bias[1] + rng.gauss(0, n),
+            math.cos(th) * f + bias[2] + rng.gauss(0, n),
+            -math.sin(th) * spin(t), rate, math.cos(th) * spin(t),
+        )
+        if i % (HZ // 10) == 0:
+            det.add_scan(t, reach(t))
+            if lio:
+                det.add_pose(t, x, 0.0, h if lio_follows else 0.0)
+            if log:
+                log.write("s,%.4f,%.6g\n" % (t, reach(t)))
+                log.write("o,%.4f,%.6g,0,%.6g,0\n" % (t, x, h if lio_follows else 0.0))
+        if log:
+            log.write("i,%.4f,%s\n" % (t, ",".join("%.6g" % v for v in sample)))
+        events += [(kind, val, t) for kind, val in det.add_imu(t, *sample)]
+    return events, h
+
+
+def kinds(events):
+    return [e[0] for e in events]
+
+
+def rejected(events, word):
+    """Nothing happened, and the log says why."""
+    return bool(events) and all(e[0] == "reject" for e in events) and word in events[0][1]
+
+
+LIFT_UP = pushes((5, 0), (1.5, 0.8), (6, 0), (1.5, -0.8))
+
+
+def test_lift_up_three_floors():
+    events, h = run(pushes((5, 0), (1.5, 0.8), (6, 0), (1.5, -0.8)), 20)
+    assert kinds(events) == ["start", "stop"]
+    assert abs(h - 9.0) < 0.01
+    assert abs(events[1][1] - h) < 0.3
+    # Known by the end of the first push, long before the car stops.
+    assert events[0][2] < 5 + 1.5 + 1.0
+    assert abs(events[0][1] - 5.0) < 0.5
+
+
+def test_lift_down_with_accelerometer_bias():
+    events, h = run(pushes((6, 0), (2, -0.6), (10, 0), (2, 0.6)), 26, bias=(0.05, 0.0, -0.06))
+    assert kinds(events) == ["start", "stop"]
+    assert abs(events[1][1] - h) < 0.5 and h < -14
+
+
+def test_one_floor_hop():
+    events, h = run(pushes((5, 0), (1.2, 0.8), (1.5, 0), (1.2, -0.8)), 14)
+    assert kinds(events) == ["start", "stop"]
+    assert abs(events[1][1] - h) < 0.2
+
+
+def test_two_stage_stop_is_one_ride():
+    events, h = run(pushes((5, 0), (2, 0.8), (5, 0), (1.2, -0.8), (1.5, 0), (0.8, -0.8)), 22)
+    assert kinds(events) == ["start", "stop"]
+    assert abs(events[1][1] - h) < 0.4
+
+
+def test_two_rides_in_a_row():
+    events, _ = run(pushes((5, 0), (1.5, 0.8), (4, 0), (1.5, -0.8), (6, 0),
+                           (1.5, -0.8), (4, 0), (1.5, 0.8)), 32)
+    assert kinds(events) == ["start", "stop", "start", "stop"]
+    assert abs(events[1][1] + events[3][1]) < 0.4
+
+
+def test_height_point_lio_can_see_is_not_a_lift():
+    # A platform lift with open sides, a ramp, being picked up.
+    assert rejected(run(LIFT_UP, 20, lio_follows=True)[0], "height change")
+    assert run(pushes((5, 0), (0.7, 1.5), (0.7, -1.5)), 12, lio_follows=True)[0] == []
+
+
+def test_the_same_push_in_a_room_is_not_a_lift():
+    # What went wrong in the field: lift-like pushes from a hand, in an open room.
+    assert rejected(run(LIFT_UP, 20, reach=lambda t: 4.2)[0], "wider than a lift car")
+
+
+def test_a_short_jerk_is_not_a_lift():
+    assert run(pushes((5, 0), (0.5, 2.0), (3, 0), (0.5, -2.0)), 15)[0] == []
+
+
+def test_a_push_while_the_hand_tilts_is_not_a_lift():
+    pitch = lambda t: 0.1 + 0.5 * min(max((t - 5) / 1.5, 0.0), 1.0)
+    assert rejected(run(pushes((5, 0), (1.5, 0.8)), 20, pitch=pitch)[0], "tilted")
+
+
+def test_a_ride_the_hand_was_too_busy_for_is_caught_when_it_stops():
+    # The start is turned down as above, but then the car stops: two pushes
+    # that cancel, 9 m between them, and the lidar saw a standing car throughout.
+    pitch = lambda t: 0.1 + 0.5 * min(max((t - 5) / 1.5, 0.0), 1.0)
+    events, h = run(LIFT_UP, 20, pitch=pitch)
+    assert kinds(events) == ["reject", "late"]
+    assert abs(events[1][1] - h) < 0.5 and events[1][2] < 5 + 1.5 + 6 + 1.5 + 1.0, events
+    # Not when the lidar saw the car open up on the way,
+    events, _ = run(LIFT_UP, 20, pitch=pitch, reach=lambda t: 1.3 if t < 9 else 5.0)
+    assert kinds(events) == ["reject", "reject"]
+    # nor when Point-LIO saw the height change with it (picked up, put down).
+    events, _ = run(LIFT_UP, 20, pitch=pitch, lio_follows=True)
+    assert kinds(events) == ["reject", "reject"]
+    # nor when we walked out before the second push.
+    events, _ = run(LIFT_UP, 20, pitch=pitch, walk=(8, 11, 0.6))
+    assert "late" not in kinds(events)
+    # And the ride after it is followed as usual.
+    twice = pushes((5, 0), (1.5, 0.8), (6, 0), (1.5, -0.8), (8, 0), (1.5, -0.8), (6, 0), (1.5, 0.8))
+    events, _ = run(twice, 40, pitch=pitch)
+    assert kinds(events) == ["reject", "late", "start", "stop"]
+    assert abs(events[1][1] + events[3][1]) < 0.6
+
+
+def test_turning_to_the_door_as_the_car_starts_is_still_a_lift():
+    events, h = run(LIFT_UP, 20, spin=lambda t: 0.6 if 4 < t < 8 else 0.0)
+    assert kinds(events) == ["start", "stop"]
+    assert abs(events[1][1] - h) < 0.3
+
+
+def test_a_push_while_walking_is_not_a_lift():
+    events = run(LIFT_UP, 20, walk=(3, 9, 0.6))[0]
+    assert "start" not in kinds(events)
+
+
+def test_the_stop_of_a_ride_that_was_not_followed_is_not_a_new_ride():
+    # Its start was turned down (walking in), so the car stopping must not
+    # read as a ride the other way. The ride after it is followed again.
+    twice = pushes((5, 0), (1.5, 0.8), (6, 0), (1.5, -0.8), (8, 0), (1.5, 0.8), (6, 0), (1.5, -0.8))
+    events, _ = run(twice, 40, walk=(3, 6.5, 0.6))
+    assert kinds(events) == ["reject", "reject", "start", "stop"]
+    assert "not followed" in events[1][1]
+    assert abs(events[3][1] - 9.0) < 0.4
+
+
+def test_walking_and_stopping_is_not_a_lift():
+    assert "start" not in kinds(run(pushes(), 30, walk=(4, 18, 1.2))[0])
+
+
+def test_tilting_a_biased_accelerometer_is_not_a_lift():
+    pitch = lambda t: 0.1 + 0.8 * min(max((t - 6) / 1.5, 0.0), 1.0)
+    assert "start" not in kinds(run(pushes(), 25, pitch=pitch, bias=(0.15, 0.0, -0.1))[0])
+
+
+def test_no_point_lio_no_verdict():
+    assert rejected(run(LIFT_UP, 20, lio=False)[0], "no Point-LIO pose")
+
+
+def test_ride_without_a_stop_ends_when_we_walk_off():
+    events, _ = run(pushes((5, 0), (1.5, 0.8)), 30, walk=(12, 20, 1.0))
+    assert kinds(events) == ["start", "abort"]
+    assert events[1][2] < 12 + 1.0 / 1.0 + 1.0
+
+
+def test_ride_without_a_stop_ends_when_the_space_opens_up():
+    events, _ = run(pushes((5, 0), (1.5, 0.8)), 30, reach=lambda t: 1.3 if t < 12 else 6.0)
+    assert kinds(events) == ["start", "abort"]
+    assert events[1][2] < 12 + 1.5
+
+
+def test_a_recording_replays_to_the_same_verdict():
+    import os
+    import tempfile
+    from replay_ride import replay
+    with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
+        f.write("# t0=0\n")
+        events, _ = run(LIFT_UP, 20, log=f)
+        f.write("i,20.0,1,2")  # cut short by a power cut
+    try:
+        seconds, now, then = replay(f.name)
+    finally:
+        os.remove(f.name)
+    assert [e[1] for e in now] == kinds(events) == ["start", "stop"]
+    assert abs(now[1][2] - events[1][1]) < 0.05
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok  ", name)

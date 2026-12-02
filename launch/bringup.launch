@@ -7,6 +7,10 @@
     point_lio          → /pointlio/odom
                        → /pointlio/cloud_registered  (world-frame)
 
+    With ELEVATOR_GUARD the entrypoint points Point-LIO at /pointlio/raw/…
+    (LIO_ODOM_OUT / LIO_CLOUD_OUT) and scripts/map_frame.py republishes on
+    the names above.
+
     Relay is started by entrypoint.sh, not here.
     LIVOX_CONFIG_PATH must be set to the stamped MID360_config.json.
   -->
@@ -42,13 +46,16 @@
     <param name="init_map_size" type="int" value="10"/>
     <param name="point_filter_num" type="int" value="1"/>
     <param name="space_down_sample" type="bool" value="1"/>
-    <param name="filter_size_surf" type="double" value="0.4"/>
-    <param name="filter_size_map" type="double" value="0.4"/>
+    <!-- Voxel size the scan and the map are thinned to. 0.4 m kept about
+         770 of a scan's 20000 points indoors and the pose slid along a plain
+         corridor; 0.2 m keeps about 2100 and takes a third of the frame time. -->
+    <param name="filter_size_surf" type="double" value="$(optenv LIO_FILTER_SURF_M 0.2)"/>
+    <param name="filter_size_map" type="double" value="$(optenv LIO_FILTER_MAP_M 0.2)"/>
     <param name="cube_side_length" type="double" value="1000"/>
     <param name="runtime_pos_log_enable" type="bool" value="0"/>
 
-    <remap from="/aft_mapped_to_init" to="/pointlio/odom"/>
-    <remap from="/Odometry" to="/pointlio/odom"/>
-    <remap from="/cloud_registered" to="/pointlio/cloud_registered"/>
+    <remap from="/aft_mapped_to_init" to="$(optenv LIO_ODOM_OUT /pointlio/odom)"/>
+    <remap from="/Odometry" to="$(optenv LIO_ODOM_OUT /pointlio/odom)"/>
+    <remap from="/cloud_registered" to="$(optenv LIO_CLOUD_OUT /pointlio/cloud_registered)"/>
   </node>
 </launch>
