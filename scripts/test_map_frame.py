@@ -7,10 +7,11 @@
 import math
 
 import numpy as np
+import rospy
 from sensor_msgs.msg import PointCloud2, PointField
 
-from map_frame import (IDENTITY, Floor, Gyro, MapFrame, find_floor, heading_off, move_cloud, move_point, q_inv,
-                       q_mul, q_turn, shift_frame, tie_frames, turn_frame, turn_of, wall_cells)
+from map_frame import (FLOOR_WIDE_DEG, IDENTITY, Floor, Gyro, MapFrame, Plumb, find_floor, heading_off, move_cloud,
+                       move_point, q_inv, q_mul, q_turn, shift_frame, tie_frames, turn_frame, turn_of, wall_cells)
 
 
 def quat(roll, pitch, yaw):
@@ -156,6 +157,32 @@ def test_a_floor_seen_again_is_found_where_it_was():
     assert np.abs(back - true[::400]).max() < 0.2, np.abs(back - true[::400]).max()
 
 
+def test_a_floor_seen_again_turned_further_is_looked_for_further():
+    # What the field had after three rides: 7.5° out, with a search to 5°.
+    rng = np.random.default_rng(6)
+    floor = Floor(0.0)
+    floor.add(room(rng).astype(np.float32), 1.2)
+    for out in (7.5, -11.0):
+        _, off, _, was = seen_again(rng, math.radians(out), np.array([0.4, -0.3, 0.0]))
+        walls = off[(off[:, 2] > was[2] + 0.2) & (off[:, 2] < was[2] + 1.5), :2]
+        yaw, dx, dy, fit = find_floor(floor.cells, walls, was[:2])
+        assert abs(math.degrees(yaw)) == 5.0 and fit < 0.8, (math.degrees(yaw), fit)   # as far as it went
+        yaw, dx, dy, fit = find_floor(floor.cells, walls, was[:2], wide_deg=FLOOR_WIDE_DEG)
+        assert abs(math.degrees(yaw) - out) <= 0.5 and abs(dx - 0.4) <= 0.11 and abs(dy + 0.3) <= 0.11, (
+            math.degrees(yaw), dx, dy, fit)
+        assert fit > 0.8, fit
+    # The node does look that far: its frame ends up turned by all of it.
+    m = MapFrame.__new__(MapFrame)
+    m.T = IDENTITY
+    m._back_on_floor(floor, off.astype(np.float32), tuple(was))
+    assert abs(math.degrees(turn_of(m.T[0])[2]) + 11.0) < 0.6 and m.refit["floor"] is floor
+    assert np.abs(np.array(move_point(m.T, *was)) - (4.0, 3.0, 1.2)).max() < 0.12, move_point(m.T, *was)
+    # Within the first range nothing changes, and no further turn is tried.
+    _, off, _, was = seen_again(rng, math.radians(2.5), np.array([0.4, -0.3, 0.0]))
+    walls = off[(off[:, 2] > was[2] + 0.2) & (off[:, 2] < was[2] + 1.5), :2]
+    assert find_floor(floor.cells, walls, was[:2]) == find_floor(floor.cells, walls, was[:2], wide_deg=FLOOR_WIDE_DEG)
+
+
 def test_a_floor_seen_again_sloping_is_levelled():
     rng = np.random.default_rng(5)
     floor = Floor(0.0)
@@ -176,8 +203,10 @@ def test_a_plain_corridor_does_not_slide_the_map_along_itself():
     walls = np.concatenate([np.stack([u, np.zeros_like(u)], axis=1), np.stack([u, np.full_like(u, 1.8)], axis=1)])
     cells = set(wall_cells(np.concatenate([walls, np.full((len(walls), 1), 1.0)], axis=1), 0.0).tolist())
     near = walls[np.abs(walls[:, 0] - 15) < 6] + (0.0, 0.3)       # the same corridor, drawn 0.3 m to the side
-    yaw, dx, dy, fit = find_floor(cells, near, np.array([15.0, 0.9]))
-    assert abs(dx) <= 0.11 and abs(dy + 0.3) <= 0.11 and abs(math.degrees(yaw)) <= 0.5, (math.degrees(yaw), dx, dy)
+    for wide in (0.0, FLOOR_WIDE_DEG):
+        yaw, dx, dy, fit = find_floor(cells, near, np.array([15.0, 0.9]), wide_deg=wide)
+        assert abs(dx) <= 0.11 and abs(dy + 0.3) <= 0.11 and abs(math.degrees(yaw)) <= 0.5, (
+            math.degrees(yaw), dx, dy)
 
 
 def test_height_is_not_taken_from_a_ceiling_hardly_seen():
@@ -195,22 +224,175 @@ def test_another_place_does_not_fit():
     floor.add(room(rng).astype(np.float32), 1.2)
     other = rng.random((3000, 2)) * 12 - 2
     assert find_floor(floor.cells, other, np.array([4.0, 3.0]))[3] < 0.5
+    assert find_floor(floor.cells, other, np.array([4.0, 3.0]), wide_deg=FLOOR_WIDE_DEG)[3] < 0.5
+
+
+def bare_node(z):
+    """A MapFrame without a node: only what a ride touches, the device at height z."""
+    m = MapFrame.__new__(MapFrame)
+    m.T, m.bridge, m.ride_z0, m.arriving, m.floors = IDENTITY, None, None, None, []
+    m.z_out, m.late_step = None, 0.0
+    m.last = {"x": 3.0, "y": 4.0, "z": z}
+    return m
+
+
+def walked(m, xyz, z):
+    """What on_cloud does with a cloud once it is published."""
+    m.last["z"] = z
+    m._floor_at(z).add(xyz, z)
 
 
 def test_a_ride_seen_only_when_over_moves_the_height_and_the_floor():
-    m = MapFrame.__new__(MapFrame)   # no node: only what a ride touches
-    m.T, m.bridge, m.ride_z0, m.arriving, m.level = IDENTITY, None, None, None, 0.0
-    m.last = {"x": 3.0, "y": 4.0, "z": 1.1}
-    m.floor = top = Floor(0.0)
-    top.cells.add(1)
-    m.floors = [top]
+    rng = np.random.default_rng(7)
+    m = bare_node(1.1)
+    walked(m, room(rng, 4000).astype(np.float32), 1.1)
+    top = m.floors[0]
     m._rode_unseen(-7.4)
     assert abs(m.last["z"] + 6.3) < 1e-9 and close(move_point(m.T, 3.0, 4.0, 1.1), (3.0, 4.0, -6.3))
-    assert m.floor is not top and len(m.floors) == 2 and abs(m.level + 7.4) < 1e-9
-    # Back up, 0.3 m short by the accelerometer: the floor known from before, at its own level.
+    walked(m, room(rng, 4000).astype(np.float32) - (0, 0, 7.4), -6.3)
+    assert len(m.floors) == 2 and abs(m.floors[1].level + 6.3) < 1e-9
+    # Back up, 0.3 m short by the accelerometer: the floor known from before, at the height
+    # the device had in the car there, though it was carried lower for most of the walk.
+    for _ in range(20):
+        walked(m, room(rng, 4000).astype(np.float32) - (0, 0, 7.4), -6.6)
+    walked(m, room(rng, 4000).astype(np.float32) - (0, 0, 7.4), -6.3)
+    assert top.lift_z == 1.1 and m.floors[1].level < -6.5
     m._rode_unseen(7.1)
-    assert m.floor is top and m.level == 0.0 and abs(m.last["z"] - 1.1) < 1e-9
+    assert abs(m.last["z"] - 1.1) < 1e-9 and m._floor_at(m.last["z"]) is top
     assert m.arriving is None and m.ride_z0 is None and len(m.floors) == 2
+    # And down again, to the height it left that floor at.
+    m._rode_unseen(-7.6)
+    assert abs(m.last["z"] + 6.3) < 1e-9
+
+
+def test_a_floor_reached_by_the_stairs_is_the_floor_a_lift_comes_back_to():
+    # What went wrong in the field: down two floors by the stairs, two more
+    # by lift, and up four by lift. Counted in rides that is two floors above
+    # the start, where nothing was mapped, so the map was not laid back on.
+    rng = np.random.default_rng(8)
+    m = bare_node(1.1)
+    cloud = room(rng, 4000).astype(np.float32)
+    for _ in range(50):
+        walked(m, cloud, 1.1)
+    top = m.floors[0]
+    for z in np.arange(1.1, -6.3, -0.15):          # the stairs, a cloud every 0.15 m down
+        walked(m, cloud + (0, 0, z - 1.1), z)
+    for _ in range(50):
+        walked(m, cloud - (0, 0, 7.4), -6.3)       # two floors down, and a walk there
+    stairs = len(m.floors)
+    assert 3 <= stairs <= 8 and abs(m._floor_at(-6.3).level + 6.3) < 0.3, [f.level for f in m.floors]
+    assert abs(top.level - 1.1) < 0.4
+    m.ride_z0 = m.last["z"]
+    m._ride_ended(-7.5)                            # a lift, to a floor not seen before
+    assert m.arriving is None and abs(m.last["z"] + 13.8) < 1e-9
+    walked(m, cloud - (0, 0, 14.9), -13.8)
+    assert len(m.floors) == stairs + 1
+    m.ride_z0 = m.last["z"]
+    m._ride_ended(14.8)                            # and up to where the walk began
+    assert m.arriving is top and abs(m.last["z"] - 1.0) < 1e-9
+
+
+def test_a_ride_seen_only_when_over_still_draws_its_way_down():
+    m = bare_node(1.1)
+    assert m._height(1.1) == 1.1
+    m._rode_unseen(-11.8)
+    # Point-LIO's height is the new floor's at once; what is published goes there in steps.
+    out = [m._height(m.last["z"] + 0.01 * i) for i in range(40)]
+    steps = [abs(b - a) for a, b in zip([1.1] + out, out)]
+    assert max(steps) <= 0.4 + 1e-9 and 25 <= sum(s > 0.2 for s in steps) <= 31, steps
+    assert m.late_step == 0.0 and abs(out[-1] - (1.1 - 11.8 + 0.39)) < 1e-9
+    # One floor takes its two seconds, not less: a trajectory of two points is no line.
+    m._rode_unseen(3.4)
+    out = [m._height(m.last["z"]) for i in range(30)]
+    assert 18 <= sum(b != a for a, b in zip(out, out[1:])) + 1 <= 23 and out[-1] == m.last["z"]
+    # A ride that starts before it has got there starts from the floor, not from half-way.
+    m._rode_unseen(-3.4)
+    m._height(m.last["z"])
+    m.z_hist, m.leaving, m.q_hist, m.gyro, m.raw_seq = [(5.0, m.z_out)], None, [], Gyro(), 7
+    m.last.update(q=(0.0, 0.0, 0.0, 1.0), stamp=rospy.Time(5.0), child="body")
+    m._kill_lio = lambda: None
+    m._ride_started(6.0)
+    assert m.ride_z0 == m.last["z"] and m.late_step == 0.0
+
+
+def carried(plumb, slope, seconds, speed_up=0.0, t0=100.0):
+    """Feed plumb a walk in a map where a level floor falls by slope (m/m along
+    x, y): the device turning and nodding as it goes, stepping at 1.7 Hz, and
+    gaining speed_up m/s along x over the walk. Returns where it ends."""
+    n = math.sqrt(slope[0] ** 2 + slope[1] ** 2 + 1)
+    up = (slope[0] / n, slope[1] / n, 1 / n)             # which way is up, in the map
+    w, step = 2 * math.pi * 1.7, 2.0                     # the steps: 2 m/s² back and forth
+    push = speed_up / seconds
+    at = (0.0, 0.0)
+    for i in range(int(seconds * 200) + 1):
+        t = i / 200
+        q = quat(0.15 * math.sin(3 * t), 0.2 * math.cos(2 * t), 0.5 * t)   # body in the map
+        if i % 20 == 0:
+            at = (0.3 * t + push * t * t / 2 - step / w / w * math.sin(w * t), -step / w / w * math.cos(1.3 * w * t) / 1.69)
+            plumb.add_pose(t0 + t - 0.05, *at)           # stamped a little behind the IMU, as they are
+        f = (9.81 * up[0] + push + step * math.sin(w * t), 9.81 * up[1] + step * math.cos(1.3 * w * t), 9.81 * up[2])
+        plumb.add(t0 + t, q, *move_point((q_inv(q), (0.0, 0.0, 0.0)), *f))
+    return at
+
+
+def test_the_accelerometer_says_how_the_map_is_tilted():
+    for slope in ((0.04, -0.015), (-0.06, 0.07), (0.0, 0.0)):
+        plumb = Plumb(100.0)
+        carried(plumb, slope, 10.0)
+        got = plumb.slope()
+        # To 0.35°: the steps do not average out of a window that ends in the middle of one.
+        assert got is not None and math.hypot(got[0] - slope[0], got[1] - slope[1]) < 0.006, (slope, got)
+    # Walking off from a standstill is not a tilt: 1.5 m/s gained in 8 s would read as 1.1°.
+    plumb = Plumb(100.0)
+    carried(plumb, (0.0, 0.0), 8.0, speed_up=1.5)
+    got = plumb.slope()
+    assert math.hypot(*got) < 0.006, got
+    raw = [sum(r[k] for r in plumb.rows) / sum(r[5] for r in plumb.rows) for k in (2, 4)]
+    assert raw[0] / raw[1] > 0.015, raw
+    # Only the last seconds count, and too few say nothing.
+    plumb = Plumb(100.0)
+    carried(plumb, (0.0, 0.0), 30.0)
+    assert len(plumb.rows) == Plumb.MAX_S
+    plumb = Plumb(100.0)
+    carried(plumb, (0.04, 0.0), Plumb.SKIP_S + Plumb.MIN_S - 1.0)
+    assert plumb.slope() is None
+    # Nor do samples without a pose near them: a Point-LIO that has stopped talking.
+    plumb = Plumb(100.0)
+    plumb.add_pose(100.0, 0.0, 0.0)
+    plumb.add(103.0, (0.0, 0.0, 0.0, 1.0), 0.0, 0.0, 9.81)
+    assert plumb.slope() is None and not plumb.rows
+
+
+def test_a_frame_tied_tilted_is_levelled_where_the_device_stands():
+    # The pose a ride began with was pitched and rolled a few degrees more than
+    # the device was; the new instance, level in itself, was tied to it.
+    lean = q_turn((math.radians(1.5), math.radians(-4.0), 0.0))
+    here = (12.0, -3.0, 9.4)
+    T = tie_frames(here, q_mul(lean, quat(0.0, 0.0, 2.1)), (0.5, 0.2, 0.1), quat(0.0, 0.0, 0.3))
+    floor = [(0.5 + dx, 0.2 + dy, 0.1) for dx, dy in ((10.0, 0.0), (0.0, 10.0), (-7.0, 4.0))]   # level, in truth
+    assert max(abs(move_point(T, *p)[2] - here[2]) for p in floor) > 0.6
+    # In that frame up is the lean's z axis, which is what the accelerometer reads there.
+    up = move_point((lean, (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0)
+    m = bare_node(9.4)
+    m.T = T
+    plumb = Plumb(100.0)
+    carried(plumb, (up[0] / up[2], up[1] / up[2]), 9.0, speed_up=0.8)
+    m._level(plumb, (0.5, 0.2, 0.1))
+    assert close(move_point(m.T, 0.5, 0.2, 0.1), here)
+    assert max(abs(move_point(m.T, *p)[2] - here[2]) for p in floor) < 0.04, [move_point(m.T, *p) for p in floor]
+    assert abs(yaw_of(m.T[0]) - yaw_of(T[0])) < math.radians(0.2)
+    # A level one stays as it is, and so does any frame the accelerometer has said too little about.
+    for slope, seconds in (((0.0, 0.0), 9.0), ((0.07, 0.0), 3.0)):
+        m.T = T
+        plumb = Plumb(100.0)
+        carried(plumb, slope, seconds)
+        m._level(plumb, (0.5, 0.2, 0.1))
+        assert close(m.T[0], T[0], 2e-3) and close(m.T[1], T[1], 0.03), (slope, m.T, T)
+    # Nor is a tilt believed that no pose has ever had.
+    plumb = Plumb(100.0)
+    carried(plumb, (0.3, 0.0), 9.0)
+    m._level(plumb, (0.5, 0.2, 0.1))
+    assert m.T == T
 
 
 def yaw_of(q):

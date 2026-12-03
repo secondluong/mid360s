@@ -24,13 +24,14 @@ def pushes(*segments):
 
 def run(acc, seconds, lio_follows=False, shake=0.03, bias=(0.0, 0.0, 0.0),
         pitch=lambda t: 0.3, walk=None, lio=True, reach=lambda t: 1.3, seed=1, log=None,
-        spin=lambda t: 0.0):
+        spin=lambda t: 0.0, shake_walk=1.5):
     """Hold the device `pitch` rad nose-up and move it vertically by `acc`.
 
     spin: rad/s the holder turns on the spot.
 
     lio_follows: Point-LIO reports the true height (stairs) instead of none (lift).
-    walk: (t_from, t_to, m/s) horizontal walking, with a walker's shake.
+    walk: (t_from, t_to, m/s) horizontal walking, with a walker's shake
+    (shake_walk m/s² of noise; the 1.5 is far rougher than the walks recorded).
     reach: how far the lidar sees sideways, m (a lift car: about 1.3).
     log: a file to write what the detector is fed, in map_frame's format.
     """
@@ -51,7 +52,7 @@ def run(acc, seconds, lio_follows=False, shake=0.03, bias=(0.0, 0.0, 0.0),
         th = pitch(t)
         rate = (pitch(t + dt) - th) / dt
         f = G + a
-        n = 1.5 if walking else shake
+        n = shake_walk if walking else shake
         sample = (
             -math.sin(th) * f + bias[0] + rng.gauss(0, n),
             bias[1] + rng.gauss(0, n),
@@ -151,8 +152,8 @@ def test_a_ride_the_hand_was_too_busy_for_is_caught_when_it_stops():
     # nor when Point-LIO saw the height change with it (picked up, put down).
     events, _ = run(LIFT_UP, 20, pitch=pitch, lio_follows=True)
     assert kinds(events) == ["reject", "reject"]
-    # nor when we walked out before the second push.
-    events, _ = run(LIFT_UP, 20, pitch=pitch, walk=(8, 11, 0.6))
+    # nor when we walked further than a car is wide before the second push.
+    events, _ = run(LIFT_UP, 20, pitch=pitch, walk=(7, 12, 0.6))
     assert "late" not in kinds(events)
     # And the ride after it is followed as usual.
     twice = pushes((5, 0), (1.5, 0.8), (6, 0), (1.5, -0.8), (8, 0), (1.5, -0.8), (6, 0), (1.5, 0.8))
@@ -173,13 +174,36 @@ def test_a_push_while_walking_is_not_a_lift():
 
 
 def test_the_stop_of_a_ride_that_was_not_followed_is_not_a_new_ride():
-    # Its start was turned down (walking in), so the car stopping must not
-    # read as a ride the other way. The ride after it is followed again.
+    # Its start was turned down (the lidar saw a room), so the car stopping
+    # must not read as a ride the other way. The ride after it is followed again.
     twice = pushes((5, 0), (1.5, 0.8), (6, 0), (1.5, -0.8), (8, 0), (1.5, 0.8), (6, 0), (1.5, -0.8))
-    events, _ = run(twice, 40, walk=(3, 6.5, 0.6))
+    events, _ = run(twice, 40, reach=lambda t: 4.2 if t < 8 else 1.3)
     assert kinds(events) == ["reject", "reject", "start", "stop"]
     assert "not followed" in events[1][1]
     assert abs(events[3][1] - 9.0) < 0.4
+
+
+def test_stepping_about_as_the_car_starts_does_not_lose_the_ride():
+    # Still taking steps in the car as it starts: not to be trusted there and
+    # then, but the car stopping settles it.
+    events, h = run(LIFT_UP, 20, walk=(3, 6.5, 0.6))
+    assert kinds(events) == ["reject", "late"]
+    assert abs(events[1][1] - h) < 0.6, (events, h)
+
+
+def test_moving_about_in_the_car_does_not_end_the_ride():
+    # 1.8 m to and fro between the pushes; a car is that wide.
+    events, h = run(LIFT_UP, 20, walk=(7, 10, 0.6), shake_walk=0.2)
+    assert kinds(events) == ["start", "stop"]
+    assert abs(events[1][1] - h) < 0.5, (events, h)
+
+
+def test_a_stop_is_seen_though_the_wearer_keeps_moving():
+    # The accelerometer never goes quiet, so no push is seen to end.
+    events, h = run(LIFT_UP, 24, walk=(11, 24, 0.05), shake_walk=0.3)
+    assert kinds(events) == ["start", "stop"]
+    assert abs(events[1][1] - h) < 1.0, (events, h)
+    assert events[1][2] < 14 + 4.5
 
 
 def test_walking_and_stopping_is_not_a_lift():
@@ -198,7 +222,7 @@ def test_no_point_lio_no_verdict():
 def test_ride_without_a_stop_ends_when_we_walk_off():
     events, _ = run(pushes((5, 0), (1.5, 0.8)), 30, walk=(12, 20, 1.0))
     assert kinds(events) == ["start", "abort"]
-    assert events[1][2] < 12 + 1.0 / 1.0 + 1.0
+    assert events[1][2] < 12 + 2.5 / 1.0 + 1.0
 
 
 def test_ride_without_a_stop_ends_when_the_space_opens_up():

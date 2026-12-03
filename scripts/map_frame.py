@@ -14,6 +14,8 @@ downstream it is still one map, with the floors stacked at their real heights.
 The heading across the ride is the gyro's, from the last pose before the car to
 a few seconds after it (_orientation_for_ride, _leave_car): inside the car and
 in its doorway Point-LIO's own was off by several degrees.
+Which way is up comes from the accelerometer, averaged over those same seconds
+(Plumb, _level): the new frame is tilted until gravity is straight down in it.
 When the lift stops at a floor that was mapped before, the new instance's frame
 is then fitted to that map by the walls and the ceiling (Floor, _back_on_floor).
 
@@ -58,23 +60,28 @@ BEFORE_CAR_S = 30.0    # how far back the heading may be taken from (_orientatio
 EXIT_POSES = 80        # poses outside the car before the heading is taken again (8 s)
 EXIT_MEAN = 20         # of which the last so many are averaged
 EXIT_GIVE_UP_S = 40.0  # after the ride: not out of the car that long by then, the heading stays
+LEVEL_MAX_DEG = 10.0   # a tilt beyond this is not believed of the accelerometer (_level)
+LATE_POSES = 20        # a ride seen only when over: its height is travelled in this many poses (2 s),
+LATE_STEP_M = (0.15, 0.4)   # at this much a pose at least and at most
 
 # Coming back to a floor already mapped (Floor, find_floor).
 CELL = 0.1             # m, the grid a floor's walls are remembered on
 FLOOR_HALF_M = 16.0    # how far around the device the walls are compared
 FLOOR_SHIFT_M = 1.5    # the most the map is moved to fit, each way
-FLOOR_TURN_DEG = 5.0   # and turned
+FLOOR_TURN_DEG = 5.0   # and turned,
+FLOOR_WIDE_DEG = 12.0  # or this far when that is not enough (find_floor)
 FLOOR_FIT = 0.6        # share of the new wall cells that must land on old ones
-FLOOR_SAME_M = 1.2     # ride heights within this are the same floor
+FLOOR_SAME_M = 1.2     # the device this close to the height a floor was walked at is on that floor
 FLOOR_CLOUDS = 40      # scans the fit is made with: the last ones, once Point-LIO has settled
 REFIT_CLOUDS = 100     # scans after that for the second, finer fit (10 s of walking)
-REFIT_SHIFT_M = 0.8
+REFIT_SHIFT_M = 2.5    # the first fit can leave 4° of turn, and that is 1.5 m after 10 s of walking
 REFIT_TURN_DEG = 3.0
+REFIT_WIDE_DEG = 6.0
 TOP_CELL = 0.2         # m, the grid the ceiling's height is remembered on
 TOP_MIN = 200          # ceiling cells seen both times, for the height to be taken from them
 TOP_SPREAD_M = 0.15    # and half of them within this of each other
 TOP_REACH_M = 2.0      # they must spread this far (std, both ways) for a slope to be taken from them
-TOP_SLOPE = 0.07       # the steepest slope believed, m/m (4°)
+TOP_SLOPE = 0.18       # the steepest slope believed, m/m (10°); a new instance has come out 5.4° tilted
 
 # Point-LIO frame → map frame: rotation (x, y, z, w), then translation.
 IDENTITY = ((0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0))
@@ -186,7 +193,8 @@ def tie_frames(hold_xyz, hold_q, new_xyz, new_q):
 
     All of the rotation, not only the heading: a Point-LIO started in a lift
     car, in the hand, came up 2° off level both times it was measured, and the
-    floor it then mapped sloped by as much.
+    floor it then mapped sloped by as much. The held pose's own tilt comes
+    with it; that is measured and taken out afterwards (Plumb).
     """
     q = q_mul(hold_q, q_inv(new_q))
     x, y, z = move_point((q, (0.0, 0.0, 0.0)), *new_xyz)
@@ -225,6 +233,79 @@ def shift_frame(T, yaw, pivot, d, slope=(0.0, 0.0)):
     return (q, t)
 
 
+class Plumb:
+    """Which way is up in the map frame, by the accelerometer.
+
+    A new instance's frame is tied to the last pose of the old one, and gets
+    that pose's tilt with it. After two floors of stairs Point-LIO's map lay
+    2.3° off level: the floor there rose 0.66 m in 20 m of walking, and the
+    accelerometer, turned into the map by the pose, read that same slope
+    whichever way the device faced. Every instance after it had the tilt handed
+    on, and back where the walk began the ceiling was 3° out.
+
+    The accelerometer turned into the map frame is gravity plus the wearer's
+    own acceleration. Over a window that averages to the change of speed over
+    its length, which the poses give, so what is left is gravity. On a map
+    known to be level, 6 s of walking read within 0.4° of it mostly and 1.2°
+    at worst, 12 s within 0.3° and 0.9°.
+    """
+
+    SKIP_S = 2.0       # after the instance is tied: its first poses still swing (5° in one window)
+    MIN_S = 5.0        # less than this is not averaged
+    MAX_S = 15         # the last so many seconds are: the frame creeps on the way out of a car
+    SPEED_S = 0.5      # the speed is taken over this much of the track
+
+    def __init__(self, t0):
+        self.t0 = t0
+        self.rows = []     # a second each: [first t, last t, sum x, sum y, sum z, samples, speed at first t]
+        self.track = collections.deque()   # (t, x, y) of the last poses
+        self.v = None      # m/s along x and y, by them
+
+    def add_pose(self, t, x, y):
+        track = self.track
+        if track and not 0 < t - track[-1][0] < 0.4:
+            track.clear()   # poses lost, or another frame: no speed across that
+            self.v = None
+        track.append((t, x, y))
+        while t - track[0][0] > self.SPEED_S + 0.05:
+            track.popleft()
+        dt = t - track[0][0]
+        if dt >= 0.6 * self.SPEED_S:
+            self.v = ((x - track[0][1]) / dt, (y - track[0][2]) / dt)
+
+    def add(self, t, q, ax, ay, az):
+        """An accelerometer sample (m/s², body frame) and the body's orientation in the map then."""
+        if t < self.t0 + self.SKIP_S or self.v is None:
+            return
+        rows = self.rows
+        if not rows or t - rows[-1][0] >= 1.0:
+            rows.append([t, t, 0.0, 0.0, 0.0, 0, self.v])
+            del rows[:-self.MAX_S]
+        x, y, z = move_point((q, (0.0, 0.0, 0.0)), ax, ay, az)
+        row = rows[-1]
+        row[1] = t
+        row[2] += x
+        row[3] += y
+        row[4] += z
+        row[5] += 1
+
+    def slope(self):
+        """(along x, along y), m/m: how much the map's points have to rise for
+        it to be level. None if too little was seen to say."""
+        rows = self.rows
+        if not rows or self.v is None:
+            return None
+        seconds = rows[-1][1] - rows[0][0]
+        n = sum(r[5] for r in rows)
+        if seconds < self.MIN_S or n < 50 * seconds:
+            return None
+        v0 = rows[0][6]
+        x = sum(r[2] for r in rows) / n - (self.v[0] - v0[0]) / seconds
+        y = sum(r[3] for r in rows) / n - (self.v[1] - v0[1]) / seconds
+        z = sum(r[4] for r in rows) / n
+        return (x / z, y / z) if z > 0.5 * G else None
+
+
 def cloud_xyz(msg):
     """x, y, z of a PointCloud2 as an (n, 3) float32 array."""
     off = {f.name: f.offset for f in msg.fields}
@@ -259,14 +340,23 @@ def top_cells(xyz, z):
 
 class Floor:
     """What a floor looked like, so that the map can be laid back on it when a
-    lift brings the device there again."""
+    lift brings the device there again.
+
+    A floor is a height the device was carried at, whichever way it got
+    there. Counted in lift rides alone, a walk down the stairs and back up by
+    lift ended two floors above where it began, on a floor never seen.
+    """
 
     def __init__(self, level):
-        self.level = level     # ride heights added up, m
+        self.level = level     # the device's height in the map while on it, m (the mean)
+        self.lift_z = None     # and when it last stood in a lift car here
+        self.seen = 0
         self.cells = set()     # where its walls are
         self.top = {}          # cell → ceiling height
 
     def add(self, xyz, z):
+        self.seen += 1
+        self.level += (z - self.level) / self.seen
         self.cells.update(wall_cells(xyz, z).tolist())
         top = self.top
         for k, h in zip(*map(np.ndarray.tolist, top_cells(xyz, z))):
@@ -301,13 +391,18 @@ class Floor:
         return (float(mid), 0.0, 0.0) if hi - lo < TOP_SPREAD_M else None
 
 
-def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M, step_deg=0.5):
+def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M, step_deg=0.5, wide_deg=0.0):
     """Where new wall points xy (n, 2) fit remembered wall cells: (yaw rad about
     pivot, dx, dy, share of the new cells that land on or beside old ones).
 
     Occupancy grids around pivot, correlated for every turn and shift within
     turn_deg and shift_m. A fit that needs less moving is preferred a little,
     so that a plain corridor does not slide the map along itself.
+
+    Turns out to wide_deg are tried only when that found nothing, or its best
+    was the last turn it tried: after three rides and two other floors the
+    heading came back 7.5° out, and a search to 5° stopped at 5.0°. Each turn
+    costs 30 ms on an A55 with every callback waiting, so not always.
     """
     n = int(2 * FLOOR_HALF_M / CELL)
     lo = np.floor((np.asarray(pivot, np.float64) - FLOOR_HALF_M) / CELL) * CELL   # on the cells' own grid
@@ -329,24 +424,33 @@ def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M,
     shifts = np.arange(-m, m + 1) * CELL
     cost = 0.02 * np.hypot(shifts[:, None], shifts[None, :])
     idx = np.r_[n - m:n, 0:m + 1]   # shifts of -m … m cells sit at the corners of the correlation
-    best = None
-    for deg in np.arange(-turn_deg, turn_deg + 0.01, step_deg):
-        th = math.radians(deg)
-        rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
-        b = grid(np.floor(((xy - pivot) @ rot.T + pivot - lo) / CELL).astype(np.int64))
-        total = float(b.sum())
-        if total < 1:
-            continue
-        corr = np.fft.irfft2(fa * np.conj(np.fft.rfft2(b)), s=(n, n))
-        want = corr[np.ix_(idx, idx)] / total - cost - 0.002 * abs(deg)
-        i, j = np.unravel_index(want.argmax(), want.shape)
-        if best is None or want[i, j] > best[0]:
-            best = (want[i, j], th, i, j, b)
+
+    def look(turns, best):
+        for deg in turns:
+            th = math.radians(deg)
+            rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+            b = grid(np.floor(((xy - pivot) @ rot.T + pivot - lo) / CELL).astype(np.int64))
+            total = float(b.sum())
+            if total < 1:
+                continue
+            corr = np.fft.irfft2(fa * np.conj(np.fft.rfft2(b)), s=(n, n))
+            want = corr[np.ix_(idx, idx)] / total - cost - 0.002 * abs(deg)
+            i, j = np.unravel_index(want.argmax(), want.shape)
+            if best is None or want[i, j] > best[0]:
+                best = (want[i, j], deg, i, j, b)
+        return best
+
+    def fit(best):
+        _, _, i, j, b = best
+        return float((near * np.roll(b, (i - m, j - m), axis=(0, 1))).sum() / b.sum())
+
+    best = look(np.arange(-turn_deg, turn_deg + 0.01, step_deg), None)
+    if wide_deg > turn_deg and (best is None or abs(best[1]) > turn_deg - 0.01 or fit(best) < FLOOR_FIT):
+        more = np.arange(turn_deg + step_deg, wide_deg + 0.01, step_deg)
+        best = look(np.r_[-more[::-1], more], best)
     if best is None:
         return 0.0, 0.0, 0.0, 0.0
-    _, th, i, j, b = best
-    fit = float((near * np.roll(b, (i - m, j - m), axis=(0, 1))).sum() / b.sum())
-    return th, shifts[i], shifts[j], fit
+    return math.radians(best[1]), shifts[best[2]], shifts[best[3]], fit(best)
 
 
 def xyz_cloud(header, xyz):
@@ -443,11 +547,10 @@ class MapFrame:
         self.gen = 0
         self.T = IDENTITY
         self.ride_z0 = None    # map height where the current ride began
+        self.late_step = 0.0   # m a pose the published height may move, catching up with a ride seen late
         self.bridge = None     # held pose while Point-LIO restarts
         self.leaving = None    # after a ride, until the heading is taken again outside the car
-        self.level = 0.0       # ride heights added up since this map began
-        self.floors = []
-        self.floor = None      # the Floor the device is on
+        self.floors = []       # every Floor walked on in this map; a staircase is a few
         self.arriving = None   # a Floor known from before, after a ride that ended at its level
         self.refit = None      # that Floor and the scans since, until it is fitted a second time
         self.clouds = 0
@@ -486,6 +589,9 @@ class MapFrame:
             self.imu_t = t
             self.gyro.add(t, w.x, w.y, w.z)
             k = self.imu_scale
+            if self.leaving and self.q_hist and 0.0 <= t - self.q_hist[-1][0] < 0.4:
+                # The latest pose, turned on by the gyro to this sample.
+                self.leaving["up"].add(t, q_mul(self.q_hist[-1][1], self.gyro.q), a.x * k, a.y * k, a.z * k)
             if self.log:
                 self.log.row("i", t, a.x * k, a.y * k, a.z * k, w.x, w.y, w.z)
             for kind, val in self.det.add_imu(t, a.x * k, a.y * k, a.z * k, w.x, w.y, w.z):
@@ -525,6 +631,10 @@ class MapFrame:
         if self.last is None or self.bridge:
             return
         self.ride_z0 = next((z for t, z in reversed(self.z_hist) if t <= t0), self.last["z"])
+        if self.late_step:
+            # Still on its way to the floor the last ride ended at: from there.
+            self.ride_z0, self.late_step = self.last["z"], 0.0
+        self._in_a_car_at(self.ride_z0)
         rospy.logwarn("[map-frame] lift ride — restarting Point-LIO, holding the pose meanwhile")
         last = self.last
         self.bridge = {
@@ -573,19 +683,27 @@ class MapFrame:
             return
         z = self.ride_z0 + dh
         self.ride_z0 = None
-        self.level += dh
-        near = min(self.floors, key=lambda f: abs(f.level - self.level), default=None)
-        if near is not None and abs(near.level - self.level) < FLOOR_SAME_M:
-            self.arriving = near if near.cells else None
-            self.floor = near
-        else:
-            self.arriving = None
-            self.floor = Floor(self.level)
-            self.floors.append(self.floor)
+        near = self._floor_at(z, new=False)
+        self.arriving = near if near and near.cells else None
         if self.bridge:
             self.bridge["z"] = z
         else:
             self._pin_height(z)
+
+    def _floor_at(self, z, new=True):
+        """The Floor a device at height z is on; one is begun if none is, or None."""
+        near = min(self.floors, key=lambda f: abs(f.level - z), default=None)
+        if near is None or abs(near.level - z) >= FLOOR_SAME_M:
+            if not new:
+                return None
+            near = Floor(z)
+            self.floors.append(near)
+        return near
+
+    def _in_a_car_at(self, z):
+        floor = self._floor_at(z, new=False)
+        if floor:
+            floor.lift_z = z
 
     def _rode_unseen(self, dh):
         """A ride known only now that the car has stopped: its start was
@@ -597,18 +715,30 @@ class MapFrame:
         is; only the height is put right, so that this floor is not drawn on
         the last one. Until the next ride restarts it, Point-LIO's own map
         does have both floors at one height.
+
+        The frame moves at once. The height published travels there over the
+        next two seconds or so (_height), as it would have during the ride:
+        moved in one step, the trajectory had no way down from one floor to
+        the next, and in the field every ride of a wearer who kept moving was
+        one of these.
         """
         if self.last is None or self.bridge or self.ride_z0 is not None:
             return
         rospy.logwarn("[map-frame] a lift ride seen only now that it is over: %+.2f m — "
                       "height moved, Point-LIO left running", dh)
         self.ride_z0 = self.last["z"]
+        self._in_a_car_at(self.ride_z0)
         self._ride_ended(dh)
-        if self.floor.level != self.level:
-            # A floor from before: its own level rather than the rides added up.
-            self._pin_height(self.last["z"] + self.floor.level - self.level)
-            self.level = self.floor.level
+        if self.arriving:
+            # A floor from before: the height the device had in a car there, or
+            # failing that was walked at, rather than where this ride came out
+            # (0.3–0.8 m off when it was caught late).
+            known = self.arriving.lift_z
+            self._pin_height(self.arriving.level if known is None else known)
         self.arriving = None   # nothing is fitted without a new instance
+        if self.z_out is not None:
+            lo, hi = LATE_STEP_M
+            self.late_step = min(hi, max(lo, abs(self.last["z"] - self.z_out) / LATE_POSES))
 
     def _pin_height(self, z):
         """Shift the map frame so that Point-LIO's current height reads z."""
@@ -632,6 +762,11 @@ class MapFrame:
             # over a few poses; one big step reads as a jump downstream.
             step = 0.15 + 0.2 * abs(self.det.v)
             z = self.z_out + max(-step, min(step, self.ride_z0 + self.det.h - self.z_out))
+        elif self.late_step and self.z_out is not None:
+            if abs(z - self.z_out) > self.late_step:
+                z = self.z_out + math.copysign(self.late_step, z - self.z_out)
+            else:
+                self.late_step = 0.0
         self.z_out = z
         return z
 
@@ -663,7 +798,8 @@ class MapFrame:
                 held = (b["x"], b["y"], b["z"])
                 self.T = tie_frames(held, q_mul(b["q"], self.gyro.at(stamp)), (p.x, p.y, p.z), q)
                 self.bridge = None
-                self.leaving = {"q": b["q"], "poses": 0, "mono": None, "off": [], "clouds": []}
+                self.leaving = {"q": b["q"], "poses": 0, "mono": None, "off": [], "clouds": [],
+                                "up": Plumb(stamp)}
                 rospy.loginfo("[map-frame] Point-LIO is back after %.1fs — same map continues",
                               now - b["mono"])
             elif restarted or self.lost:
@@ -672,8 +808,10 @@ class MapFrame:
             outside = (self.reach or 0.0) > CAR_MAX_M
             if outside:
                 self.gyro.learn(stamp, q)   # in a lift car Point-LIO's heading is not to be learnt from
-            if self.leaving and self.ride_z0 is None:
-                self._leave_car(now, outside, stamp, (p.x, p.y, p.z), q)
+            if self.leaving:
+                self.leaving["up"].add_pose(stamp, *move_point(self.T, p.x, p.y, p.z)[:2])
+                if self.ride_z0 is None:
+                    self._leave_car(now, outside, stamp, (p.x, p.y, p.z), q)
             x, y, z = move_point(self.T, p.x, p.y, p.z)
             q = q_mul(self.T[0], q)
             self.q_hist.append((stamp, q_mul(q, q_inv(self.gyro.at(stamp))), outside))
@@ -702,6 +840,7 @@ class MapFrame:
         before the car is carried by the gyro until the device has been
         outside for a while, and the new instance's frame is turned to it
         there, about where the device is. No clouds until then (on_cloud).
+        The frame is levelled there as well (_level).
         """
         lv = self.leaving
         if lv["mono"] is None:
@@ -717,6 +856,7 @@ class MapFrame:
             self.q_hist.clear()   # those were in the frame as it was
             rospy.loginfo("[map-frame] out of the lift car — heading taken again: Point-LIO had turned "
                           "%+.1f° that the gyro had not", -math.degrees(angle))
+            self._level(lv["up"], raw_xyz)
             if self.arriving and lv["clouds"]:
                 self._back_on_floor(self.arriving, np.concatenate(lv["clouds"][-FLOOR_CLOUDS:]), raw_xyz)
             self.arriving = None
@@ -725,6 +865,25 @@ class MapFrame:
             self.arriving = None
             rospy.loginfo("[map-frame] still in a small room %.0f s after the ride — heading left as it is",
                           EXIT_GIVE_UP_S)
+            self._level(lv["up"], raw_xyz)
+
+    def _level(self, plumb, raw_xyz):
+        """Tilt the frame, about where the device is, until gravity is straight
+        down in it. Before any cloud of this instance has gone out: afterwards
+        the walls already drawn would not move with it."""
+        slope = plumb.slope()
+        if slope is None:
+            rospy.loginfo("[map-frame] too little from the accelerometer to level the map by — tilt left as it is")
+            return
+        tilt = math.degrees(math.atan(math.hypot(*slope)))
+        if tilt > LEVEL_MAX_DEG:
+            rospy.logwarn("[map-frame] the accelerometer has the map %.1f° off level, which is not believed — "
+                          "tilt left as it is", tilt)
+            return
+        move = shift_frame(IDENTITY, 0.0, move_point(self.T, *raw_xyz), (0.0, 0.0, 0.0), slope)
+        self.T = (q_mul(move[0], self.T[0]), move_point(move, *self.T[1]))
+        rospy.loginfo("[map-frame] levelled by the accelerometer: the map lay %.1f° off (a level floor "
+                      "rose %+.3f, %+.3f m/m in it)", tilt, -slope[0], -slope[1])
 
     def _back_on_floor(self, floor, xyz, raw_xyz):
         """A lift has brought the device to a floor it mapped before: lay the
@@ -740,25 +899,27 @@ class MapFrame:
         xyz = xyz @ np.asarray(q_matrix(q), np.float32).T + np.asarray(t, np.float32)
         here = move_point(self.T, *raw_xyz)
         self.refit = {"floor": floor, "clouds": []}
-        self._lay_on(floor, xyz, here, FLOOR_TURN_DEG, FLOOR_SHIFT_M, 0.5, False)
+        self._lay_on(floor, xyz, here, (FLOOR_TURN_DEG, FLOOR_WIDE_DEG, 0.5), FLOOR_SHIFT_M, False)
 
     def _fit_again(self, header):
         """Returns the scans held back since _back_on_floor as one cloud, in the frame as it now is."""
         rf, self.refit = self.refit, None
         xyz = np.concatenate(rf["clouds"])
         here = (self.last["x"], self.last["y"], self.last["z"])
-        T = self._lay_on(rf["floor"], xyz, here, REFIT_TURN_DEG, REFIT_SHIFT_M, 0.25, True)
+        T = self._lay_on(rf["floor"], xyz, here, (REFIT_TURN_DEG, REFIT_WIDE_DEG, 0.25), REFIT_SHIFT_M, True)
         if T is not None:
             xyz = xyz @ np.asarray(q_matrix(T[0]), np.float32).T + np.asarray(T[1], np.float32)
         k = np.floor(xyz / CELL).astype(np.int64) + (1 << 20)
         _, first = np.unique((k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2], return_index=True)
         return xyz_cloud(header, xyz[first])
 
-    def _lay_on(self, floor, xyz, here, turn_deg, shift_m, step_deg, slope):
+    def _lay_on(self, floor, xyz, here, turns, shift_m, slope):
         """Fit map-frame points xyz, seen from here, to floor and move the
-        frame by what it takes. Returns that move as a transform, or None."""
+        frame by what it takes. Returns that move as a transform, or None.
+        turns: (degrees tried first, degrees tried at most, step)."""
+        turn_deg, wide_deg, step_deg = turns
         walls = xyz[(xyz[:, 2] > here[2] + 0.2) & (xyz[:, 2] < here[2] + 1.5), :2].astype(np.float64)
-        yaw, dx, dy, fit = find_floor(floor.cells, walls, here[:2], turn_deg, shift_m, step_deg)
+        yaw, dx, dy, fit = find_floor(floor.cells, walls, here[:2], turn_deg, shift_m, step_deg, wide_deg)
         if fit < FLOOR_FIT:
             rospy.loginfo("[map-frame] this floor was mapped before, but what is seen now does not fit "
                           "it (%d%%) — left as dead reckoning has it", 100 * fit)
@@ -768,12 +929,11 @@ class MapFrame:
         up = floor.height_off(moved, here[2], slope)
         by = "the ceiling"
         if up is None or abs(up[0]) > 1.5:
-            up, by = (floor.level - self.level, 0.0, 0.0), "the rides cancelling"
+            up, by = (floor.level - here[2], 0.0, 0.0), "the height it was walked at before"
         # The plane is given at (0, 0); the tilt is made about the device.
         px, py = here[0] + dx, here[1] + dy
         move = shift_frame(IDENTITY, yaw, here, (dx, dy, up[0] + up[1] * px + up[2] * py), up[1:])
         self.T = (q_mul(move[0], self.T[0]), move_point(move, *self.T[1]))
-        self.level = floor.level
         rospy.logwarn("[map-frame] back on a floor mapped before — laid on it: moved %+.2f, %+.2f m, turned "
                       "%+.1f° (%d%% of the walls fit), height %+.2f m by %s, tilt %.1f°", dx, dy,
                       math.degrees(yaw), 100 * fit, up[0] + up[1] * px + up[2] * py, by,
@@ -784,9 +944,10 @@ class MapFrame:
         self.gen += 1
         self.T = IDENTITY
         self.ride_z0 = None
+        self.late_step = 0.0
         self.bridge = None
         self.leaving = None
-        self.level, self.floors, self.floor, self.arriving, self.refit = 0.0, [], None, None, None
+        self.floors, self.arriving, self.refit = [], None, None
         self.lost = False
         self.det.reset()
         self.q_hist.clear()
@@ -811,7 +972,7 @@ class MapFrame:
                 if self.log:
                     self.log.row("s", self.imu_t, reach)
             # Inside the car there is nothing to map, and its height is not Point-LIO's.
-            if self.bridge or self.lost or self.ride_z0 is not None:
+            if self.bridge or self.lost or self.ride_z0 is not None or self.late_step:
                 return
             if self.leaving:
                 # On the way out the frame is still to be turned (_leave_car). Kept
@@ -841,10 +1002,7 @@ class MapFrame:
         if remember:
             xyz = cloud_xyz(msg)
             with self.lock:
-                if self.floor is None:
-                    self.floor = Floor(self.level)
-                    self.floors.append(self.floor)
-                self.floor.add(xyz, z)
+                self._floor_at(z).add(xyz, z)
 
     # ── Held pose while Point-LIO restarts ───────────────────────────
 

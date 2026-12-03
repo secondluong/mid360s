@@ -11,11 +11,13 @@ produced one in the field. A ride is only called when, during the push, the
 device was also held steady, Point-LIO saw it neither climb nor walk, and the
 lidar saw a space the size of a lift car.
 
-A hand that was not steady just then does not make the ride go away, and a
-ride that is missed draws the next floor on top of this one. So when only the
-hand was against it, the push is followed all the same, and if the matching
-push the other way comes, with Point-LIO and the lidar still seeing a
-standing car, the ride is reported then, as "late".
+Whoever wears the device will not stand still for it, and a ride that is
+missed draws the next floor on top of this one. So when only the wearer was
+against it (the hand not steady, a step or two as the car starts), the push
+is followed all the same, and if the matching push the other way comes while
+the lidar still sees a car and Point-LIO no change of height, the ride is
+reported then, as "late". Nor does moving about in the car end a ride that
+was seen to start: only leaving the car does.
 
 No ROS and no numpy, so the logic can be tested anywhere.
 """
@@ -48,15 +50,17 @@ class RideDetector:
                          # as the car starts, 0.45 rad/s on the ride that was missed for it.
     TILT_MAX = 20.0      # degrees "up" moved in the body; a real ride had 8
     LIO_FRESH_S = 0.6
-    LIO_MAX_XY = 0.3     # m: nobody walks while the car starts
+    LIO_MAX_XY = 0.3     # m moved while the car starts: taking steps
     SCANS_MIN = 3
 
     # The ride
     STOP_FRAC = 0.25     # of top speed: slower than this is stopped
     STOP_V = 0.15        # m/s
+    STOP_HOLD_S = 4.0    # that slow for this long is stopped, pushes or not. Lifts
+                         # creep the last of the way: up to 2.6 s on the rides recorded.
+    STOP_SETTLE_S = 1.0  # the height is then the one this long after it slowed
     MIN_DH = 0.8         # m: less is not a change of floor
     RIDE_MAX_S = 90.0
-    RIDE_MAX_XY = 1.0    # m moved since the ride began: we left the car
     OPEN_SCANS = 10      # this many scans in a row reaching past the car
     IMU_GAP_S = 0.2
 
@@ -90,8 +94,8 @@ class RideDetector:
         """Point-LIO's pose, on the IMU clock, in a frame that survives restarts."""
         self._poses.append((t, x, y, z))
         sh = self._shadow
-        if sh and sh["pose"] and math.dist(sh["pose"][1:3], (x, y)) > self.RIDE_MAX_XY:
-            self._shadow = None   # walked out: it was not a ride
+        if sh and sh["pose"] and math.dist(sh["pose"][1:3], (x, y)) > self.car_max_m:
+            self._shadow = None   # further than a car is wide: it was not a ride
         while self._poses[0][0] < t - 30.0:
             self._poses.popleft()
 
@@ -137,7 +141,6 @@ class RideDetector:
         if sh:
             sh["v"] += u * dt
             sh["h"] += sh["v"] * dt
-            sh["top"] = max(sh["top"], abs(sh["v"]))
             if t - sh["t0"] > self.RIDE_MAX_S:
                 self._shadow = None
         if self.state == IDLE:
@@ -186,6 +189,7 @@ class RideDetector:
                     self._v_top = abs(self.v)
                     self._xy = start[1:3]
                     self._in_push = False
+                    self._t_fast, self._slowed = t, None
                     events.append(("start", self._t0 - self.BOX_S / 2))
             elif t - self._t0 > self.PUSH_MAX_S:
                 self._base = mean
@@ -198,14 +202,26 @@ class RideDetector:
                 self._in_push = True
             self.h += self.v * dt
             self._v_top = max(self._v_top, abs(self.v))
+            slow = abs(self.v) <= max(self.STOP_FRAC * self._v_top, self.STOP_V) or self.v * self._sign < 0
+            if not slow:
+                self._t_fast, self._slowed = t, None
+            elif self._slowed is None and t - self._t_fast >= self.STOP_SETTLE_S:
+                self._slowed = (self._v_all, self._h_all, t)
             if self._in_push and t - self._t_open >= self.END_HOLD_S:
                 self._in_push = False
-                if abs(self.v) <= max(self.STOP_FRAC * self._v_top, self.STOP_V) or self.v * self._sign < 0:
+                if slow:
                     events.append(self._stopped(t))
+            elif t - self._t_fast >= self.STOP_HOLD_S:
+                # A wearer on the move keeps the accelerometer busy, so the
+                # stopping push never ends; the speed is gone all the same.
+                events.append(self._stopped(t, self._slowed))
             if self.state == RIDE:
                 why = self._left_the_car(t)
                 if why:
-                    events.append(self._abort(why))
+                    # Out of the car, so it has stopped. If the speed says so
+                    # too, that was the ride; if not, the start was no start.
+                    events.append(self._stopped(t, self._slowed) if slow and t - self._t_ride < self.RIDE_MAX_S
+                                  else self._abort(why))
         return events
 
     def _vertical(self, dt, ax, ay, az, gx, gy, gz):
@@ -259,16 +275,18 @@ class RideDetector:
         sh, self._shadow = self._shadow, None
         if prev and t - prev[0] < self.RIDE_MAX_S and -2.0 < self.v / prev[1] < -0.5:
             return None, (sh and self._rode_unseen(t, sh)) or "the stop of a ride that was not followed"
-        hand, lidar = self._hand_busy(), self._lidar_disagrees(t)
-        if hand or lidar:
+        lidar = self._lidar_disagrees(t)
+        busy = None if lidar else self._wearer_busy()
+        if busy or lidar:
             self._unmatched = (t, self.v)
             if not lidar:
-                self._shadow = {"t0": self._t0, "v": self._v_all, "h": self._h_all, "top": abs(self.v),
+                self._shadow = {"t0": self._t0, "v": self._v_all, "h": self._h_all,
                                 "pose": self._pose_at(self._t0 - self.BOX_S / 2)}
-            return None, hand or lidar
+            return None, lidar or busy
         return self._pose_at(self._t_open - self.BOX_S / 2), None
 
-    def _hand_busy(self):
+    def _wearer_busy(self):
+        """Why this push cannot be trusted on its own, though it may well be a lift."""
         rough = math.sqrt(self._rough / max(self._n, 1))
         if rough > self.ROUGH_MAX:
             return "shaking %.1f m/s²" % rough
@@ -279,9 +297,14 @@ class RideDetector:
         tilt = math.degrees(math.acos(max(-1.0, min(1.0, dot))))
         if tilt > self.TILT_MAX:
             return "tilted %.0f°" % tilt
+        lag = self.BOX_S / 2
+        a, b = self._pose_at(self._t0 - lag), self._pose_at(self._t_open - lag)
+        if math.dist(a[1:3], b[1:3]) > self.LIO_MAX_XY:
+            return "walking %.2f m" % math.dist(a[1:3], b[1:3])
         return None
 
     def _lidar_disagrees(self, t):
+        """Why this push was not a lift, whatever the wearer was doing."""
         # The smoothed signal trails the motion by half a window.
         lag = self.BOX_S / 2
         a = self._pose_at(self._t0 - lag)
@@ -291,7 +314,7 @@ class RideDetector:
         if abs(b[3] - a[3]) > max(0.1, 0.2 * abs(self._h_open)):
             # Stairs, a ramp, being picked up.
             return "Point-LIO saw the height change %+.2f m" % (b[3] - a[3])
-        if math.dist(a[1:3], b[1:3]) > self.LIO_MAX_XY:
+        if math.dist(a[1:3], b[1:3]) > self.car_max_m:
             return "walking %.2f m" % math.dist(a[1:3], b[1:3])
         reach = [r for ts, r in self._scans if ts >= self._t0 - lag]
         if len(reach) < self.SCANS_MIN:
@@ -304,7 +327,7 @@ class RideDetector:
         """How far the ride went that shadow sh followed, now that the car has
         stopped; None if Point-LIO saw the height change with it. (A shadow
         does not live to see the lidar reach past a car, or a walk.)"""
-        dh = self._height(sh["v"], sh["h"], sh["top"], t - sh["t0"])
+        dh = self._height(sh["v"], sh["h"], t - sh["t0"])
         a, b = sh["pose"], self._pose_at(t)
         if abs(dh) < self.MIN_DH or a is None or b is None or abs(b[3] - a[3]) > max(0.2, 0.1 * abs(dh)):
             return None
@@ -314,32 +337,33 @@ class RideDetector:
         if t - self._t_ride > self.RIDE_MAX_S:
             return "no stop seen"
         p = self._poses[-1] if self._poses else None
-        if p and p[0] > self._t_ride and math.dist(p[1:3], self._xy) > self.RIDE_MAX_XY:
-            return "walked away"
+        if p and p[0] > self._t_ride and math.dist(p[1:3], self._xy) > self.car_max_m:
+            return "walked away"   # further than a car is wide
         late = [r for ts, r in self._scans if ts > self._t_ride][-self.OPEN_SCANS:]
         if len(late) == self.OPEN_SCANS and min(late) > 1.5 * self.car_max_m:
             return "lidar reaches %.1f m" % min(late)
         return None
 
-    def _stopped(self, t):
-        dh = self._height(self._v_all, self._h_all, self._v_top, t - self._t0)
+    def _stopped(self, t, slowed=None):
+        """slowed: (speed, height, time) to take instead of those now."""
+        v, h, t = slowed or (self._v_all, self._h_all, t)
+        dh = self._height(v, h, t - self._t0)
         if abs(dh) < self.MIN_DH:
             return self._abort("only %.2f m" % dh)
         self.state = IDLE
         return ("stop", dh)
 
-    def _height(self, v, h, v_top, seconds):
+    def _height(self, v, h, seconds):
         """How far the car went, from speed v and height h added up over the ride.
 
         The car stands still again, so whatever speed is left over is
-        accelerometer bias, and it was there from the start: it put
-        ½·bias·T² into the height. (Adding up only what is over the gate came
+        error, and taken as having grown evenly from the start it put
+        ½·v·T into the height. (Adding up only what is over the gate came
         out 0.4 m apart for the same two floors down and up.) One ride began
         while the device was still being turned about: 0.24 m/s left of 1.5,
         and 1.1 m of height with it.
         """
-        r = v if abs(v) <= max(self.STOP_FRAC * v_top, self.STOP_V) else 0.0
-        return h - 0.5 * r * seconds
+        return h - 0.5 * v * seconds
 
     def _abort(self, why):
         self.state = IDLE
