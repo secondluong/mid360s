@@ -54,6 +54,9 @@
   trajLine.frustumCulled = false;
   scene.add(trajLine);
 
+  // The walls the device found, as slabs (walls.js).
+  const wallLayer = new WallLayer(THREE, scene);
+
   const ICON_H = 1.7;
   const ICON_BASE = "/fireman/";
   const GIFT_STAND_FBX = ["消防灭火防护服（站立）.FBX"];
@@ -484,6 +487,7 @@
 
   const ui = {
     cloud: true,
+    walls: true,
     device: true,
     traj: true,
     info: true,
@@ -886,8 +890,13 @@
   }
 
   function markRange(attr, pointOffset, pointCount) {
-    attr.updateRange.offset = pointOffset * 3;
-    attr.updateRange.count = pointCount * 3;
+    // updateRange is on its way out of three.js (a warning for every frame of cloud).
+    if (attr.addUpdateRange) {
+      attr.addUpdateRange(pointOffset * 3, pointCount * 3);
+    } else {
+      attr.updateRange.offset = pointOffset * 3;
+      attr.updateRange.count = pointCount * 3;
+    }
     attr.needsUpdate = true;
   }
 
@@ -979,6 +988,8 @@
     rebuildTrajRibbon(trajPos);
     elTraj.textContent = String(trajPos.length / 3);
     points.visible = ui.cloud;
+    wallLayer.setVisible(ui.walls);
+    wallLayer.setBand(ui.section && ui.floor >= 0 ? floorBand(ui.floor) : null);
     device.visible = ui.device;
     trajLine.visible = ui.traj;
     elInfo.style.display = ui.info ? "flex" : "none";
@@ -1113,6 +1124,7 @@
       gpuPts = 0;
       cloudBounds.makeEmpty();
       liveChunks = [];
+      wallLayer.clear();
       ui.floors = [];
       ui.floor = -1;
       needFit = true;
@@ -1135,6 +1147,8 @@
     } else if (msg.type === "mapSession") {
       elReady.className = "pill wait";
       elReady.textContent = "坐标系已重置";
+    } else if (msg.type === "walls") {
+      wallLayer.apply(msg);
     } else if (msg.type === "pose" && msg.p) {
       appendTrajPoint(msg.p);
       pose = msg.p;
@@ -1226,7 +1240,7 @@
   }
 
   function updateLayerLabel() {
-    const n = [ui.cloud, ui.device, ui.traj, ui.info].filter(Boolean).length;
+    const n = [ui.cloud, ui.walls, ui.device, ui.traj, ui.info].filter(Boolean).length;
     layerBtn.textContent = `图层 ${n}`;
   }
 
@@ -1247,9 +1261,10 @@
   bindDd("layerDd", "layerBtn");
   bindDd("floorDd", "floorBtn");
 
-  ["lyCloud", "lyDevice", "lyTraj", "lyInfo"].forEach((id) => {
+  ["lyCloud", "lyWalls", "lyDevice", "lyTraj", "lyInfo"].forEach((id) => {
     document.getElementById(id).addEventListener("change", () => {
       ui.cloud = document.getElementById("lyCloud").checked;
+      ui.walls = document.getElementById("lyWalls").checked;
       ui.device = document.getElementById("lyDevice").checked;
       ui.traj = document.getElementById("lyTraj").checked;
       ui.info = document.getElementById("lyInfo").checked;

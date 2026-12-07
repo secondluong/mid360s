@@ -1,0 +1,894 @@
+#!/usr/bin/env python3
+"""walls.py: what is a wall, and where. Run: python3 test_walls.py"""
+
+import math
+import unittest
+
+import numpy as np
+
+import walls
+from walls import TILE, WallMap, clip, one_wall, segments
+
+
+def wall(rng, a, b, n, z0=-0.4, z1=1.6, noise=0.015):
+    """n points on the wall from a to b (x, y), between heights z0 and z1."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    t = rng.random(n)
+    xy = a + t[:, None] * (b - a) + rng.normal(0, noise, (n, 2))
+    return np.c_[xy, rng.uniform(z0, z1, n)]
+
+
+def room(rng, x0, y0, x1, y1, door=None, per_m=150, z=0.0):
+    """A room's four walls as one scan of points; door = (from, to) along the
+    wall at y0 left open."""
+    parts = []
+    for a, b in (((x0, y1), (x1, y1)), ((x0, y0), (x0, y1)), ((x1, y0), (x1, y1))):
+        parts.append(wall(rng, a, b, int(per_m * math.dist(a, b))))
+    if door:
+        parts.append(wall(rng, (x0, y0), (door[0], y0), int(per_m * (door[0] - x0))))
+        parts.append(wall(rng, (door[1], y0), (x1, y0), int(per_m * (x1 - door[1]))))
+    else:
+        parts.append(wall(rng, (x0, y0), (x1, y0), int(per_m * (x1 - x0))))
+    pts = np.concatenate(parts)
+    pts[:, 2] += z
+    return pts
+
+
+def scans(wm, make, device=(1.0, 1.0, 0.0), n=10, t0=0.0):
+    """Stand at device for n scans (after the height has held long enough)."""
+    for i in range(int(walls.STEADY_S * 10) + 2):
+        wm.add(t0 + 0.1 * i, device, np.zeros((0, 3)))
+    t = t0 + walls.STEADY_S + 0.3
+    for i in range(n):
+        wm.add(t + 0.1 * i, device, make())
+    return t + 0.1 * n
+
+
+def all_of(wm):
+    while wm.take(most=50):
+        pass
+    got = [s for _, _, _, segs, *_ in wm.everything() for s in segs]
+    return np.array(got).reshape(-1, 4)
+
+
+def doorways(wm):
+    """The doorways given out, after all_of: (n, 5) of x1, y1, x2, y2 and the height of the head."""
+    return np.array([d for _, _, _, _, doors, *_ in wm.everything() for d in doors]).reshape(-1, 5)
+
+
+def length(segs):
+    return float(np.hypot(segs[:, 2] - segs[:, 0], segs[:, 3] - segs[:, 1]).sum())
+
+
+def off_line(segs, a, b):
+    """How far the ends of the pieces lie from the line through a and b, at most."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    d = (b - a) / np.linalg.norm(b - a)
+    ends = segs.reshape(-1, 2) - a
+    return float(np.abs(ends[:, 0] * d[1] - ends[:, 1] * d[0]).max())
+
+
+class Pieces(unittest.TestCase):
+    def test_a_slanted_wall_is_one_piece_where_it_is(self):
+        rng = np.random.default_rng(1)
+        a, b = (0.0, 0.0), (5.0 * math.cos(0.5), 5.0 * math.sin(0.5))
+        xy = wall(rng, a, b, 400)[:, :2]
+        segs = segments(xy)
+        self.assertEqual(len(segs), 1)
+        self.assertAlmostEqual(length(segs), 5.0, delta=0.15)
+        self.assertLess(off_line(segs, a, b), 0.02)
+
+    def test_an_opening_ends_the_wall(self):
+        rng = np.random.default_rng(2)
+        xy = np.concatenate([wall(rng, (0, 0), (2, 0), 200), wall(rng, (2.9, 0), (6, 0), 300)])[:, :2]
+        segs = segments(xy)
+        segs = segs[np.argsort(np.minimum(segs[:, 0], segs[:, 2]))]
+        self.assertEqual(len(segs), 2)
+        self.assertAlmostEqual(max(segs[0, 0], segs[0, 2]), 2.0, delta=0.08)
+        self.assertAlmostEqual(min(segs[1, 0], segs[1, 2]), 2.9, delta=0.08)
+
+    def test_scattered_points_and_a_short_stub_are_no_wall(self):
+        rng = np.random.default_rng(3)
+        self.assertEqual(len(segments(rng.uniform(0, 8, (150, 2)))), 0)
+        self.assertEqual(len(segments(wall(rng, (0, 0), (0.4, 0), 60)[:, :2])), 0)
+
+    def test_both_faces_of_a_thick_wall_are_kept_and_a_wide_band_is_one(self):
+        rng = np.random.default_rng(4)
+        two = np.concatenate([wall(rng, (0, 0), (4, 0), 300), wall(rng, (0, 0.3), (4, 0.3), 300)])[:, :2]
+        self.assertEqual(len(segments(two)), 2)
+        band = wall(rng, (0, 0), (4, 0), 600, noise=0.04)[:, :2]
+        self.assertEqual(len(segments(band)), 1)
+
+    def test_a_piece_given_out_is_kept_by_a_lesser_measure_than_it_was_found_by(self):
+        """Or it blinks: found by a hair in one fit and missed by a hair in the next."""
+        cells = np.c_[np.arange(0.05, 3.0, 0.1), np.full(30, 1.0)]
+        self.assertEqual(len(segments(cells)), 1)
+        thin = cells[np.arange(30) % 2 == 0]                  # every other cell: too many gaps to be found
+        self.assertEqual(len(segments(thin)), 0)
+        self.assertTrue(walls.held((0.05, 1.0, 2.95, 1.0), thin))      # but enough to stay
+        self.assertFalse(walls.held((0.05, 1.0, 2.95, 1.0), cells[:8]))
+        self.assertFalse(walls.held((0.05, 1.3, 2.95, 1.3), cells))
+        # A piece another has taken the place of does not stay beside it.
+        self.assertTrue(walls.covers((0.5, 1.02, 2.0, 1.03), (0.0, 1.0, 3.0, 1.0)))
+        self.assertFalse(walls.covers((0.5, 1.4, 2.0, 1.4), (0.0, 1.0, 3.0, 1.0)))
+        self.assertFalse(walls.covers((3.5, 1.0, 5.0, 1.0), (0.0, 1.0, 3.0, 1.0)))
+
+    def test_a_piece_is_not_kept_once_it_lies_in_a_heap(self):
+        """Found while little of the heap was known, it would stay for ever."""
+        cells = np.c_[np.arange(0.05, 3.0, 0.1), np.full(30, 1.0)]
+        self.assertTrue(walls.held((0.05, 1.0, 2.95, 1.0), cells))
+        beside = np.c_[np.arange(0.05, 3.0, 0.1), np.full(30, 1.1)]
+        behind = np.c_[np.arange(0.05, 3.0, 0.1), np.full(30, 0.9)]
+        # Something along one side of it is what stands against a wall, or its other face.
+        self.assertTrue(walls.held((0.05, 1.0, 2.95, 1.0), np.vstack([cells, beside])))
+        self.assertFalse(walls.held((0.05, 1.0, 2.95, 1.0), np.vstack([cells, beside, behind])))
+
+    def test_walls_meet_and_do_not_cross(self):
+        long, across = (0.0, 1.0, 6.0, 1.0), (3.0, 0.2, 3.0, 1.8)      # 0.8 m either side: no piece
+        self.assertEqual(walls.uncrossed([across, long]).tolist(), [list(long)])
+        # A wall that ends on another, and a little through it, is left whole.
+        tee = (3.0, 0.9, 3.0, 4.0)
+        self.assertEqual(len(walls.uncrossed([long, tee])), 2)
+        # Two walls that do cross: the lesser one in two parts.
+        cross = (3.0, -1.5, 3.0, 3.0)
+        got = walls.uncrossed([long, cross])
+        self.assertEqual(sorted(got.tolist()), sorted([list(long), [3.0, -1.5, 3.0, 1.0], [3.0, 1.0, 3.0, 3.0]]))
+        self.assertEqual(walls.uncrossed([]).shape, (0, 4))
+        # The piece that was there before stays, be it the shorter.
+        self.assertEqual(walls.uncrossed([across, long], first=1).tolist(), [list(across), [0.0, 1.0, 3.0, 1.0], [3.0, 1.0, 6.0, 1.0]])
+
+    def test_a_short_piece_has_to_run_the_way_the_walls_do(self):
+        """Rows through what stands about run any way; walls run the way the
+        building does, or across it. A long piece is a wall whichever way."""
+        along = np.c_[np.arange(0.05, 2.0, 0.1), np.full(20, 1.0)]                 # 2 m, along x
+        across = np.c_[np.full(20, 5.0), np.arange(0.05, 2.0, 0.1)]                # 2 m, along y: the same way
+        askew = np.c_[np.arange(0.05, 2.0, 0.1), 3.0 + 0.6 * np.arange(0.05, 2.0, 0.1)]   # 2.3 m, 31° off
+        far = np.c_[np.arange(0.05, 4.0, 0.1), 8.0 + 0.6 * np.arange(0.05, 4.0, 0.1)]     # 4.6 m, 31° off
+        cells = np.vstack([along, across, askew, far])
+        self.assertEqual(len(segments(cells)), 4)
+        ways = np.zeros(walls.WAYS, dtype=bool)
+        ways[[walls.WAYS - 1, 0, 1]] = True
+        seen = np.zeros(walls.WAYS)
+        got = segments(cells, ways=ways, seen=seen)
+        self.assertEqual(sorted(walls.way(s) for s in got), [0, 0, walls.way((0, 0, 1, 0.6))])
+        self.assertEqual(sorted(np.round(np.hypot(got[:, 2] - got[:, 0], got[:, 3] - got[:, 1]), 1)), [1.9, 1.9, 4.5])
+        self.assertAlmostEqual(seen.sum(), 1.9 + 1.9 + 2.2 + 4.5, delta=0.3)       # what was left out is counted too
+        # Before any way is known, only the long piece.
+        self.assertEqual(len(segments(cells, ways=np.zeros(walls.WAYS, dtype=bool))), 1)
+
+    def test_which_way_a_floor_s_walls_run(self):
+        lv = walls.Level(0, 0.0)
+        tile = lv.tiles[(0, 0)] = walls.Tile()
+        tile.metres[3] = 3.0
+        self.assertFalse(lv.run())                                # too little to say
+        self.assertFalse(lv.ways.any())
+        tile.metres[3] = 5.0
+        self.assertTrue(lv.run())
+        self.assertEqual(np.flatnonzero(lv.ways).tolist(), [2, 3, 4])
+        tile.metres[9] = 6.0                                      # a little more another way: it stays
+        self.assertFalse(lv.run())
+        tile.metres[9] = 9.0
+        self.assertTrue(lv.run())
+        self.assertEqual(np.flatnonzero(lv.ways).tolist(), [8, 9, 10])
+
+    def test_a_row_through_a_heap_is_seldom_a_wall(self):
+        """What stands about in a room, a cell in five of 2 m by 0.8 m: among
+        so many cells some lie in a row. Seldom enough of them."""
+        found = 0
+        for seed in range(10):
+            rng = np.random.default_rng(seed)
+            i, j = np.meshgrid(np.arange(20), np.arange(8), indexing="ij")
+            here = rng.random(i.shape) < 0.2
+            heap = np.c_[i[here], j[here]] * 0.1 + rng.uniform(0.02, 0.08, (int(here.sum()), 2))
+            found += len(segments(heap))
+        self.assertLessEqual(found, 1)
+
+    def test_a_wall_is_one_piece_though_it_has_two_faces(self):
+        faces = [(0.0, 0.0, 5.0, 0.0), (0.2, 0.25, 4.6, 0.25)]          # what the two rooms it parts see of it
+        across = (5.0, 0.0, 5.0, 3.0)                                  # the wall it meets
+        apart = (0.0, 0.6, 5.0, 0.6)                                   # another wall, a cupboard's depth off
+        got = one_wall(np.array(faces + [across, apart]))
+        self.assertEqual(sorted(map(tuple, got)), sorted([faces[0], across, apart]))
+        # Not quite the same way, as two fits of one wall are: still one.
+        got = one_wall(np.array([(0.0, 0.0, 5.0, 0.0), (0.5, 0.1, 4.5, 0.4)]))
+        self.assertEqual(len(got), 1)
+
+    def test_what_reaches_past_the_other_face_is_kept(self):
+        long = (0.0, 0.0, 6.0, 0.0)
+        got = one_wall(np.array([long, (3.0, 0.3, 8.0, 0.3)]))
+        self.assertEqual(len(got), 2)
+        self.assertEqual(tuple(got[0]), long)
+        np.testing.assert_allclose(got[1], (6.0 + walls.CLEAR, 0.3, 8.0, 0.3), atol=1e-9)
+        # An end too short to be a piece is dropped: the wall is not drawn where its cells are not ...
+        got = one_wall(np.array([long, (3.0, 0.3, 6.7, 0.3)]))
+        self.assertEqual(list(map(tuple, got)), [long])
+        # ... but one row of cells found in two parts is one piece, as long as both.
+        got = one_wall(np.array([long, (3.0, 0.05, 6.7, 0.05)]))
+        np.testing.assert_allclose(got, [(0.0, 0.0, 6.7, 0.0)], atol=0.01)
+
+    def test_pieces_one_after_the_other_are_two(self):
+        # Along one line with a door between, or a step in the wall: neither is beside the other.
+        a, b = (0.0, 0.0, 3.0, 0.0), (3.9, 0.0, 6.0, 0.0)
+        self.assertEqual(len(one_wall(np.array([a, b]))), 2)
+        a, b = (-4.64, -4.15, -4.21, -3.21), (-3.37, -1.58, -2.16, 0.85)
+        self.assertEqual(len(one_wall(np.array([b, a]))), 2)
+        # What a tile's border left of a wall is kept, short as it is.
+        self.assertEqual(len(one_wall(np.array([(0.0, 0.0, 0.6, 0.0), (3.0, 3.0, 3.0, 6.0)]))), 2)
+
+    def test_a_piece_given_out_is_not_given_up_for_one_a_little_longer(self):
+        old, new = (0.0, 0.0, 4.0, 0.0), (0.0, 0.25, 4.4, 0.25)
+        self.assertEqual(tuple(one_wall(np.array([old, new]), first=1)[0]), old)
+        self.assertEqual(tuple(one_wall(np.array([old, new]))[0]), new)
+        much = (0.0, 0.25, 6.0, 0.25)
+        self.assertEqual(tuple(one_wall(np.array([old, much]), first=1)[0]), much)
+
+    def test_clip(self):
+        self.assertEqual(clip((-1.0, 1.0, 3.0, 1.0), 0, 0, 2, 2), (0.0, 1.0, 2.0, 1.0))
+        self.assertIsNone(clip((-1.0, 3.0, 3.0, 3.0), 0, 0, 2, 2))
+        self.assertIsNone(clip((2.0, 0.0, 2.0, 2.0), 0, 0, 2, 2) and None)
+
+
+class Rooms(unittest.TestCase):
+    def test_a_room_is_its_walls_with_the_door_open(self):
+        rng = np.random.default_rng(5)
+        wm = WallMap()
+        scans(wm, lambda: room(rng, -2, -1.5, 4, 2.5, door=(1.0, 1.9)), device=(1.0, 0.5, 0.0))
+        segs = all_of(wm)
+        self.assertAlmostEqual(length(segs), 2 * (6 + 4) - 0.9, delta=0.6)
+        # Nothing across the door.
+        for x1, y1, x2, y2 in segs:
+            if abs(y1 + 1.5) < 0.1 and abs(y2 + 1.5) < 0.1:
+                self.assertFalse(min(x1, x2) < 1.3 < max(x1, x2), (x1, x2))
+        # And each piece on a wall, to a few centimetres.
+        for x1, y1, x2, y2 in segs:
+            on = min(abs(y1 - 2.5) + abs(y2 - 2.5), abs(y1 + 1.5) + abs(y2 + 1.5),
+                     abs(x1 + 2) + abs(x2 + 2), abs(x1 - 4) + abs(x2 - 4))
+            self.assertLess(on, 0.08, (x1, y1, x2, y2))
+
+    def test_what_does_not_stand_is_no_wall(self):
+        rng = np.random.default_rng(6)
+        wm = WallMap()
+
+        def scan():
+            ceiling = np.c_[rng.uniform(-3, 3, (3000, 2)), np.full(3000, 1.4) + rng.normal(0, 0.01, 3000)]
+            table = wall(rng, (2, -1), (2, 1), 600, z0=-0.5, z1=-0.1)        # its edge, below the device
+            beam = wall(rng, (-2, -3), (-2, 3), 1500, z0=1.1, z1=1.4)        # under the ceiling
+            return np.concatenate([ceiling, table, beam])
+
+        scans(wm, scan, device=(0.0, 0.0, 0.0), n=12)
+        self.assertEqual(len(all_of(wm)), 0)
+        self.assertAlmostEqual(wm.floors()[0]["z1"], 1.4, delta=0.06)
+
+    def test_what_stops_short_of_the_ceiling_is_no_wall(self):
+        """A cupboard's front is a metre and more of points one on another,
+        as a wall is; but the ceiling goes on over it."""
+        def scan(rng, ceiling=True):
+            parts = [wall(rng, (-2, 2), (2, 2), 1500, z0=-0.5, z1=0.9),          # the cupboard, 2.2 m high
+                     wall(rng, (-2, 3.5), (2, 3.5), 1500, z0=-0.4, z1=1.9)]      # a wall, up to the ceiling
+            if ceiling:
+                parts.append(np.c_[rng.uniform(-4, 4, (9000, 2)), 1.9 + rng.normal(0, 0.01, 9000)])
+            return np.concatenate(parts)
+
+        rng = np.random.default_rng(21)
+        wm = WallMap()
+        scans(wm, lambda: scan(rng), device=(0.0, 0.0, 0.0), n=12)
+        segs = all_of(wm)
+        self.assertAlmostEqual(length(segs), 4.0, delta=0.2)
+        self.assertLess(off_line(segs, (-2, 3.5), (2, 3.5)), 0.05)
+        # With no ceiling seen there is nothing to say it is not a wall ...
+        rng = np.random.default_rng(21)
+        wm = WallMap()
+        scans(wm, lambda: scan(rng, ceiling=False), device=(0.0, 0.0, 0.0), n=12)
+        self.assertAlmostEqual(length(all_of(wm)), 8.0, delta=0.3)
+        # ... and with the ceiling not asked after (WALL_CEILING=false) it is one, as it was.
+        rng = np.random.default_rng(21)
+        wm = WallMap(reach=False)
+        scans(wm, lambda: scan(rng), device=(0.0, 0.0, 0.0), n=12)
+        self.assertAlmostEqual(length(all_of(wm)), 8.0, delta=0.3)
+
+    def test_a_wall_s_two_faces_are_one_piece_of_the_map(self):
+        rng = np.random.default_rng(22)
+        wm = WallMap()
+        scans(wm, lambda: np.concatenate([wall(rng, (-3, 2.0), (3, 2.0), 2000), wall(rng, (-3, 2.26), (3, 2.26), 1800)]),
+              device=(0.0, 0.0, 0.0), n=12)
+        segs = all_of(wm)
+        self.assertAlmostEqual(length(segs), 6.0, delta=0.3)
+
+    def test_who_walks_past_is_no_wall_once_they_have(self):
+        """A team in line down a corridor, a pace apart: each of them a
+        column of points, and together a row of cells that had points for a
+        second and more. The wall behind them shows when they have gone."""
+        rng = np.random.default_rng(11)
+        wm = WallMap()
+        step = [0]
+
+        def scan():
+            step[0] += 1
+            parts = [wall(rng, (-12, 3.03), (12, 3.03), 4800)]
+            for k in range(4):                                # 0.4 m wide, 0.12 m a scan, 0.8 m apart
+                x = -3.0 + 0.12 * step[0] - 0.8 * k
+                parts.append(wall(rng, (x, 1.5), (x + 0.4, 1.5), 160))
+            return np.concatenate(parts)
+
+        t = scans(wm, scan, device=(0.0, 0.0, 0.0), n=60)
+        trail = [s for s in all_of(wm) if abs(s[1] - 1.5) < 0.2 and abs(s[3] - 1.5) < 0.2]
+        # Where they are now may still be a piece; where they were is none.
+        self.assertTrue(all(min(s[0], s[2]) > -3.0 + 0.12 * step[0] - 3.2 - 0.3 for s in trail), trail)
+        for i in range(20):                                   # and they are gone
+            wm.add(t + 0.1 * i, (0.0, 0.0, 0.0), wall(rng, (-12, 3.03), (12, 3.03), 4800))
+        segs = all_of(wm)
+        self.assertEqual([s for s in segs if abs(s[1] - 1.5) < 0.2], [])
+        self.assertAlmostEqual(length(segs), 24.0, delta=0.3)
+
+    def test_a_wall_seen_along_itself_stays(self):
+        """Rays that end further down a wall run along it within centimetres;
+        that is not seeing through it."""
+        rng = np.random.default_rng(12)
+        wm = WallMap()
+        scans(wm, lambda: wall(rng, (-9, 0.75), (9, 0.75), 3000), device=(0.0, 0.0, 0.0), n=60)
+        segs = all_of(wm)
+        self.assertAlmostEqual(length(segs), 18.0, delta=0.4)
+
+    def test_a_door_that_opens_is_an_opening(self):
+        rng = np.random.default_rng(13)
+        wm = WallMap()
+        t = scans(wm, lambda: wall(rng, (-3, 2.03), (3, 2.03), 1500), device=(0.0, 0.0, 0.0), n=20)
+        self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)
+
+        def opened():
+            return np.concatenate([wall(rng, (-3, 2.03), (-0.5, 2.03), 600), wall(rng, (0.5, 2.03), (3, 2.03), 600),
+                                   wall(rng, (-3, 5.03), (3, 5.03), 1500)])
+        for i in range(30):
+            wm.add(t + 0.1 * i, (0.0, 0.0, 0.0), opened())
+        near = sorted((min(s[0], s[2]), max(s[0], s[2])) for s in all_of(wm) if abs(s[1] - 2.03) < 0.1)
+        self.assertEqual(len(near), 2)                        # one in each tile, as it happens
+        self.assertAlmostEqual(near[0][1], -0.5, delta=0.16)
+        self.assertAlmostEqual(near[1][0], 0.5, delta=0.16)
+
+    def test_a_wall_across_tiles_is_one_line(self):
+        rng = np.random.default_rng(7)
+        wm = WallMap()
+        scans(wm, lambda: wall(rng, (TILE - 3, 2.0), (TILE + 3, 2.6), 1200), device=(TILE, 0.0, 0.0))
+        while True:
+            got = wm.take(most=50)
+            if not got:
+                break
+        tiles = {(tx, ty): segs for _, tx, ty, segs, *_ in wm.everything()}
+        self.assertEqual(sorted(tiles), [(0, 0), (1, 0)])
+        left, right = tiles[(0, 0)], tiles[(1, 0)]
+        self.assertEqual((len(left), len(right)), (1, 1))
+        end = left[0, 2:] if left[0, 2] > left[0, 0] else left[0, :2]
+        start = right[0, :2] if right[0, 0] < right[0, 2] else right[0, 2:]
+        self.assertLess(math.dist(end, start), 0.05)
+        self.assertAlmostEqual(end[0], TILE, delta=0.011)
+        self.assertLess(off_line(np.concatenate([left, right]), (TILE - 3, 2.0), (TILE + 3, 2.6)), 0.03)
+
+    def test_a_tile_is_given_out_when_its_walls_change_and_not_again(self):
+        rng = np.random.default_rng(8)
+        wm = WallMap()
+        t = scans(wm, lambda: wall(rng, (0.5, 3.03), (4, 3.03), 600))
+        self.assertEqual([(f, x, y) for f, x, y, *_ in wm.take()], [(0, 0, 0)])
+        self.assertEqual(wm.take(), [])
+        wm.add(t, (1.0, 1.0, 0.0), wall(rng, (0.5, 3.03), (4, 3.03), 600))
+        self.assertEqual(wm.take(), [])                       # the same wall, seen again
+        for i in range(10):
+            wm.add(t + 0.1 * (i + 1), (1.0, 1.0, 0.0), wall(rng, (5.03, 0.5), (5.03, 4), 600))
+        got = wm.take()
+        self.assertEqual([(f, x, y) for f, x, y, *_ in got], [(0, 0, 0)])
+        self.assertEqual(len(got[0][3]), 2)
+
+    def test_no_more_is_fitted_at_a_time_than_there_is_time_for(self):
+        rng = np.random.default_rng(12)
+        wm = WallMap()
+        scans(wm, lambda: np.vstack([wall(rng, (1.0, 3.03), (7.0, 3.03), 900), wall(rng, (9.0, 3.03), (15.0, 3.03), 900)]),
+              device=(8.0, 0.0, 0.0))
+        told = []
+        for _ in range(20):
+            got = wm.take(within=0.0)
+            self.assertLessEqual(len(got), 1)                     # one tile whatever the time, the rest later
+            told += [(x, y) for _, x, y, *_ in got]
+        self.assertEqual(sorted(set(told)), [(0, 0), (1, 0)])
+        self.assertEqual(wm.take(), [])
+
+    def test_each_floor_has_its_own_walls(self):
+        rng = np.random.default_rng(9)
+        wm = WallMap()
+        t = scans(wm, lambda: room(rng, -2, -2, 3, 3))
+        for i in range(60):                                   # up the stairs: off the floor, nothing is taken for a wall
+            z = 3.2 * (i + 1) / 60
+            if z > walls.LEAVE:
+                wm.add(t + 0.1 * i, (1.0, 1.0, z), wall(rng, (1.5, -2), (1.5, 3), 900, z0=z - 0.4, z1=z + 1.6))
+            else:
+                wm.add(t + 0.1 * i, (1.0, 1.0, z), np.zeros((0, 3)))
+        scans(wm, lambda: wall(rng, (-2, 0.03), (3, 0.03), 900, z0=2.8, z1=4.8), device=(1.0, 1.0, 3.2), t0=t + 6.0)
+        while wm.take(most=50):
+            pass
+        by_floor = {}
+        for f, _, _, segs, *_ in wm.everything():
+            by_floor.setdefault(f, []).extend(segs.tolist())
+        self.assertEqual(sorted(by_floor), [0, 1])
+        self.assertAlmostEqual(length(np.array(by_floor[0])), 20.0, delta=0.6)
+        self.assertAlmostEqual(length(np.array(by_floor[1])), 5.0, delta=0.15)   # in two tiles, so two pieces
+        self.assertLess(off_line(np.array(by_floor[1]), (-2, 0.03), (3, 0.03)), 0.03)
+        floors = wm.floors()
+        self.assertAlmostEqual(floors[0]["z"], 0.0, delta=0.05)
+        self.assertAlmostEqual(floors[1]["z"], 3.2, delta=0.05)
+        self.assertAlmostEqual(floors[1]["z0"], 3.2 - walls.CARRIED, delta=0.05)
+
+    def test_a_floor_s_heights_are_not_news_for_a_centimetre(self):
+        lv = walls.Level(0, 0.004)
+        first = lv.about(1.3)
+        self.assertEqual((first["z"], first["z0"], first["z1"]), (0.0, -1.3, 1.5))
+        lv.z = -0.004                                         # the device, a little lower
+        self.assertEqual(lv.about(1.3), first)
+        self.assertEqual(str(lv.about(1.3)["z"]), "0.0")      # and never -0.0
+        lv.z = 0.06
+        self.assertEqual(lv.about(1.3)["z0"], -1.24)
+
+    def test_the_message(self):
+        rng = np.random.default_rng(10)
+        wm = WallMap()
+        scans(wm, lambda: wall(rng, (0.5, 3.03), (4, 3.03), 600))
+        m = walls.message("map-1-1", 12.0, wm.floors(), wm.take())
+        self.assertEqual((m["type"], m["v"], m["frame"], m["tile"]), ("walls", 1, "map-1-1", TILE))
+        self.assertEqual([(t["f"], t["x"], t["y"]) for t in m["tiles"]], [(0, 0, 0)])
+        (x1, y1, x2, y2), = m["tiles"][0]["s"]
+        self.assertAlmostEqual(y1, 3.03, delta=0.03)
+        self.assertAlmostEqual(abs(x2 - x1), 3.5, delta=0.15)
+
+
+AT = (3.0, 0.0, 0.0)    # where the doorway below is looked at from
+
+
+def doorway(rng, door=(2.5, 3.5), head=0.8, top=1.6, y=2.03, x0=0.3, x1=6.3, beyond=3.0, ceiling=None):
+    """A scan of a wall along y from x0 to x1 with a doorway in it, the wall
+    over that from head up (None: open all the way up), and of the wall of
+    the room beyond, seen through it. Heights are from the device, carried
+    1.3 m above the floor: a head at 0.8 is one of 2.1 m. ceiling: its
+    height, over both rooms."""
+    per = 250
+    parts = [wall(rng, (x0, y), (door[0], y), int(per * (door[0] - x0)), z1=top),
+             wall(rng, (door[1], y), (x1, y), int(per * (x1 - door[1])), z1=top),
+             wall(rng, (x0, y + beyond), (x1, y + beyond), int(per * (x1 - x0)), z1=top)]
+    if head is not None:
+        parts.append(wall(rng, (door[0], y), (door[1], y), int(per * (door[1] - door[0]) * (top - head) / (top + 0.4)),
+                          z0=head, z1=top))
+    if ceiling is not None:
+        n = int(60 * (x1 - x0) * (y + beyond + 2.0))
+        parts.append(np.c_[rng.uniform(x0, x1, n), rng.uniform(-2.0, y + beyond, n), ceiling + rng.normal(0, 0.01, n)])
+    return np.concatenate(parts)
+
+
+class Doorways(unittest.TestCase):
+    def test_a_doorway_keeps_the_wall_over_it(self):
+        rng = np.random.default_rng(31)
+        wm = WallMap()
+        scans(wm, lambda: doorway(rng), device=AT, n=30)
+        segs = all_of(wm)
+        doors = doorways(wm)
+        # The wall stands to either side of it, as it would at any opening ...
+        near = sorted((min(s[0], s[2]), max(s[0], s[2])) for s in segs if abs(s[1] - 2.03) < 0.1)
+        self.assertEqual(len(near), 2)
+        self.assertAlmostEqual(near[0][1], 2.5, delta=0.16)
+        self.assertAlmostEqual(near[1][0], 3.5, delta=0.16)
+        # ... and between them is a doorway, with its head where the wall over it comes down to,
+        self.assertEqual(len(doors), 1)
+        x1, y1, x2, y2, z = doors[0]
+        self.assertAlmostEqual(min(x1, x2), near[0][1], delta=0.011)      # from the wall to the wall
+        self.assertAlmostEqual(max(x1, x2), near[1][0], delta=0.011)
+        self.assertLess(max(abs(y1 - 2.03), abs(y2 - 2.03)), 0.05)
+        self.assertAlmostEqual(z, 0.8, delta=0.1)
+        # which is said with the tile.
+        while wm.take(most=50):
+            pass
+        m = walls.message("map-1-1", 3.0, wm.floors(), wm.everything())
+        said = {(t["x"], t["y"]): t for t in m["tiles"]}
+        self.assertEqual(sorted(k for k, t in said.items() if "d" in t), [(0, 0)])     # only where there is one
+        self.assertEqual(said[0, 0]["d"], doors.tolist())
+
+    def test_doorways_not_looked_for_are_gaps(self):
+        rng = np.random.default_rng(31)
+        wm = WallMap(doorways=False)                          # WALL_DOORWAYS=false
+        scans(wm, lambda: doorway(rng), device=AT, n=30)
+        self.assertEqual(len([s for s in all_of(wm) if abs(s[1] - 2.03) < 0.1]), 2)
+        self.assertEqual(len(doorways(wm)), 0)
+
+    def test_an_opening_all_the_way_up_is_none(self):
+        """Nothing hangs over it: for all that is known the wall ends there.
+        The ceiling over it is no wall's head, flat as it is."""
+        for ceiling, top in ((None, 1.6), (1.9, 1.9)):
+            rng = np.random.default_rng(32)
+            wm = WallMap()
+            scans(wm, lambda: doorway(rng, head=None, top=top, ceiling=ceiling), device=AT, n=30)
+            near = [s for s in all_of(wm) if abs(s[1] - 2.03) < 0.1]
+            self.assertEqual(len(near), 2, ceiling)
+            self.assertEqual(len(doorways(wm)), 0, ceiling)
+
+    def test_under_a_ceiling_the_head_hangs_lower_than_it(self):
+        rng = np.random.default_rng(33)
+        wm = WallMap()
+        scans(wm, lambda: doorway(rng, head=0.8, top=1.9, ceiling=1.9), device=AT, n=30)
+        all_of(wm)
+        doors = doorways(wm)
+        self.assertEqual(len(doors), 1)
+        self.assertAlmostEqual(doors[0][4], 0.8, delta=0.1)
+        self.assertAlmostEqual(abs(doors[0][2] - doors[0][0]), 1.0, delta=0.25)
+        # What comes down no lower than the ceiling does to either side of it is the ceiling's own
+        # (the edge of a coffer in it, a beam it is hung from): no doorway, though it be in line with a wall.
+        rng = np.random.default_rng(33)
+        wm = WallMap()
+        scans(wm, lambda: doorway(rng, head=1.0, top=1.9, ceiling=1.0), device=AT, n=30)
+        self.assertEqual(len([s for s in all_of(wm) if abs(s[1] - 2.03) < 0.1]), 2)
+        self.assertEqual(len(doorways(wm)), 0)
+
+    def test_too_high_or_too_narrow_is_no_doorway(self):
+        rng = np.random.default_rng(34)
+        wm = WallMap()                                        # 3.1 m up: a beam
+        scans(wm, lambda: doorway(rng, head=1.8, top=2.4), device=AT, n=30)
+        self.assertEqual(len([s for s in all_of(wm) if abs(s[1] - 2.03) < 0.1]), 2)
+        self.assertEqual(len(doorways(wm)), 0)
+        rng = np.random.default_rng(34)
+        wm = WallMap()                                        # a chink in the wall, 0.2 m wide
+        scans(wm, lambda: doorway(rng, door=(2.9, 3.1)), device=AT, n=30)
+        self.assertAlmostEqual(length(np.array([s for s in all_of(wm) if abs(s[1] - 2.03) < 0.1])), 6.0, delta=0.3)
+        self.assertEqual(len(doorways(wm)), 0)
+
+    def test_a_shut_door_is_wall_and_opened_a_doorway(self):
+        rng = np.random.default_rng(35)
+        wm = WallMap()
+        t = scans(wm, lambda: wall(rng, (0.3, 2.03), (6.3, 2.03), 1500), device=AT, n=20)
+        self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)
+        self.assertEqual(len(doorways(wm)), 0)
+        for i in range(100):                                  # the wall over it is seen as before: it takes a while
+            wm.add(t + 0.1 * i, AT, doorway(rng))
+        near = [s for s in all_of(wm) if abs(s[1] - 2.03) < 0.1]
+        self.assertAlmostEqual(length(np.array(near)), 5.0, delta=0.3)
+        doors = doorways(wm)
+        self.assertEqual(len(doors), 1)
+        self.assertAlmostEqual(abs(doors[0][2] - doors[0][0]), 1.0, delta=0.25)
+        self.assertAlmostEqual(doors[0][4], 0.8, delta=0.1)
+
+    def test_a_doorway_across_tiles_is_given_by_each_its_part(self):
+        rng = np.random.default_rng(36)
+        wm = WallMap()
+        scans(wm, lambda: doorway(rng, door=(TILE - 0.4, TILE + 0.6), x0=TILE - 3, x1=TILE + 3), device=(TILE, 0.0, 0.0), n=30)
+        all_of(wm)
+        parts = {tx: doors for _, tx, ty, _, doors, *_ in wm.everything() if len(doors)}
+        self.assertEqual(sorted(parts), [0, 1])
+        left, right = parts[0], parts[1]
+        self.assertEqual((len(left), len(right)), (1, 1))
+        self.assertAlmostEqual(left[0, :4:2].min(), TILE - 0.4, delta=0.16)
+        self.assertAlmostEqual(left[0, :4:2].max(), TILE, delta=0.011)
+        self.assertAlmostEqual(right[0, :4:2].min(), TILE, delta=0.011)
+        self.assertAlmostEqual(right[0, :4:2].max(), TILE + 0.6, delta=0.16)
+        self.assertAlmostEqual(left[0, 4], right[0, 4], delta=0.11)
+
+    def test_the_floor_is_where_the_device_first_stood_on_it(self):
+        """A head's height is its height in the map, whatever the device is
+        carried at when it is seen."""
+        rng = np.random.default_rng(37)
+        wm = WallMap()
+        t = scans(wm, lambda: doorway(rng), device=AT, n=2)
+        for i in range(30):                                   # ... held a hand higher from here on
+            wm.add(t + 0.1 * i, (3.0, 0.0, 0.15), doorway(rng))
+        all_of(wm)
+        doors = doorways(wm)
+        self.assertEqual(len(doors), 1)
+        self.assertAlmostEqual(doors[0][4], 0.8, delta=0.1)
+
+
+def walked(wm, make, a, b, t, z=0.0, speed=1.0):
+    """Carry the device from a to b (x, y) at speed, scanning what make() gives as it goes; the time after."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    n = max(1, int(round(float(np.linalg.norm(b - a)) / (0.1 * speed))))
+    for i in range(1, n + 1):
+        x, y = a + (b - a) * i / n
+        t += 0.1
+        wm.add(t, (x, y, z), make())
+        wm.walk(t, x, y)
+    return t
+
+
+class Passages(unittest.TestCase):
+    """Where the device was carried there is no wall: a door that shuts
+    behind whoever goes through it is wall every time it is seen."""
+
+    def long_wall(self, rng):
+        return wall(rng, (0.3, 2.03), (6.3, 2.03), 1500)
+
+    def near(self, wm):
+        return sorted((min(s[0], s[2]), max(s[0], s[2])) for s in all_of(wm) if abs(s[1] - 2.03) < 0.1)
+
+    def test_a_wall_the_device_went_through_has_a_doorway_there(self):
+        rng = np.random.default_rng(41)
+        wm = WallMap()
+        t = scans(wm, lambda: self.long_wall(rng), device=AT, n=20)
+        self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)
+        wm.walk(t, 3.2, 0.0)
+        walked(wm, lambda: self.long_wall(rng), (3.2, 0.0), (3.2, 4.0), t)
+        near = self.near(wm)
+        self.assertEqual(len(near), 2)
+        self.assertAlmostEqual(near[0][1], 3.2 - 0.5 * walls.WALKED, delta=0.03)
+        self.assertAlmostEqual(near[1][0], 3.2 + 0.5 * walls.WALKED, delta=0.03)
+        self.assertAlmostEqual(near[0][0], 0.3, delta=0.1)        # the rest of the wall as it was
+        self.assertAlmostEqual(near[1][1], 6.3, delta=0.1)
+        doors = doorways(wm)
+        self.assertEqual(len(doors), 1)
+        x1, y1, x2, y2, z = doors[0]
+        self.assertAlmostEqual(min(x1, x2), near[0][1], delta=0.011)      # from the wall to the wall
+        self.assertAlmostEqual(max(x1, x2), near[1][0], delta=0.011)
+        self.assertLess(max(abs(y1 - 2.03), abs(y2 - 2.03)), 0.05)
+        self.assertAlmostEqual(z, walls.HEAD - walls.CARRIED, delta=0.011)   # a door's height above the floor
+        # Through it again, the other way and a little aside: the same doorway, a little wider.
+        t = walked(wm, lambda: self.long_wall(rng), (3.0, 4.0), (3.0, 0.0), t + 5.0)
+        self.assertEqual(len(doorways(wm)) + len(self.near(wm)), 3)
+        doors = doorways(wm)
+        self.assertAlmostEqual(abs(doors[0][2] - doors[0][0]), walls.WALKED + 0.2, delta=0.03)
+
+    def test_a_wall_walked_along_is_whole(self):
+        rng = np.random.default_rng(42)
+        wm = WallMap()
+        t = scans(wm, lambda: self.long_wall(rng), device=AT, n=20)
+        wm.walk(t, 0.5, 1.7)
+        walked(wm, lambda: self.long_wall(rng), (0.5, 1.7), (6.0, 1.7), t)      # a hand on the wall
+        self.assertEqual(len(self.near(wm)), 1)
+        self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)
+        self.assertEqual(len(doorways(wm)), 0)
+
+    def test_the_map_laid_elsewhere_is_no_step_of_the_path(self):
+        """A lift's arrival on a floor mapped before moves the frame, and
+        the device with it, a metre in a tenth of a second."""
+        rng = np.random.default_rng(43)
+        wm = WallMap()
+        t = scans(wm, lambda: self.long_wall(rng), device=AT, n=20)
+        wm.walk(t, 3.0, 1.5)
+        wm.walk(t + 0.1, 3.0, 2.6)                             # across the wall, at 11 m/s
+        t = walked(wm, lambda: self.long_wall(rng), (3.0, 2.6), (5.0, 3.5), t + 0.1)
+        wm.walk(t + 30.0, 5.0, 1.0)                            # and slowly, but with no pose between
+        walked(wm, lambda: self.long_wall(rng), (5.0, 1.0), (4.0, 0.5), t + 30.0)
+        self.assertEqual(len(self.near(wm)), 1)
+        self.assertEqual(len(doorways(wm)), 0)
+
+    def test_poses_with_no_scans_of_their_time_are_no_path(self):
+        """Out of a lift the scans are held back until the map is laid on
+        the floor, and the poses go on where it is not yet; in the car
+        there are none, and the height is no floor's."""
+        rng = np.random.default_rng(45)
+        wm = WallMap()
+        t = scans(wm, lambda: self.long_wall(rng), device=AT, n=20)
+        wm.walk(t, 3.0, 0.0, 0.0)
+        for i in range(1, 80):                                 # 8 s of poses across the wall, and not a scan
+            wm.walk(t + 0.1 * i, 3.0, 0.05 * i, 0.0)
+        t += 8.0
+        for i in range(10):
+            wm.add(t + 0.1 * i, (3.0, 4.0, 0.0), self.long_wall(rng))
+            wm.walk(t + 0.1 * i, 3.0, 4.0, 0.0)
+        t += 1.0
+        self.assertEqual(len(self.near(wm)), 1)
+        self.assertEqual(len(doorways(wm)), 0)
+        # Scans of its time, but the device a storey up (the map's floor is the one below still).
+        for i in range(1, 40):
+            wm.add(t + 0.1 * i, (5.0, 4.0, 0.0), self.long_wall(rng))
+            wm.walk(t + 0.1 * i, 5.0, 4.0 - 0.1 * i, 3.2)
+        self.assertEqual(len(self.near(wm)), 1)
+        self.assertEqual(len(doorways(wm)), 0)
+        # And on the floor, with them: a doorway.
+        t += 4.0
+        wm.walk(t, 1.5, 0.0, 0.1)
+        for i in range(1, 40):
+            wm.add(t + 0.1 * i, (1.5, 0.1 * i, 0.1), self.long_wall(rng))
+            wm.walk(t + 0.1 * i, 1.5, 0.1 * i, 0.1)
+        self.assertEqual(len(self.near(wm)), 2)
+        self.assertEqual(len(doorways(wm)), 1)
+
+    def test_a_wall_first_seen_after_it_was_gone_through_has_the_doorway_too(self):
+        rng = np.random.default_rng(44)
+        wm = WallMap()
+        t = scans(wm, lambda: np.zeros((0, 3)), device=AT, n=2)
+        wm.walk(t, 3.2, 0.0)
+        t = walked(wm, lambda: np.zeros((0, 3)), (3.2, 0.0), (3.2, 4.0), t)
+        for i in range(20):                                   # the door has shut behind
+            wm.add(t + 0.1 * i, (3.2, 4.0, 0.0), self.long_wall(rng))
+        near = self.near(wm)
+        self.assertEqual(len(near), 2)
+        self.assertAlmostEqual(near[0][1], 3.2 - 0.5 * walls.WALKED, delta=0.03)
+        self.assertEqual(len(doorways(wm)), 1)
+
+    def test_through_a_doorway_that_is_one_nothing_changes(self):
+        rng = np.random.default_rng(31)
+        wm = WallMap()
+        t = scans(wm, lambda: doorway(rng), device=AT, n=30)
+        before, doors = all_of(wm), doorways(wm)
+        self.assertEqual(len(doors), 1)
+        wm.walk(t, 3.0, 0.0)
+        walked(wm, lambda: doorway(rng), (3.0, 0.0), (3.0, 4.0), t)
+        np.testing.assert_allclose(all_of(wm), before, atol=0.15)             # a cell's worth, seen from elsewhere
+        np.testing.assert_allclose(doorways(wm), doors, atol=0.15)
+
+    def test_by_a_wall_s_end_the_doorway_goes_to_the_end(self):
+        """No sliver of wall is left standing beside it."""
+        stand = np.array([[0.0, 2.0, 6.0, 2.0], [0.0, 5.0, 6.0, 5.0]])
+        wm = WallMap()
+        lv = walls.Level(0, 0.0)
+        lv.path[(0, 0)] = [(0.3, 1.0, 0.3, 3.0), (5.9, 4.0, 5.9, 6.0), (3.0, 4.9, 3.0, 5.1)]
+        got, doors = wm._passed(lv, (0, 0), stand, np.zeros((0, 5)))
+        self.assertEqual(got.tolist(), [[0.75, 2.0, 6.0, 2.0], [0.0, 5.0, 2.55, 5.0], [3.45, 5.0, 5.45, 5.0]])
+        self.assertEqual(doors[:, :4].tolist(), [[0.0, 2.0, 0.75, 2.0], [2.55, 5.0, 3.45, 5.0], [5.45, 5.0, 6.0, 5.0]])
+        self.assertEqual(walls.crossings((0.0, 2.0, 6.0, 2.0), [(1.0, 1.0, 1.0, 1.9), (7.0, 1.0, 7.0, 3.0)]).tolist(), [])
+
+
+def area(strips):
+    return float(sum(math.hypot(x2 - x1, y2 - y1) * w for x1, y1, x2, y2, w in strips))
+
+
+def squares(strips):
+    """The squares of floor the strips cover, as (x, y) of their near corners, and whether any is covered twice."""
+    got = []
+    for x1, y1, x2, y2, w in strips:
+        lo = (min(x1, x2) - (0.5 * w if x1 == x2 else 0.0), min(y1, y2) - (0.5 * w if y1 == y2 else 0.0))
+        hi = (max(x1, x2) + (0.5 * w if x1 == x2 else 0.0), max(y1, y2) + (0.5 * w if y1 == y2 else 0.0))
+        for x in np.arange(lo[0], hi[0] - 1e-6, walls.PLATE):
+            for y in np.arange(lo[1], hi[1] - 1e-6, walls.PLATE):
+                got.append((round(float(x), 2), round(float(y), 2)))
+    return set(got), len(got) != len(set(got))
+
+
+def floor_of(wm):
+    return np.array([g for *_, ground in wm.everything() for g in ground]).reshape(-1, 5)
+
+
+class Floor(unittest.TestCase):
+    def test_strips_cover_the_squares_once(self):
+        cells = np.zeros((walls.PLATES, walls.PLATES), dtype=bool)
+        cells[2:9, 3:5] = True                                 # an L, and a square by itself
+        cells[7:9, 5:12] = True
+        cells[14, 14] = True
+        got = walls.strips(cells, 8.0, -8.0)
+        want = {(8.0 + 0.5 * i, -8.0 + 0.5 * j) for i, j in zip(*np.nonzero(cells))}
+        covered, twice = squares(got)
+        self.assertEqual(covered, want)
+        self.assertFalse(twice)
+        self.assertLessEqual(len(got), 4)
+        self.assertEqual(walls.strips(np.zeros((walls.PLATES, walls.PLATES), dtype=bool), 0, 0).shape, (0, 5))
+        self.assertEqual(walls.strips(np.ones((walls.PLATES, walls.PLATES), dtype=bool), 0, 0).tolist(), [[0.0, 4.0, 8.0, 4.0, 8.0]])
+        # A square with floor all round it is floor: a column stands on one.
+        cells[:] = False
+        cells[4:9, 4:9] = True
+        cells[6, 6] = False
+        self.assertEqual(len(walls.strips(cells, 0, 0)), 1)
+
+    def test_a_room_s_floor_is_where_the_lidar_saw_across_it(self):
+        rng = np.random.default_rng(51)
+        wm = WallMap()
+        scans(wm, lambda: room(rng, -2, -1.5, 4, 2.5), device=(1.0, 0.5, 0.0), n=12)
+        all_of(wm)
+        ground = floor_of(wm)
+        covered, twice = squares(ground)
+        self.assertFalse(twice)
+        inside = {(x, y) for x in np.arange(-2.0, 4.0, 0.5) for y in np.arange(-1.5, 2.5, 0.5)}
+        self.assertEqual(inside - covered, set())                              # all of the room,
+        self.assertTrue(all(-2.5 <= x < 4.5 and -2.0 <= y < 3.0 for x, y in covered), covered - inside)   # and no further than its walls
+        # It is said with the tile, and kept by whoever keeps the walls.
+        m = walls.message("map-1-1", 3.0, wm.floors(), wm.everything())
+        self.assertEqual(sum(len(t.get("g", [])) for t in m["tiles"]), len(ground))
+        book = walls.WallBook()
+        book.hear(m)
+        self.assertAlmostEqual(sum(area(t["g"]) for page in book.pages() for t in page), area(ground))
+
+    def test_more_floor_is_given_out_by_itself(self):
+        rng = np.random.default_rng(52)
+        wm = WallMap()
+        t = scans(wm, lambda: wall(rng, (-3, 3.03), (3, 3.03), 1500), device=(0.0, 0.0, 0.0), n=12)
+        all_of(wm)
+        before = area(floor_of(wm))
+        self.assertGreater(before, 5.0)
+        for i in range(12):                                    # the same wall from further back: more floor before it
+            wm.add(t + 0.1 * i, (0.0, -3.0, 0.0), wall(rng, (-3, 3.03), (3, 3.03), 1500))
+        got = wm.take(most=50)
+        self.assertTrue(got)
+        self.assertGreater(area(floor_of(wm)), before + 5.0)
+        self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)             # the wall as it was
+        self.assertEqual(wm.take(most=50), [])
+        # A square or two more is no news until it has been a while.
+        wm.add(t + 2.0, (0.0, -3.0, 0.0), np.zeros((0, 3)))
+        lv = wm.levels[0]
+        g = lv.ground[(0, 0)]
+        g.cells[-1], g.grown, g.since = True, 1, wm.scan
+        lv.laid.add((0, 0))
+        self.assertEqual(wm.take(), [])
+        wm.scan += walls.NEWS_SCANS
+        self.assertEqual([(f, x, y) for f, x, y, *_ in wm.take()], [(0, 0, 0)])
+
+    def test_the_floor_goes_where_the_device_went(self):
+        rng = np.random.default_rng(53)
+        wm = WallMap()
+        t = scans(wm, lambda: wall(rng, (-3, 3.03), (3, 3.03), 600), device=(0.0, 0.0, 0.0), n=4)
+        t = walked(wm, lambda: np.zeros((0, 3)), (0.0, 0.0), (0.0, -6.0), t)     # nothing in sight
+        wm.scan += walls.NEWS_SCANS
+        all_of(wm)
+        covered, _ = squares(floor_of(wm))
+        self.assertTrue({(0.0, y) for y in np.arange(-6.0, 0.0, 0.5)} <= covered)
+
+
+class Book(unittest.TestCase):
+    def said(self, frame, tiles, floors=({"id": 0, "z": 0.0, "z0": -1.3, "z1": 1.5, "ceiling": False},)):
+        return {"type": "walls", "v": 1, "frame": frame, "t": 5.0, "tile": TILE, "floors": list(floors),
+                "tiles": [{"f": f, "x": x, "y": y, "s": s} for (f, x, y), s in tiles.items()]}
+
+    def test_tiles_are_replaced_and_all_of_it_can_be_told_again(self):
+        book = walls.WallBook()
+        self.assertIsNone(book.hear({"type": "pose"}))
+        a, b, c = [[0, 0, 1, 0]], [[0, 0, 2, 0]], [[9, 0, 9, 3]]
+        self.assertEqual(len(book.hear(self.said("map-1", {(0, 0, 0): a, (0, 1, 0): c}))), 2)
+        self.assertEqual(book.hear(self.said("map-1", {(0, 0, 0): a})), [])          # nothing new in it
+        self.assertEqual([t["s"] for t in book.hear(self.said("map-1", {(0, 0, 0): b}))], [b])
+        self.assertEqual(book.pages(), [[{"f": 0, "x": 0, "y": 0, "s": b}, {"f": 0, "x": 1, "y": 0, "s": c}]])
+        self.assertEqual([len(p) for p in book.pages(per=1)], [1, 1])
+        self.assertEqual(book.pages(skip={(0, 0, 0)}), [[{"f": 0, "x": 1, "y": 0, "s": c}]])
+        book.hear(self.said("map-1", {(0, 1, 0): []}))                                # the wall went
+        self.assertEqual(book.pages(), [[{"f": 0, "x": 0, "y": 0, "s": b}]])
+
+    def test_all_of_it_said_again_takes_away_what_is_no_longer_there(self):
+        """The wall node started again knows nothing of the tiles it had."""
+        said = lambda t, tiles: {"type": "walls", "v": 1, "frame": "map-1", "t": t, "tile": 8.0, "floors": [],
+                                 "tiles": [{"f": 0, "x": x, "y": 0, "s": s} for x, s in tiles]}
+        book = walls.WallBook()
+        book.hear(said(1.0, [(0, [[0, 0, 1, 0]]), (1, [[9, 0, 9, 2]])]))
+        self.assertEqual(book.hear(said(2.0, [(0, [[0, 0, 1, 0]])])), [])              # a change: the rest stays
+        news = book.hear(said(3.0, [(0, [[0, 0, 1, 0]])]), everything=True)
+        self.assertEqual(news, [{"f": 0, "x": 1, "y": 0, "s": []}])
+        self.assertEqual([[(t["x"]) for t in page] for page in book.pages()], [[0]])
+        # All of it as it was before a tile was last named does not take that tile away.
+        book.hear(said(5.0, [(2, [[17, 0, 17, 2]])]))
+        self.assertEqual(book.hear(said(4.0, [(0, [[0, 0, 1, 0]])]), everything=True), [])
+        self.assertEqual([[(t["x"]) for t in page] for page in book.pages()], [[0, 2]])
+
+    def test_a_tile_s_doorways_are_kept_with_its_walls(self):
+        said = lambda tiles: {"type": "walls", "v": 1, "frame": "map-1", "t": 1.0, "tile": 8.0, "floors": [], "tiles": tiles}
+        book = walls.WallBook()
+        a, d = [[0, 0, 1, 0]], [[1, 0, 2, 0, 0.8]]
+        with_door = {"f": 0, "x": 0, "y": 0, "s": a, "d": d}
+        self.assertEqual(book.hear(said([with_door])), [with_door])
+        self.assertEqual(book.hear(said([with_door])), [])
+        self.assertEqual(book.pages(), [[with_door]])
+        higher = {"f": 0, "x": 0, "y": 0, "s": a, "d": [[1, 0, 2, 0, 0.9]]}
+        self.assertEqual(book.hear(said([higher])), [higher])                         # the walls the same, the doorway not
+        only = {"f": 0, "x": 1, "y": 0, "s": [], "d": [[8, 0, 9, 0, 0.8]]}             # a tile with nothing but a doorway
+        self.assertEqual(book.hear(said([only])), [only])
+        self.assertEqual(book.pages(), [[higher, only]])
+        none = {"f": 0, "x": 0, "y": 0, "s": a}
+        self.assertEqual(book.hear(said([none])), [none])                             # shut again, or seen better
+        self.assertEqual(book.pages(), [[none, only]])
+        # All of it said again, without the tile that had only the doorway: that is gone too.
+        self.assertEqual(book.hear(dict(said([none]), t=2.0), everything=True), [{"f": 0, "x": 1, "y": 0, "s": []}])
+        self.assertEqual(book.pages(), [[none]])
+
+    def test_a_tile_s_floor_is_kept_with_its_walls(self):
+        said = lambda tiles: {"type": "walls", "v": 1, "frame": "map-1", "t": 1.0, "tile": 8.0, "floors": [], "tiles": tiles}
+        book = walls.WallBook()
+        a, g = [[0, 0, 1, 0]], [[0, 4, 8, 4, 8]]
+        floored = {"f": 0, "x": 0, "y": 0, "s": a, "g": g}
+        self.assertEqual(book.hear(said([floored])), [floored])
+        self.assertEqual(book.hear(said([floored])), [])
+        more = {"f": 0, "x": 0, "y": 0, "s": a, "g": g + [[8, 2, 9, 2, 4]]}
+        self.assertEqual(book.hear(said([more])), [more])                             # the walls the same, the floor not
+        only = {"f": 0, "x": 1, "y": 0, "s": [], "g": [[8, 4, 16, 4, 8]]}              # floor and no wall on it
+        self.assertEqual(book.hear(said([only])), [only])
+        self.assertEqual(book.pages(), [[more, only]])
+        self.assertEqual(book.hear(dict(said([more]), t=2.0), everything=True), [{"f": 0, "x": 1, "y": 0, "s": []}])
+        self.assertEqual(book.pages(), [[more]])
+
+    def test_another_map_starts_the_book_anew(self):
+        book = walls.WallBook()
+        book.hear(self.said("map-1", {(0, 0, 0): [[0, 0, 1, 0]]}))
+        book.hear(self.said("map-2", {}))
+        self.assertEqual((book.frame, book.pages()), ("map-2", [[]]))
+
+    def test_what_goes_out_names_the_session(self):
+        m = walls.outgoing("dev-1-0", 5.0, [], [{"f": 0, "x": 0, "y": 0, "s": [[0, 0, 1, 0]]}])
+        self.assertEqual(sorted(m), ["floors", "session", "t", "tile", "tiles", "type", "v"])
+        self.assertEqual((m["type"], m["session"]), ("walls", "dev-1-0"))
+
+
+if __name__ == "__main__":
+    unittest.main()

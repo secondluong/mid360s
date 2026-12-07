@@ -38,6 +38,7 @@
 # on the server side). It never tries to restart roscore — that's the
 # Docker entrypoint's job.
 
+import json
 import os
 import queue
 import subprocess
@@ -54,13 +55,16 @@ import sensor_msgs.point_cloud2 as pc2
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, PointCloud2
 from std_msgs.msg import Bool as BoolMsg
+from std_msgs.msg import String as StringMsg
 import websocket  # websocket-client
 
 import encoder
+from map_session import MapSession
 from offline_buffer import OfflineRingBuffer
 
 sys.path.insert(0, os.environ.get("SCRIPTS_DIR", "/opt/myview-relay/scripts"))
 import myview_settings  # noqa: E402
+import walls  # noqa: E402
 
 
 # ── Config (env-driven so docker-compose owns it) ─────────────────────
@@ -94,14 +98,21 @@ DEVICE_ID     = SETTINGS.get("deviceId") or env("MYVIEW_DEVICE_ID", "lidar-mid36
 CLOUD_HZ         = float(SETTINGS.get("cloudHz") or env("RELAY_CLOUD_HZ", "5"))
 CLOUD_MAX_POINTS = int(SETTINGS.get("cloudMaxPoints") or env("RELAY_CLOUD_MAX_POINTS", "8000"))
 # One point per cell of this size is sent from each scan (m, 0 = all of it).
-# Point-LIO localizes on a finer grid (LIO_FILTER_SURF_M) than is worth sending.
-CLOUD_VOXEL      = float(env("CLOUD_OUT_VOXEL_M", "0.4"))
+# The settings page sets the three together as a quality (myview_settings.CLOUD_QUALITY).
+CLOUD_VOXEL      = float(SETTINGS["cloudVoxel"] if SETTINGS.get("cloudVoxel") is not None
+                         else env("CLOUD_OUT_VOXEL_M", "0.4"))
 
 # Topic names (overridable). Cloud defaults to Point-LIO world-frame
 # /pointlio/cloud_registered so it shares the odom frame.
 CLOUD_TOPIC   = env("RELAY_CLOUD_TOPIC", "/pointlio/cloud_registered")
 IMU_TOPIC     = env("RELAY_IMU_TOPIC",   "/livox/imu")
 ODOM_TOPIC    = env("RELAY_ODOM_TOPIC",  "/pointlio/odom")
+
+# The walls of the map as straight pieces (scripts/wall_map.py), for MyView to
+# draw as slabs. Sent only when asked for: a MyView that does not know the
+# message has no use for it (docs/myview-walls.md).
+WALL_TOPIC    = env("WALL_TOPIC", "/pointlio/walls")
+WALLS_TO_MYVIEW = env_bool("WALLS_TO_MYVIEW", False)
 
 # Backpressure: drop cloud frames if the WebSocket can't keep up. Same
 # policy the C++ bridge uses — keep the latest N, discard older.
@@ -112,8 +123,9 @@ STATUS_INTERVAL_S = float(env("RELAY_STATUS_INTERVAL_S", "2.0"))
 
 # Hold pose init=0 until Point-LIO has settled (seconds after first odom).
 POSE_SETTLE_S = float(env("RELAY_POSE_SETTLE_S", "8.0"))
-# Reset calibration if odom pauses longer than this (lidar disconnect).
-ODOM_GAP_RESET_S = float(env("RELAY_ODOM_GAP_RESET_S", "3.0"))
+# An odom pause longer than this is logged. It used to start a new map
+# session; a pause is not a new world frame (see Relay.on_odom).
+ODOM_GAP_S = float(env("RELAY_ODOM_GAP_RESET_S", "3.0"))
 # IMU must look stationary before we publish initialized poses.
 IMU_GYRO_MAX_STD = float(env("RELAY_IMU_GYRO_MAX_STD", "0.08"))
 IMU_STABLE_SAMPLES = int(env("RELAY_IMU_STABLE_SAMPLES", "40"))
@@ -167,43 +179,16 @@ def build_url(with_token: bool = True) -> str:
 # ── Map session ──────────────────────────────────────────────────────
 #
 # Point-LIO anchors its world frame wherever the device happened to sit
-# when `laserMapping` started, so every restart (entrypoint's watchdog
-# re-init, or the launch file's respawn=true) silently re-bases the map.
-# Anything the viewer already drew is then in a frame that no longer
-# exists, which reads as the cloud and trajectory "drifting" apart.
+# when `laserMapping` started, so a restart that scripts/map_frame.py could
+# not carry over re-bases the map. Anything the viewer already drew is then
+# in a frame that no longer exists, which reads as the cloud and trajectory
+# "drifting" apart.
 #
-# The session string names the current world frame. It changes on every
-# origin reset so the viewer can drop stale geometry instead of overlaying
-# two coordinate systems.
+# The session string (map_session.py) names the current world frame. It
+# changes when the frame did and at no other time: MyView clears its map on
+# a new session, and this device is worn into buildings to find people by.
 
-class MapSession:
-    def __init__(self, device_id: str):
-        self._device_id = device_id
-        self._lock = threading.Lock()
-        self._epoch = int(time.time())
-        self._n = 0
-        self._reason = "startup"
-        self._changed_at = time.time()
-        self._id = self._compose()
-
-    def _compose(self) -> str:
-        return f"{self._device_id}-{self._epoch}-{self._n}"
-
-    def current(self) -> str:
-        with self._lock:
-            return self._id
-
-    def snapshot(self) -> tuple:
-        with self._lock:
-            return self._id, self._reason, self._changed_at
-
-    def bump(self, reason: str) -> tuple:
-        with self._lock:
-            self._n += 1
-            self._reason = reason
-            self._changed_at = time.time()
-            self._id = self._compose()
-            return self._id, self._reason, self._changed_at
+SESSION_FILE = "relay-session.json"
 
 
 # ── Pose readiness gate ──────────────────────────────────────────────
@@ -213,9 +198,11 @@ class MapSession:
 # the first odom so the browser shows "calibrating" instead of drawing drift.
 
 class PoseGate:
-    def __init__(self):
+    def __init__(self, ready: bool = False):
         self._lock = threading.Lock()
-        self._ready = False
+        # A relay restarted under a running stack (the uplink moved) has
+        # nothing to wait for, and the wearer will not stand still for it.
+        self._ready = ready
         self._first_odom_at: Optional[float] = None
         self._last_odom_at: Optional[float] = None
         self._gyro_mag: Deque[float] = deque(maxlen=max(IMU_STABLE_SAMPLES, 10))
@@ -234,13 +221,15 @@ class PoseGate:
         return float(np.std(self._gyro_mag)) <= IMU_GYRO_MAX_STD
 
     def on_odom(self) -> tuple:
-        """Record odom; return (just_became_ready, odom_gap_seen)."""
-        now = time.time()
-        gap = False
+        """Record odom; return (just_became_ready, seconds it had paused or 0)."""
+        # Not the wall clock: the board boots with a stale one, and the first
+        # NTP answer puts it forward by minutes (19 in the field). Read as a
+        # gap, that started a new map on MyView in the middle of a walk.
+        now = time.monotonic()
+        gap = 0.0
         with self._lock:
-            if self._last_odom_at is not None and (now - self._last_odom_at) > ODOM_GAP_RESET_S:
-                self._reset_locked()
-                gap = True
+            if self._last_odom_at is not None and (now - self._last_odom_at) > ODOM_GAP_S:
+                gap = now - self._last_odom_at
             self._last_odom_at = now
             if self._first_odom_at is None:
                 self._first_odom_at = now
@@ -283,6 +272,7 @@ class Sender:
         self._connected = False
         self._dropped = 0
         self._sent_cloud = 0
+        self._sent_cloud_bytes = 0
         self._sent_text = 0
         self._sent_pose = 0
         self._last_error = ""
@@ -296,6 +286,9 @@ class Sender:
         self._offline = offline
         self._announce_text: Optional[str] = None
         self._announce_pending = False
+        # What a connection is told first after which map this is: () -> texts.
+        self.greeting = None
+        self._greet_pending = False
         self._catchup_tokens = float(OFFLINE_CATCHUP_BYTES_PER_SEC)
         self._catchup_last_t = time.time()
         self.thread = threading.Thread(target=self._run, name="relay-sender", daemon=True)
@@ -389,6 +382,13 @@ class Sender:
         except queue.Empty:
             pass
 
+    def announce_session(self, session_id: str, reason: str, changed_at: float) -> None:
+        """Tell the next connection which map this is. Nothing is dropped."""
+        self._announce_text = encoder.encode_map_session(
+            session=session_id, reason=reason, timestamp=changed_at,
+        )
+        self._announce_pending = True
+
     def reset_session(self, session_id: str, reason: str, changed_at: float) -> None:
         """Re-base the world frame: drop stale-frame data, announce the new one."""
         drained = 0
@@ -403,10 +403,7 @@ class Sender:
                 self._offline.clear()
             except Exception as e:
                 rospy.logwarn(f"[relay] offline buffer clear failed: {e}")
-        self._announce_text = encoder.encode_map_session(
-            session=session_id, reason=reason, timestamp=changed_at,
-        )
-        self._announce_pending = True
+        self.announce_session(session_id, reason, changed_at)
         rospy.loginfo(
             "[relay] map session -> %s (%s); dropped %d queued frames",
             session_id, reason, drained,
@@ -448,6 +445,7 @@ class Sender:
             self._last_error = ""
             # A fresh consumer has no idea which world frame we are in.
             self._announce_pending = self._announce_text is not None
+            self._greet_pending = True
             pending = self._offline.pending() if self._offline else False
             rospy.loginfo(
                 "[relay] connected%s",
@@ -470,6 +468,7 @@ class Sender:
             if kind == "bin":
                 ws.send_binary(payload)
                 self._sent_cloud += 1
+                self._sent_cloud_bytes += len(payload)
                 self._last_cloud_at = time.time()
             else:
                 # 'txt'
@@ -536,6 +535,15 @@ class Sender:
                     self._announce_pending = False
                 else:
                     continue
+            if self._greet_pending:
+                self._greet_pending = False
+                try:
+                    texts = self.greeting() if self.greeting else ()
+                except Exception as e:
+                    rospy.logwarn(f"[relay] greeting failed: {e}")
+                    texts = ()
+                if not all(self._send_one("txt", t) for t in texts):
+                    continue
 
             # Prefer draining the offline ring so the gap is filled before
             # (or interleaved ahead of) fresh live frames.
@@ -567,6 +575,7 @@ class Sender:
             "lastError": self._last_error,
             "url": build_url(with_token=False),
             "cloudFramesSent": self._sent_cloud,
+            "cloudBytesSent": self._sent_cloud_bytes,
             "posesSent": self._sent_pose,
             "textSent": self._sent_text,
             "dropped": self._dropped,
@@ -608,9 +617,11 @@ class Relay:
     def __init__(self, sender: Sender, session: MapSession):
         self.sender = sender
         self.session = session
-        self._pose_gate = PoseGate()
-        self._last_odom_seq: Optional[int] = None
-        self._odom_frame: Optional[str] = None
+        self._pose_gate = PoseGate(ready=session.resumed)
+        # From the relay this one took over from, if the stack has run on:
+        # a Point-LIO that restarted in between still shows as one.
+        self._last_odom_seq: Optional[int] = session.seq
+        self._odom_frame: Optional[str] = session.frame
         # Internal counters / cache for protocol fields that have no ROS
         # equivalent.
         self._cloud_frame_id = 0
@@ -622,12 +633,54 @@ class Relay:
         self._last_ring_num  = 1
         self._last_point_count = 0
         self._last_cloud_at = 0.0
+        # The walls said so far, to tell a MyView that connects later.
+        self._walls = walls.WallBook()
+        self._walls_lock = threading.Lock()
+        self._walls_owed = False
+        sender.greeting = self.walls_so_far
 
     def _rebase_session(self, reason: str):
         session_id, reason, changed_at = self.session.bump(reason)
         self._prev_pose_pos = None
         self._prev_pose_q   = None
+        with self._walls_lock:
+            self._walls.clear()
+            self._walls_owed = False
         self.sender.reset_session(session_id, reason, changed_at)
+
+    # — walls → JSON —
+
+    def walls_so_far(self) -> list:
+        """Every wall of the map MyView is being sent, as messages."""
+        with self._walls_lock:
+            book = self._walls
+            if not WALLS_TO_MYVIEW or book.frame is None or book.frame != self._odom_frame:
+                return []
+            self._walls_owed = False
+            session = self.session.current()
+            return [json.dumps(walls.outgoing(session, book.t, book.floors, tiles), separators=(",", ":"))
+                    for tiles in book.pages()]
+
+    def on_walls(self, msg: StringMsg, everything: bool = False):
+        try:
+            said = json.loads(msg.data)
+        except ValueError:
+            return
+        with self._walls_lock:
+            floors = self._walls.floors
+            news = self._walls.hear(said, everything)
+            if news is None or not WALLS_TO_MYVIEW:
+                return
+            if not news and self._walls.floors == floors:
+                return            # all of it said again, and MyView has it all
+            if said.get("frame") != self._odom_frame:
+                # Of a map the poses are not yet of (or no longer): told once they are.
+                self._walls_owed = True
+                return
+            txt = json.dumps(walls.outgoing(self.session.current(), said.get("t") or 0.0,
+                                            said.get("floors") or [], news),
+                             separators=(",", ":"))
+        self.sender.post_text(txt)
 
     def on_recalibrate(self, msg: BoolMsg):
         if not msg.data:
@@ -635,6 +688,10 @@ class Relay:
         rospy.loginfo("[relay] recalibrate — pose gate reset")
         self._pose_gate.recalibrate()
         self._last_odom_seq = None
+        if (self._odom_frame or "").startswith("map-"):
+            # map_frame.py is in front and was asked too: it starts a new map,
+            # and that shows as a new frame name (on_odom). One reset, not two.
+            return
         self._rebase_session("recalibrate")
 
     # — PointCloud2 → ULDR binary (world-frame registered cloud preferred) —
@@ -760,14 +817,17 @@ class Relay:
                 self._rebase_session("pointlio-restart")
             self._last_odom_seq = seq
             self._odom_frame = frame
+            self.session.seen(frame, seq)
+            if self._walls_owed:
+                for owed in self.walls_so_far():
+                    self.sender.post_text(owed)
 
             just_ready, gap = self._pose_gate.on_odom()
             if gap:
-                rospy.logwarn(
-                    "[relay] odom gap > %.1fs — treating as new world frame",
-                    ODOM_GAP_RESET_S,
-                )
-                self._rebase_session("odom-gap")
+                # Not a new world frame: Point-LIO goes on in the one it had,
+                # and if it restarted instead that shows above. Starting a
+                # new session here cleared MyView's map for a stalled clock.
+                rospy.logwarn("[relay] odom paused %.1fs — same map", gap)
             if just_ready:
                 self._prev_pose_pos = None
                 self._prev_pose_q   = None
@@ -855,8 +915,10 @@ class StatusHeartbeat:
             try:
                 st = self.sender.status_snapshot()
                 st["session"] = self.relay.session.current()
+                st["cloudPoints"] = self.relay._last_point_count
                 st["t"] = time.time()
                 myview_settings.write_json(myview_settings.RELAY_STATUS, st)
+                self.relay.session.save()
             except Exception as e:
                 rospy.logwarn_throttle(30.0, f"[relay] status file write failed: {e}")
 
@@ -872,7 +934,9 @@ def main():
     rospy.loginfo("  imu topic         = %s", IMU_TOPIC)
     rospy.loginfo("  odom topic        = %s", ODOM_TOPIC)
     rospy.loginfo("  pose settle       = %.1fs", POSE_SETTLE_S)
-    rospy.loginfo("  live cloud        = %.1f Hz, <= %d pts/frame", CLOUD_HZ, CLOUD_MAX_POINTS)
+    rospy.loginfo("  live cloud        = %s: %.1f Hz, one point per %.2f m, <= %d pts/frame",
+                  myview_settings.cloud_quality(SETTINGS), CLOUD_HZ, CLOUD_VOXEL, CLOUD_MAX_POINTS)
+    rospy.loginfo("  walls             = %s", "sent (%s)" % WALL_TOPIC if WALLS_TO_MYVIEW else "not sent (WALLS_TO_MYVIEW)")
     rospy.loginfo("  bridge_token      = %s",
                   "<set>" if BRIDGE_TOKEN else "<empty: relying on LAN-trust>")
     rospy.loginfo(
@@ -885,8 +949,17 @@ def main():
         if OFFLINE_BUFFER_ENABLE else "off",
     )
 
-    session = MapSession(DEVICE_ID)
-    rospy.loginfo("  map session       = %s", session.current())
+    try:
+        run_id = str(rospy.get_param("/run_id", ""))   # one per roscore, so one per container start
+    except Exception:
+        run_id = ""
+    session = MapSession(
+        DEVICE_ID, run_id,
+        load=lambda: myview_settings.read_json(SESSION_FILE),
+        save=lambda state: myview_settings.write_json(SESSION_FILE, state),
+    )
+    rospy.loginfo("  map session       = %s%s", session.current(),
+                  " (the one this stack already had)" if session.resumed else "")
 
     offline = None
     if OFFLINE_BUFFER_ENABLE:
@@ -909,11 +982,17 @@ def main():
 
     sender = Sender(offline=offline)
     relay = Relay(sender, session)
-    # The container restarts Point-LIO alongside the relay, so anything left
-    # on disk belongs to a world frame the viewer can no longer place.
-    # reset_session drops it and arms the announce for the first connect.
     sid, reason, changed_at = session.snapshot()
-    sender.reset_session(sid, reason, changed_at)
+    if session.resumed:
+        # Only the relay restarted. The poses buffered while offline are of
+        # this same map and still go out.
+        sender.announce_session(sid, reason, changed_at)
+    else:
+        # The container restarts Point-LIO alongside the relay, so anything
+        # left on disk belongs to a world frame the viewer can no longer
+        # place. reset_session drops it and arms the announce for the first
+        # connect.
+        sender.reset_session(sid, reason, changed_at)
     sender.start()
 
     # Big queues on cloud so a brief WebSocket hiccup doesn't drop
@@ -922,6 +1001,9 @@ def main():
     rospy.Subscriber(IMU_TOPIC,   Imu,         relay.on_imu,   queue_size=200)
     rospy.Subscriber(ODOM_TOPIC,  Odometry,    relay.on_odom,  queue_size=20)
     rospy.Subscriber("/myview_relay/recalibrate", BoolMsg, relay.on_recalibrate, queue_size=1)
+    # What changed, and (latched) all of it so far for a relay that starts later.
+    rospy.Subscriber(WALL_TOPIC, StringMsg, relay.on_walls, queue_size=50)
+    rospy.Subscriber(WALL_TOPIC + "/all", StringMsg, lambda m: relay.on_walls(m, True), queue_size=2)
 
     heartbeat = StatusHeartbeat(sender, relay)
     heartbeat.start()

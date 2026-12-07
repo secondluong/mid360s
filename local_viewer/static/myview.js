@@ -7,8 +7,18 @@
   const elMsg = $("mvMsg");
   const VIA = { wifi: "WiFi", "4g": "4G" };
   const MODE = { auto: "自动切换（优先 WiFi）", wifi: "只走 WiFi", "4g": "只走 4G" };
+  const QUALITY = { smooth: "流畅", standard: "标清", high: "高清", ultra: "超清", custom: "自定义" };
+  // Used until the board has said its own (settings.cloudQualities, myview_settings.py).
+  const QUALITIES = {
+    smooth: { cloudVoxel: 0.4, cloudHz: 2, cloudMaxPoints: 8000 },
+    standard: { cloudVoxel: 0.4, cloudHz: 5, cloudMaxPoints: 8000 },
+    high: { cloudVoxel: 0.2, cloudHz: 5, cloudMaxPoints: 20000 },
+    ultra: { cloudVoxel: 0, cloudHz: 10, cloudMaxPoints: 20000 },
+  };
   let last = null;
   let busy = false;
+  let sent = null; // { t, bytes } of the relay status before the last one
+  let rate = null; // cloud bytes a second going to MyView, measured between two polls
 
   function viaText(route) {
     if (!route || !route.via || route.via === "none") return "无";
@@ -27,6 +37,40 @@
       return ["MyView 无可用网络", "off", r.reason || "WiFi 和 4G 都不可用"];
     }
     return ["MyView 连接中…", "wait", relay.lastError || r.reason || s.url];
+  }
+
+  function qualities() {
+    return (last && last.settings && last.settings.cloudQualities) || QUALITIES;
+  }
+
+  function qualityText(q) {
+    const voxel = Number(q.cloudVoxel);
+    const each = voxel > 0 ? `每帧每 ${voxel} 米留一个点` : "每帧的点全发";
+    return `${each}，每秒 ${Number(q.cloudHz)} 帧`;
+  }
+
+  function fmtRate(bps) {
+    const kb = bps / 1000;
+    return `约 ${kb < 100 ? kb.toFixed(1) : kb.toFixed(0)} kB/秒（每分钟 ${((bps * 60) / 1e6).toFixed(1)} MB）`;
+  }
+
+  // The cloud's share of the uplink, from how many bytes the relay sent
+  // between this poll and the one before.
+  function measure(relay) {
+    const t = relay && relay.t;
+    const bytes = relay && relay.cloudBytesSent;
+    if (!relay || !relay.connected || typeof bytes !== "number" || !t) {
+      sent = null;
+      rate = null;
+      return;
+    }
+    if (sent && t > sent.t && bytes >= sent.bytes) {
+      const now = (bytes - sent.bytes) / (t - sent.t);
+      rate = rate == null ? now : rate * 0.6 + now * 0.4;
+    } else if (sent && bytes < sent.bytes) {
+      rate = null; // the relay started again
+    }
+    if (!sent || t > sent.t || bytes < sent.bytes) sent = { t, bytes };
   }
 
   function fmtAgo(t) {
@@ -65,6 +109,10 @@
           `推送：已连接，已发点云 ${relay.cloudFramesSent || 0} 帧、轨迹点 ${relay.posesSent || 0} 个，` +
             `最近点云 ${fmtAgo(relay.lastCloudAt)}`
         );
+        let cloud = `点云清晰度：${QUALITY[s.cloudQuality] || "自定义"}（${qualityText(s)}）`;
+        if (relay.cloudPoints != null) cloud += `，现在每帧 ${relay.cloudPoints} 点`;
+        if (rate != null) cloud += `，点云流量${fmtRate(rate)}`;
+        lines.push(cloud);
       } else if (relay.running) {
         lines.push(`推送：未连接${relay.lastError ? `（${relay.lastError}）` : ""}`);
       } else {
@@ -78,6 +126,7 @@
 
   function apply(st) {
     last = st;
+    measure(st.relay);
     const [text, cls, title] = pillState(st);
     pill.textContent = text;
     pill.className = `pill ${cls}`;
@@ -85,7 +134,86 @@
     if (!modal.hidden) {
       renderStatus(st);
       renderLidar(st.lidar);
+      renderRecord(st.record);
     }
+  }
+
+  // ── test data: the 测试数据记录 box and 清除测试数据 ──
+
+  let recBusy = false;
+
+  function fmtBytes(b) {
+    if (!(b > 0)) return "0";
+    return b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${(b / 1e6).toFixed(0)} MB`;
+  }
+
+  function renderRecord(r) {
+    if (!r) return;
+    if (!recBusy) $("recOn").checked = !!r.on;
+    $("recMinutes").textContent = r.minutes || 30;
+    const state = r.on
+      ? r.recording
+        ? "正在记录"
+        : "已勾选，等采集程序就绪后开始记录"
+      : r.recording
+      ? "正在停止…"
+      : "没有在记录";
+    const lines = [`${state} · 已记录 ${fmtBytes(r.bytes)}（${r.files || 0} 个文件）`];
+    let disk = r.freeBytes != null ? `磁盘剩余 ${fmtBytes(r.freeBytes)}` : "";
+    if (r.keptFiles) disk = `留存的分析数据 ${fmtBytes(r.keptBytes)}（${r.keptFiles} 个文件）${disk ? " · " + disk : ""}`;
+    if (disk) lines.push(disk);
+    $("recStatus").textContent = lines.join("\n");
+    $("recClear").disabled = recBusy || !(r.files || ($("recKept").checked && r.keptFiles));
+  }
+
+  function setRecMsg(text, kind) {
+    $("recMsg").textContent = text || "";
+    $("recMsg").className = `mv-msg ${kind || ""}`;
+  }
+
+  async function recPost(url, body, failed) {
+    recBusy = true;
+    $("recClear").disabled = true;
+    try {
+      const { ok, data } = await post(url, body);
+      if (!ok) {
+        setRecMsg(data.error || failed, "bad");
+        return null;
+      }
+      if (last) last.record = data.record;
+      return data;
+    } catch (e) {
+      setRecMsg(`${failed}：${e}`, "bad");
+      return null;
+    } finally {
+      recBusy = false;
+      renderRecord(last && last.record);
+    }
+  }
+
+  async function toggleRecord() {
+    const on = $("recOn").checked;
+    setRecMsg("");
+    const data = await recPost("/api/record", { on }, "没有改成");
+    if (data) setRecMsg(on ? "已开始记录测试数据，几秒内生效。" : "已停止记录测试数据。", "good");
+  }
+
+  async function clearRecord() {
+    const r = (last && last.record) || {};
+    const kept = $("recKept").checked;
+    let ask = `要删除已记录的测试数据（${fmtBytes(r.bytes)}，${r.files || 0} 个文件）吗？删了找不回来。`;
+    if (kept) ask += `\n留存的分析数据（${fmtBytes(r.keptBytes)}，${r.keptFiles || 0} 个文件）也会一起删。`;
+    if (r.on) ask += "\n现在正在记录：正在写的那一分钟留着，记录不会停。";
+    if (!window.confirm(ask)) return;
+    setRecMsg("正在清除…");
+    const data = await recPost("/api/record/clear", { kept }, "清除失败");
+    if (!data) return;
+    $("recKept").checked = false;
+    renderRecord(data.record);
+    setRecMsg(
+      `已清除 ${data.removed} 个文件，腾出 ${fmtBytes(data.freedBytes)}。` + (data.busy ? `正在写的 ${data.busy} 个文件留着。` : ""),
+      "good"
+    );
   }
 
   async function refresh() {
@@ -128,6 +256,24 @@
     $("mvDevice").value = s.deviceId || "";
     $("mvHz").value = s.cloudHz != null ? s.cloudHz : 5;
     $("mvPts").value = s.cloudMaxPoints != null ? s.cloudMaxPoints : 8000;
+    $("mvVoxel").value = s.cloudVoxel != null ? s.cloudVoxel : 0.4;
+    $("mvQuality").value = QUALITY[s.cloudQuality] ? s.cloudQuality : "custom";
+    showQuality();
+  }
+
+  // A named quality is its three numbers: they are shown, and typed only for "custom".
+  function showQuality() {
+    const name = $("mvQuality").value;
+    const q = qualities()[name];
+    if (q) {
+      $("mvHz").value = q.cloudHz;
+      $("mvPts").value = q.cloudMaxPoints;
+      $("mvVoxel").value = q.cloudVoxel;
+    }
+    ["mvHz", "mvPts", "mvVoxel"].forEach((id) => ($(id).disabled = !!q));
+    $("mvQualityNote").textContent = q
+      ? `${qualityText(q)}。越清晰 MyView 上的点云越密、出得越快，流量也越大；连上后下面会写出实际流量。`
+      : "按“高级”里的点云频率、每帧最大点数和抽稀格子发。";
   }
 
   function formBody() {
@@ -140,8 +286,10 @@
       clearToken: !$("mvToken").value.trim(),
       secure: $("mvSecure").checked,
       deviceId: $("mvDevice").value.trim(),
+      cloudQuality: $("mvQuality").value,
       cloudHz: $("mvHz").value,
       cloudMaxPoints: $("mvPts").value,
+      cloudVoxel: $("mvVoxel").value,
     };
   }
 
@@ -149,7 +297,7 @@
     form.querySelectorAll(".mv-err").forEach((el) => {
       el.textContent = (errors && errors[el.dataset.for]) || "";
     });
-    if (errors && (errors.deviceId || errors.cloudHz || errors.cloudMaxPoints)) {
+    if (errors && (errors.deviceId || errors.cloudHz || errors.cloudMaxPoints || errors.cloudVoxel)) {
       $("mvAdv").open = true;
     }
   }
@@ -167,10 +315,13 @@
   function open() {
     showErrors(null);
     setMsg("");
+    setRecMsg("");
+    $("recKept").checked = false;
     if (last) {
       fillForm(last.settings || {});
       fillLidar(last.lidar);
       renderStatus(last);
+      renderRecord(last.record);
     }
     modal.hidden = false;
   }
@@ -324,6 +475,13 @@
     e.target.value = sn;
     if (sn.length === 2) $("lidarIp").value = `${lidarPrefix()}.1${sn}`;
   });
+  $("mvQuality").addEventListener("change", () => {
+    showQuality();
+    if ($("mvQuality").value === "custom") $("mvAdv").open = true;
+  });
+  $("recOn").addEventListener("change", toggleRecord);
+  $("recClear").addEventListener("click", clearRecord);
+  $("recKept").addEventListener("change", () => renderRecord(last && last.record));
   $("mvBtn").addEventListener("click", open);
   $("mvCancel").addEventListener("click", close);
   $("mvTest").addEventListener("click", testConn);

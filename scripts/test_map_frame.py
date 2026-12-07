@@ -4,14 +4,23 @@
       'source /opt/ros/noetic/setup.bash && cd /opt/myview-relay/scripts && python3 test_map_frame.py'
 """
 
+import collections
+import contextlib
 import math
+import os
+import tempfile
 
 import numpy as np
 import rospy
-from sensor_msgs.msg import PointCloud2, PointField
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Imu, PointCloud2, PointField
+from std_msgs.msg import Bool, Header
 
-from map_frame import (FLOOR_WIDE_DEG, IDENTITY, Floor, Gyro, MapFrame, Plumb, find_floor, heading_off, move_cloud,
-                       move_point, q_inv, q_mul, q_turn, shift_frame, tie_frames, turn_frame, turn_of, wall_cells)
+os.environ.pop("ELEVATOR_LOG_DIR", None)   # .env's: the tests' rides are not the board's
+import map_frame
+from map_frame import (ARRIVE_M, BRIDGE_MAX_S, Climb, EXIT_POSES, FLOOR_FIT, FLOOR_SHIFT_M, JOIN_SHIFT_M, FLOOR_WIDE_DEG, IDENTITY, LEVEL_STEP_DEG, LEVEL_WINDOW_S, STUCK_S, Floor,
+                       Gyro, MapFrame, Plumb, cloud_xyz, find_floor, heading_off, move_cloud, move_point, q_inv, q_mul,
+                       may_fit, q_turn, shift_frame, tie_frames, tie_heading, turn_frame, turn_of, wall_cells, xyz_cloud)
 
 
 def quat(roll, pitch, yaw):
@@ -173,8 +182,8 @@ def test_a_floor_seen_again_turned_further_is_looked_for_further():
         assert fit > 0.8, fit
     # The node does look that far: its frame ends up turned by all of it.
     m = MapFrame.__new__(MapFrame)
-    m.T = IDENTITY
-    m._back_on_floor(floor, off.astype(np.float32), tuple(was))
+    m.T, m.landed = IDENTITY, None
+    m._back_on_floor([floor], off.astype(np.float32), tuple(was))
     assert abs(math.degrees(turn_of(m.T[0])[2]) + 11.0) < 0.6 and m.refit["floor"] is floor
     assert np.abs(np.array(move_point(m.T, *was)) - (4.0, 3.0, 1.2)).max() < 0.12, move_point(m.T, *was)
     # Within the first range nothing changes, and no further turn is tried.
@@ -230,8 +239,10 @@ def test_another_place_does_not_fit():
 def bare_node(z):
     """A MapFrame without a node: only what a ride touches, the device at height z."""
     m = MapFrame.__new__(MapFrame)
-    m.T, m.bridge, m.ride_z0, m.arriving, m.floors = IDENTITY, None, None, None, []
-    m.z_out, m.late_step = None, 0.0
+    m.T, m.bridge, m.ride_z0, m.arriving, m.beside, m.floors = IDENTITY, None, None, None, [], []
+    m.landings, m.landed = [], None
+    m.z_out, m.late_step, m.leaving = None, 0.0, None
+    m.up, m.leaned, m.refit, m.level_t = None, [0.0, 0.0, 0.0, 0.0], None, 0.0
     m.last = {"x": 3.0, "y": 4.0, "z": z}
     return m
 
@@ -292,6 +303,199 @@ def test_a_floor_reached_by_the_stairs_is_the_floor_a_lift_comes_back_to():
     assert m.arriving is top and abs(m.last["z"] - 1.0) < 1e-9
 
 
+def test_a_ride_from_where_one_ended_is_counted_from_the_height_that_one_ended_at():
+    # The field again: from a floor walked first, down two floors by the stairs, down to the
+    # street by lift, 160 m round the block, and up by the same lift to where the walk began.
+    # Point-LIO came back to the car 1.3 m higher than it had left it.
+    rng = np.random.default_rng(9)
+    cloud = room(rng, 4000).astype(np.float32)
+
+    def trip(landings):
+        m = bare_node(0.0)
+        for _ in range(50):
+            walked(m, cloud, 0.0)
+        top = m.floors[0]
+        for z in np.arange(0.0, -7.0, -0.15):
+            walked(m, cloud + (0, 0, z), z)
+        walked(m, cloud - (0, 0, 7.0), -7.0)
+        m.last.update(x=-12.0, y=2.6)                  # into the car
+        m.ride_z0 = m._landing(-12.0, 2.6, -7.0)[2] if landings else -7.0
+        m._ride_ended(-25.38)
+        assert abs(m.last["z"] + 32.38) < 1e-9 and m.arriving is None
+        for z in np.linspace(-32.38, -31.07, 60):      # round the block, drifting up
+            walked(m, cloud - (0, 0, 32.38), z)
+        m.last.update(x=-11.84, y=2.53)                # and into the car again
+        m.ride_z0 = m._landing(-11.84, 2.53, -31.07)[2] if landings else -31.07
+        m._ride_ended(32.6)
+        return m, top
+
+    # As it was: 1.5 m over the floor, which is no floor that was walked on.
+    m, top = trip(False)
+    assert abs(m.last["z"] - 1.53) < 1e-6 and m.arriving is None
+    # From the height the ride down ended at: the floor the walk began on.
+    m, top = trip(True)
+    assert abs(m.last["z"] - 0.22) < 1e-6 and m.arriving is top, (m.last["z"], m.arriving)
+    assert [[round(v, 2) for v in at] for at in m.landings] == [[-12.0, 2.6, -7.0], [-12.0, 2.6, -32.38], [-11.84, 2.53, 0.22]]
+    assert m.landed is m.landings[2]
+
+
+def test_the_node_counts_a_ride_from_the_landing_it_begins_at():
+    m = bare_node(-31.07)
+    m.landings = [[-12.0, 2.6, -32.38], [-12.0, 2.6, -7.0]]
+    m.last.update(x=-11.84, y=2.53, q=(0.0, 0.0, 0.0, 1.0), off=(0.0, 0.0, 0.0, 1.0), stamp=rospy.Time(5.0), child="body")
+    m.z_hist, m.q_hist, m.gyro, m.raw_seq, m._kill_lio = [(5.0, -31.07)], [], Gyro(), 7, (lambda: None)
+    m._ride_started(6.0)
+    assert m.ride_z0 == -32.38 and m.bridge["z"] == -31.07 and len(m.landings) == 2
+    # What is published goes from where it was to the ride's height in steps, not at once.
+    m.z_out, m.det = -31.07, collections.namedtuple("Det", "h v")(0.0, 0.0)
+    out = [m._height(-31.07) for _ in range(12)]
+    assert max(abs(b - a) for a, b in zip([-31.07] + out, out)) <= 0.15 + 1e-9 and abs(out[-1] + 32.38) < 1e-9, out
+    m._ride_ended(32.6)
+    assert abs(m.bridge["z"] - 0.22) < 1e-9 and m.landed is m.landings[2]
+    # The next ride leaves the landing behind: nothing is moved for it any more.
+    m.bridge = None
+    m.last.update(x=-11.9, y=2.5, z=0.3)
+    m.z_hist = [(8.0, 0.3)]
+    m._ride_started(9.0)
+    assert m.landed is None and abs(m.ride_z0 - 0.22) < 1e-9
+
+
+def test_a_landing_is_one_storey_and_one_lift():
+    m = bare_node(0.0)
+    assert m._landing(0.0, 0.0, 0.0) == [0.0, 0.0, 0.0]
+    # Next storey, same car: another landing. So is the same height at a lift 20 m off.
+    assert m._landing(0.3, -0.2, 2.9) == [0.3, -0.2, 2.9]
+    assert m._landing(20.0, 0.0, 0.4) == [20.0, 0.0, 0.4]
+    assert len(m.landings) == 3
+    # The same car again, 1.3 m off in height and a little in plan; the car beside it; neither is new.
+    assert m._landing(0.4, 0.1, 1.3) == [0.0, 0.0, 0.0]
+    assert m._landing(2.4, 0.5, 1.7) == [0.3, -0.2, 2.9]
+    assert len(m.landings) == 3
+    # A new map knows none.
+    m.gen, m.boot, m.det, m.trail, m.z_hist, m.q_hist = 0, 1, RideDetectorStub(), collections.deque(), collections.deque(), collections.deque()
+    m._new_map("asked")
+    assert m.landings == [] and m.landed is None
+
+
+class RideDetectorStub:
+    def reset(self):
+        pass
+
+
+def test_a_landing_reached_for_the_first_time_goes_where_the_floor_is_fitted():
+    # Up to a floor mapped before and never ridden to: the landing is put down where dead
+    # reckoning has the device, and moves with the frame when the walls say where that is.
+    rng = np.random.default_rng(1)
+    m = bare_node(0.0)
+    floor = Floor(0.0)
+    floor.add(room(rng).astype(np.float32), 1.2)
+    _, off, _, was = seen_again(rng, math.radians(2.5), np.array([0.4, -0.3, 0.25]))
+    m.last.update(x=float(was[0]), y=float(was[1]), z=float(was[2]))
+    m.ride_z0 = was[2] - 10.0
+    m._ride_ended(10.0)
+    assert m.landed is m.landings[0] and close(m.landed, was)
+    m._back_on_floor([floor], off.astype(np.float32), tuple(was))
+    assert np.abs(np.array(m.landings[0]) - (4.0, 3.0, 1.2)).max() < 0.12, m.landings
+    # One known from before stays where it is.
+    m.landed = None
+    kept = list(m.landings[0])
+    m.T = IDENTITY
+    m._back_on_floor([floor], off.astype(np.float32), tuple(was))
+    assert m.landings[0] == kept
+
+
+def stairwell(rng, n=6000):
+    """Points on the walls of a stairwell 12 m along the corridor from room()'s lobby."""
+    segs = [((20, 0), (23, 0)), ((23, 0), (23, 6)), ((23, 6), (20, 6)), ((20, 6), (20, 0))]
+    pts = []
+    for (ax, ay), (bx, by) in segs:
+        u = rng.random(n // len(segs))
+        pts.append(np.stack([ax + (bx - ax) * u, ay + (by - ay) * u, rng.random(len(u)) * 2.8], axis=1))
+    return np.concatenate(pts)
+
+
+def test_a_lift_stopping_between_two_floors_is_at_the_one_whose_walls_are_seen():
+    # The field: a floor walked, the stairs down from it, a lift from two floors below to the
+    # street, 156 m out of doors and the lift back up. Point-LIO had sunk 1.8 m out there, the
+    # ride came out 1.9 m under the floor the walk began on, 12° round, and 0.2 m from where
+    # the stairs had been walked: the lobby was looked for in the stairwell, and nowhere else.
+    rng = np.random.default_rng(3)
+    m = bare_node(1.2)
+    for _ in range(60):
+        walked(m, room(rng, 6000).astype(np.float32), 1.2)
+    top = m.floors[0]
+    for z in np.arange(1.2, -6.2, -0.15):              # the stairs: a floor every 1.2 m of them
+        walked(m, (stairwell(rng) + (0, 0, z - 1.2)).astype(np.float32), z)
+    stairs = [f for f in m.floors if f is not top]
+    assert len(stairs) >= 3 and all(f.cells for f in stairs), [f.level for f in stairs]
+    _, off, _, was = seen_again(rng, math.radians(12.0), np.array([1.3, -0.4, 1.9]))
+    m.last.update(x=float(was[0]), y=float(was[1]), z=float(was[2]))
+    m.ride_z0 = was[2] - 32.57
+    m._ride_ended(32.57)
+    # By height it is on the stairs, and the floor above is one of those it may be instead.
+    assert m.arriving in stairs, ([f.level for f in m.floors], was)
+    assert top in m.beside and all(abs(f.level - was[2]) < ARRIVE_M for f in m.beside)
+    assert m.beside == sorted(m.beside, key=lambda f: abs(f.level - was[2]))
+    # The lobby's walls could not be the stairwell's however they were turned, and that is seen without trying.
+    walls = off[(off[:, 2] > was[2] + 0.2) & (off[:, 2] < was[2] + 1.5), :2]
+    assert may_fit(stairs[0].cells, walls, was[:2], FLOOR_SHIFT_M + 2.2) < FLOOR_FIT
+    assert may_fit(top.cells, walls, was[:2], FLOOR_SHIFT_M + 2.2) > 0.9
+    m._back_on_floor([m.arriving] + m.beside, off.astype(np.float32), tuple(was))
+    assert m.refit["floor"] is top and "floors" not in m.refit
+    assert abs(math.degrees(turn_of(m.T[0])[2]) - 12.0) < 0.6, math.degrees(turn_of(m.T[0])[2])
+    assert np.abs(np.array(move_point(m.T, *was)) - (4.0, 3.0, 1.2)).max() < 0.15, move_point(m.T, *was)
+    # The landing the ride ended at goes up with it.
+    assert m.landed is not None and abs(m.landed[2] - 1.2) < 0.15, m.landed
+
+
+def test_a_lift_stopping_where_no_floor_fits_leaves_the_frame_and_tries_them_all_again():
+    rng = np.random.default_rng(4)
+    m = bare_node(1.2)
+    for _ in range(60):
+        walked(m, room(rng, 6000).astype(np.float32), 1.2)
+    top = m.floors[0]
+    for z in np.arange(1.2, -2.0, -0.15):
+        walked(m, (stairwell(rng) + (0, 0, z - 1.2)).astype(np.float32), z)
+    # Out of a lift somewhere else on this storey: none of it seen before.
+    other = stairwell(rng).astype(np.float32) + (30.0, 40.0, -1.9)
+    m.last.update(x=52.0, y=43.0, z=-0.7)
+    m.ride_z0 = -10.7
+    m._ride_ended(10.0)
+    floors = [m.arriving] + m.beside
+    assert top in floors and len(floors) >= 2
+    m._back_on_floor(floors, other, (52.0, 43.0, -0.7))
+    assert m.T[0] == IDENTITY[0] and close(m.T[1], (0.0, 0.0, 0.0))
+    assert m.refit["floors"] == floors and m.refit["floor"] is floors[0]
+    # Ten seconds on the lobby has come into view: fitted then, by the same choice.
+    _, off, _, was = seen_again(rng, math.radians(-7.0), np.array([-1.8, 1.1, 1.9]))
+    m.refit["clouds"] = [off.astype(np.float32)]
+    m.last.update(x=float(was[0]), y=float(was[1]), z=float(was[2]))
+    m._fit_again(Header(frame_id="map"))
+    assert m.refit is None
+    assert abs(math.degrees(turn_of(m.T[0])[2]) + 7.0) < 0.6, math.degrees(turn_of(m.T[0])[2])
+    assert np.abs(np.array(move_point(m.T, *was)) - (4.0, 3.0, 1.2)).max() < 0.15, move_point(m.T, *was)
+
+
+def test_a_floor_at_this_height_that_fits_is_taken_without_looking_at_the_others():
+    rng = np.random.default_rng(5)
+    here, there = Floor(1.2), Floor(-1.0)
+    here.add(room(rng).astype(np.float32), 1.2)
+    there.add(room(rng).astype(np.float32) - (0, 0, 2.2), -1.0)   # built alike, a short storey down
+    _, off, _, was = seen_again(rng, math.radians(2.5), np.array([0.4, -0.3, 0.25]))
+    m = bare_node(1.2)
+    seen, real = [], map_frame.find_floor
+    map_frame.find_floor = lambda cells, *a, **k: seen.append(cells) or real(cells, *a, **k)
+    try:
+        m._back_on_floor([here, there], off.astype(np.float32), tuple(was))
+        assert seen == [here.cells] and m.refit["floor"] is here
+        # The other way round it is the other one: of two alike, the nearer.
+        m.T = IDENTITY
+        m._back_on_floor([there, here], off.astype(np.float32) - (0, 0, 2.2), (was[0], was[1], was[2] - 2.2))
+        assert m.refit["floor"] is there
+    finally:
+        map_frame.find_floor = real
+
+
 def test_a_ride_seen_only_when_over_still_draws_its_way_down():
     m = bare_node(1.1)
     assert m._height(1.1) == 1.1
@@ -309,18 +513,19 @@ def test_a_ride_seen_only_when_over_still_draws_its_way_down():
     m._rode_unseen(-3.4)
     m._height(m.last["z"])
     m.z_hist, m.leaving, m.q_hist, m.gyro, m.raw_seq = [(5.0, m.z_out)], None, [], Gyro(), 7
-    m.last.update(q=(0.0, 0.0, 0.0, 1.0), stamp=rospy.Time(5.0), child="body")
+    m.last.update(q=(0.0, 0.0, 0.0, 1.0), off=(0.0, 0.0, 0.0, 1.0), stamp=rospy.Time(5.0), child="body")
     m._kill_lio = lambda: None
     m._ride_started(6.0)
     assert m.ride_z0 == m.last["z"] and m.late_step == 0.0
 
 
 def carried(plumb, slope, seconds, speed_up=0.0, t0=100.0):
-    """Feed plumb a walk in a map where a level floor falls by slope (m/m along
-    x, y): the device turning and nodding as it goes, stepping at 1.7 Hz, and
-    gaining speed_up m/s along x over the walk. Returns where it ends."""
+    """Feed plumb a walk in a frame where a level floor falls by slope (m/m
+    along x, y): the device turning and nodding as it goes, stepping at
+    1.7 Hz, and gaining speed_up m/s along x over the walk. Returns where it
+    ends."""
     n = math.sqrt(slope[0] ** 2 + slope[1] ** 2 + 1)
-    up = (slope[0] / n, slope[1] / n, 1 / n)             # which way is up, in the map
+    up = (slope[0] / n, slope[1] / n, 1 / n)             # which way is up, in the frame
     w, step = 2 * math.pi * 1.7, 2.0                     # the steps: 2 m/s² back and forth
     push = speed_up / seconds
     at = (0.0, 0.0)
@@ -329,10 +534,10 @@ def carried(plumb, slope, seconds, speed_up=0.0, t0=100.0):
         q = quat(0.15 * math.sin(3 * t), 0.2 * math.cos(2 * t), 0.5 * t)   # body in the map
         if i % 20 == 0:
             at = (0.3 * t + push * t * t / 2 - step / w / w * math.sin(w * t), -step / w / w * math.cos(1.3 * w * t) / 1.69)
-            plumb.add_pose(t0 + t - 0.05, *at)           # stamped a little behind the IMU, as they are
+            plumb.add_pose(t0 + t - 0.05, *at, 0.1)      # stamped a little behind the IMU, as they are
         f = (9.81 * up[0] + push + step * math.sin(w * t), 9.81 * up[1] + step * math.cos(1.3 * w * t), 9.81 * up[2])
         plumb.add(t0 + t, q, *move_point((q_inv(q), (0.0, 0.0, 0.0)), *f))
-    return at
+    return at + (0.1,)
 
 
 def test_the_accelerometer_says_how_the_map_is_tilted():
@@ -342,17 +547,22 @@ def test_the_accelerometer_says_how_the_map_is_tilted():
         got = plumb.slope()
         # To 0.35°: the steps do not average out of a window that ends in the middle of one.
         assert got is not None and math.hypot(got[0] - slope[0], got[1] - slope[1]) < 0.006, (slope, got)
+        # And when it was so: half-way through what was read, the first two seconds left out.
+        assert abs(got[2] - (100.0 + (Plumb.SKIP_S + 10.0) / 2)) < 0.6, got
     # Walking off from a standstill is not a tilt: 1.5 m/s gained in 8 s would read as 1.1°.
     plumb = Plumb(100.0)
     carried(plumb, (0.0, 0.0), 8.0, speed_up=1.5)
     got = plumb.slope()
-    assert math.hypot(*got) < 0.006, got
+    assert math.hypot(*got[:2]) < 0.006, got
     raw = [sum(r[k] for r in plumb.rows) / sum(r[5] for r in plumb.rows) for k in (2, 4)]
     assert raw[0] / raw[1] > 0.015, raw
     # Only the last seconds count, and too few say nothing.
     plumb = Plumb(100.0)
     carried(plumb, (0.0, 0.0), 30.0)
-    assert len(plumb.rows) == Plumb.MAX_S
+    assert len(plumb.rows) == Plumb.MAX_S and plumb.track[-1][0] - plumb.track[0][0] > Plumb.MAX_S
+    got = plumb.slope(8, 6.0)
+    assert got is not None and abs(got[2] - 125.5) < 0.6 and plumb.slope(8, 9.5) is None, got
+    assert abs(plumb.where(got[2])[0] - got[2]) < 0.11 and plumb.where(0.0) == plumb.track[0]
     plumb = Plumb(100.0)
     carried(plumb, (0.04, 0.0), Plumb.SKIP_S + Plumb.MIN_S - 1.0)
     assert plumb.slope() is None
@@ -371,28 +581,87 @@ def test_a_frame_tied_tilted_is_levelled_where_the_device_stands():
     T = tie_frames(here, q_mul(lean, quat(0.0, 0.0, 2.1)), (0.5, 0.2, 0.1), quat(0.0, 0.0, 0.3))
     floor = [(0.5 + dx, 0.2 + dy, 0.1) for dx, dy in ((10.0, 0.0), (0.0, 10.0), (-7.0, 4.0))]   # level, in truth
     assert max(abs(move_point(T, *p)[2] - here[2]) for p in floor) > 0.6
-    # In that frame up is the lean's z axis, which is what the accelerometer reads there.
-    up = move_point((lean, (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0)
     m = bare_node(9.4)
     m.T = T
-    plumb = Plumb(100.0)
-    carried(plumb, (up[0] / up[2], up[1] / up[2]), 9.0, speed_up=0.8)
-    m._level(plumb, (0.5, 0.2, 0.1))
+    m.up = Plumb(100.0)                      # of the new instance, in its own frame: straight up
+    carried(m.up, (0.0, 0.0), 9.0, speed_up=0.8)
+    m._level((0.5, 0.2, 0.1))
     assert close(move_point(m.T, 0.5, 0.2, 0.1), here)
     assert max(abs(move_point(m.T, *p)[2] - here[2]) for p in floor) < 0.04, [move_point(m.T, *p) for p in floor]
     assert abs(yaw_of(m.T[0]) - yaw_of(T[0])) < math.radians(0.2)
-    # A level one stays as it is, and so does any frame the accelerometer has said too little about.
-    for slope, seconds in (((0.0, 0.0), 9.0), ((0.07, 0.0), 3.0)):
+    # A frame that is level stays as it is: the instance leans, and was tied the other way by as much.
+    # So does any frame the accelerometer has said too little about.
+    up = move_point((q_inv(T[0]), (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0)
+    for slope, seconds in (((up[0] / up[2], up[1] / up[2]), 9.0), ((0.0, 0.0), 3.0), (None, 0.0)):
         m.T = T
-        plumb = Plumb(100.0)
-        carried(plumb, slope, seconds)
-        m._level(plumb, (0.5, 0.2, 0.1))
+        m.up = slope and Plumb(100.0)
+        if slope:
+            carried(m.up, slope, seconds)
+        m._level((0.5, 0.2, 0.1))
         assert close(m.T[0], T[0], 2e-3) and close(m.T[1], T[1], 0.03), (slope, m.T, T)
     # Nor is a tilt believed that no pose has ever had.
-    plumb = Plumb(100.0)
-    carried(plumb, (0.3, 0.0), 9.0)
-    m._level(plumb, (0.5, 0.2, 0.1))
+    m.up = Plumb(100.0)
+    carried(m.up, (0.3, 0.0), 9.0)
+    m._level((0.5, 0.2, 0.1))
     assert m.T == T
+
+
+def test_levelling_gives_back_the_height_lost_on_the_way_out_of_the_car():
+    # Tied 3° off, the device walks 9 m from the car along a level floor, and in the map sinks as it goes.
+    lean = q_turn((math.radians(1.0), math.radians(-2.8), 0.0))
+    here, tied, raw_q = (12.0, -3.0, 9.4), (0.5, 0.2, 0.1), quat(0.0, 0.0, 0.3)
+    held_q = q_mul(lean, quat(0.0, 0.0, 2.1))
+    m = bare_node(9.4)
+    m.T = tie_frames(here, held_q, tied, raw_q)
+    now = (-1.55, -8.56, 0.1)
+    assert abs(move_point(m.T, *now)[2] - here[2]) > 0.3
+    m.up = Plumb(100.0)
+    carried(m.up, (0.0, 0.0), 9.0)
+    m.gyro, m.q_hist = Gyro(), collections.deque()
+    m.leaving = {"q": held_q, "poses": EXIT_POSES - 1, "mono": 0.0, "off": [], "clouds": [], "tied": tied,
+                 "car": True}
+    m._leave_car(1.0, True, 100.0, now, raw_q)
+    # Level again about the car, where the height was known: the floor walked since is at that height.
+    assert m.leaving is None
+    assert close(move_point(m.T, *tied), here, 1e-3) and abs(move_point(m.T, *now)[2] - here[2]) < 0.04, m.T
+
+
+def test_a_map_that_leans_as_it_goes_is_kept_level():
+    # Point-LIO's own frame has come to lean 1.3°: walking on along x, the height sinks 2 cm a metre.
+    lean = (0.02, -0.01)
+    m = bare_node(1.1)
+    m.T = (quat(0.0, 0.0, 0.0), (5.0, 6.0, 7.0))
+    m.up = Plumb(100.0)
+    now = carried(m.up, lean, LEVEL_WINDOW_S + 6.0)
+    t_mid = m.up.slope(LEVEL_WINDOW_S)[2]
+    then = m.up.where(t_mid)[1:]
+    assert 6.0 < m.up.track[-1][0] - t_mid < 10.0 and now[0] - then[0] > 2.0
+    was = [move_point(m.T, *p) for p in (then, now)]
+    read = m._up_in_map(LEVEL_WINDOW_S)
+    assert math.hypot(read[0] - lean[0], read[1] - lean[1]) < 0.006 and 1.0 < read[2] < 1.6, read
+    # One go takes off no more than a fifth of a degree, about where the device was when that was read.
+    m._keep_level()
+    step = math.tan(math.radians(LEVEL_STEP_DEG))
+    left = m._up_in_map(LEVEL_WINDOW_S)
+    assert abs(math.hypot(*read[:2]) - math.hypot(*left[:2]) - step) < 1e-4, (read, left)
+    assert close(move_point(m.T, *then), was[0], 1e-9)
+    # In the end the frame is level, and the steps taken since have the height they lost.
+    for _ in range(12):
+        m._keep_level()
+    assert math.hypot(*m._up_in_map(LEVEL_WINDOW_S)[:2]) < 1e-6
+    assert close(move_point(m.T, *then), was[0], 1e-9) and abs(yaw_of(m.T[0])) < 1e-3
+    rose = move_point(m.T, *now)[2] - was[1][2]
+    should = read[0] * (now[0] - then[0]) + read[1] * (now[1] - then[1])
+    assert should > 0.04 and abs(rose - should) < 1e-3, (rose, should)
+    assert math.hypot(m.leaned[0] - read[0], m.leaned[1] - read[1]) < 1e-4, m.leaned
+    # Level, it is left alone; and nothing is done on less than most of the window.
+    T = m.T
+    m._keep_level()
+    assert close(m.T[0], T[0], 1e-9) and close(m.T[1], T[1], 1e-9)
+    m.T, m.up = IDENTITY, Plumb(100.0)
+    carried(m.up, lean, Plumb.SKIP_S + 0.6 * LEVEL_WINDOW_S)
+    m._keep_level()
+    assert m.T == IDENTITY
 
 
 def yaw_of(q):
@@ -414,6 +683,615 @@ def test_cloud_moves_like_points_and_keeps_other_fields():
         want = move_point(T, float(raw["x"][i]), float(raw["y"][i]), float(raw["z"][i]))
         assert close((out["x"][i], out["y"][i], out["z"][i]), want, 1e-5)
     assert list(out["intensity"]) == [7, 8, 9]
+
+
+# ── Point-LIO restarting where nobody planned it ─────────────────────
+
+
+class Clock:
+    """Stands in for the time module inside map_frame."""
+
+    def __init__(self):
+        self.t = 5000.0
+
+    def monotonic(self):
+        return self.t
+
+    def time(self):
+        return 1.7e9 + self.t
+
+
+class Sent:
+    def __init__(self):
+        self.msgs = []
+
+    def publish(self, msg):
+        if isinstance(msg, Odometry):
+            p = msg.pose.pose.position
+            o = msg.pose.pose.orientation
+            msg = (msg.header.frame_id, p.x, p.y, p.z, (o.x, o.y, o.z, o.w), msg.header.stamp.to_sec())
+        self.msgs.append(msg)
+
+
+@contextlib.contextmanager
+def a_node(keep=True):
+    """A MapFrame as main() makes it, acting on what it sees, with no ROS behind it."""
+    was = (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP)
+    clock = map_frame.time = Clock()
+    rospy.Publisher, rospy.Subscriber = (lambda *a, **k: Sent()), (lambda *a, **k: None)
+    map_frame.ACT, map_frame.KEEP_MAP = True, keep
+    try:
+        m = MapFrame()
+        m.kills = []
+        m._kill_lio = lambda: m.kills.append(clock.t)
+        yield m, Carried(m, clock)
+    finally:
+        map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP = was
+
+
+class Carried:
+    """What a node is fed by a device carried about level: the IMU at 200 Hz,
+    shaken while it is walked with, and every 0.1 s a pose (and a scan of
+    `world`, if there is one) from whichever Point-LIO is running, in that
+    instance's own frame."""
+
+    def __init__(self, m, clock, world=None):
+        self.m, self.clock, self.world = m, clock, world
+        self.t = 100.0                   # the lidar's clock
+        self.at = (0.0, 0.0, 1.2)        # where the device really is,
+        self.heading = 0.0               # and which way it faces
+        self.seq = 0
+        self.origin, self.yaw0 = (0.0, 0.0, 0.0), 0.0    # the running instance's frame, in the world
+        self.worst = 0.0                 # the furthest a pose given out has been from the device, in plan
+        self.sway = 0.0                  # rad: how far the wearer's trunk rolls to either side, once a second
+        self.vz = 0.0                    # m/s: up or down the stairs
+
+    def restart(self, yaw0=0.0):
+        """A new instance: its frame starts where the device is, turned by yaw0."""
+        self.seq, self.origin, self.yaw0 = 0, self.at, yaw0
+
+    def raw(self, pts):
+        c, s = math.cos(-self.yaw0), math.sin(-self.yaw0)
+        d = np.asarray(pts, np.float64) - self.origin
+        return np.stack([c * d[:, 0] - s * d[:, 1], s * d[:, 0] + c * d[:, 1], d[:, 2]], axis=1)
+
+    def go(self, seconds, v=(0.0, 0.0), lio=True, imu=True, turn=0.0, pose=None, rise=0.0):
+        """Carry on for so long at v m/s, turning at `turn` rad/s, the way walked
+        turning too, and going up at `rise` m/s. lio: Point-LIO is speaking.
+        pose: what it says instead of the truth, (x, y, z) in its frame."""
+        vx, vy = v
+        walking = math.hypot(vx, vy) > 0.05
+        for _ in range(int(round(seconds * 10))):
+            for i in range(20):
+                self.heading += turn / 200
+                was = self.vz
+                self.vz += max(-0.0025, min(0.0025, rise - self.vz))   # 0.5 m/s² onto the stairs and off them
+                self.at = (self.at[0], self.at[1], self.at[2] + self.vz / 200)
+                if imu:
+                    t = self.t + (i + 1) / 200
+                    msg = Imu()
+                    msg.header.stamp = rospy.Time.from_sec(t)
+                    g = 9.81 + (3.0 * math.sin(2 * math.pi * 2.0 * t) if walking else 0.0) + (self.vz - was) * 200
+                    roll = self.roll(t)
+                    msg.linear_acceleration.y = g * math.sin(roll)
+                    msg.linear_acceleration.z = g * math.cos(roll)
+                    msg.angular_velocity.x = self.sway * 2 * math.pi * math.cos(2 * math.pi * t)
+                    msg.angular_velocity.y = turn * math.sin(roll)
+                    msg.angular_velocity.z = turn * math.cos(roll)
+                    self.m.on_imu(msg)
+            c, s = math.cos(turn * 0.1), math.sin(turn * 0.1)
+            vx, vy = c * vx - s * vy, s * vx + c * vy
+            self.t += 0.1
+            self.clock.t += 0.1
+            self.at = (self.at[0] + vx * 0.1, self.at[1] + vy * 0.1, self.at[2])
+            if lio:
+                x, y, z = pose or self.raw([self.at])[0]
+                if self.world is not None:
+                    near = self.world[np.hypot(self.world[:, 0] - self.at[0], self.world[:, 1] - self.at[1]) < 14]
+                    self.m.raw_xy = (x, y)   # the pose is out before the scan
+                    self.m.on_cloud(xyz_cloud(rospy.Header(stamp=rospy.Time.from_sec(self.t)), self.raw(near)))
+                msg = Odometry()
+                msg.header.seq, msg.header.stamp = self.seq, rospy.Time.from_sec(self.t - 0.05)
+                msg.child_frame_id = "body"
+                p, o = msg.pose.pose.position, msg.pose.pose.orientation
+                p.x, p.y, p.z = float(x), float(y), float(z)
+                o.x, o.y, o.z, o.w = quat(self.roll(self.t - 0.05), 0.0, self.heading - self.yaw0)
+                self.seq += 1
+                self.m.on_odom(msg)
+            said = len(self.m.pub_odom.msgs)
+            self.m.tick()
+            if lio or len(self.m.pub_odom.msgs) > said:
+                self.worst = max(self.worst, math.dist(self.shown()[1:3], self.off()[:2]))
+
+    def roll(self, t):
+        return self.sway * math.sin(2 * math.pi * t)
+
+    def off(self):
+        """Where the device is, as the first instance had it."""
+        return tuple(np.subtract(self.at, self.first)) if hasattr(self, "first") else self.at
+
+    def shown(self):
+        """The last pose the node gave out: (map name, x, y, z, q, stamp)."""
+        return self.m.pub_odom.msgs[-1]
+
+
+def test_a_point_lio_restarted_in_mid_walk_goes_on_in_the_same_map():
+    with a_node() as (m, dev):
+        dev.go(20.0)                                    # the stack coming up, the device lying still
+        dev.go(10.0, v=(1.0, 0.5))
+        name, before = dev.shown()[0], len(m.pub_odom.msgs)
+        assert close(dev.shown()[1:4], dev.at, 1e-6)
+        # The memory guard kills it, and the wearer walks on, round a corner. Nothing for a
+        # second; then the pose goes on as the wearer was going, turning with the gyro.
+        dev.go(0.8, v=(1.0, 0.5), lio=False)
+        assert len(m.pub_odom.msgs) == before and m.bridge is None
+        dev.worst = 0.0
+        dev.go(3.7, v=(1.0, 0.5), lio=False, turn=0.3)
+        held = dev.shown()
+        assert m.bridge and not m.kills and len(m.pub_odom.msgs) - before >= 34
+        assert held[0] == name and held[5] > 134.0 and abs(held[3] - 1.2) < 1e-6
+        assert dev.worst < 0.3 and math.dist(held[1:3], (10.0, 5.0)) > 3.5, (dev.worst, held)
+        assert abs(yaw_of(held[4]) - dev.heading) < 0.01 and abs(dev.heading - 1.11) < 1e-6
+        # The new instance has its own origin and its own idea of north. Same map, from where the pose had got to.
+        dev.restart(yaw0=2.0)
+        dev.go(0.5, v=(-0.6, 0.9))
+        assert m.bridge is None and m.joins == 1 and m.gen == 0 and m.frame == name
+        dev.go(12.0, v=(-0.6, 0.9))
+        assert m.leaving is None and all(msg[0] == name for msg in m.pub_odom.msgs)
+        assert dev.worst < 0.6 and abs(yaw_of(dev.shown()[4]) - 1.11) < 0.01, (dev.worst, dev.shown())
+    # As it was before, and still is with MAP_KEEP_ON_RESTART=false: a new map, which MyView clears for.
+    with a_node(keep=False) as (m, dev):
+        dev.go(20.0)
+        dev.go(10.0, v=(1.0, 0.5))
+        name = dev.shown()[0]
+        dev.go(4.5, lio=False)
+        dev.restart(yaw0=2.0)
+        dev.go(1.0)
+        assert m.gen == 1 and m.joins == 0 and dev.shown()[0] != name and close(dev.shown()[1:3], (0.0, 0.0), 0.01)
+
+
+def test_a_new_instance_is_tied_level_on_a_wearer_whose_trunk_sways():
+    """The held orientation is the last pose's, carried by the gyro from that
+    pose's own time: read off the gyro a second later, when the hold begins,
+    the sample of then was gone and the frame was tied some degrees off."""
+    for silent in (1.3, 3.7):
+        with a_node() as (m, dev):
+            dev.go(20.0)
+            dev.sway = 0.15                             # 0.94 rad/s as it passes upright
+            dev.go(10.0, v=(1.0, 0.5))
+            dev.go(silent, v=(1.0, 0.5), lio=False)
+            assert m.bridge
+            dev.restart(yaw0=2.0)
+            dev.go(0.5, v=(1.0, 0.5))
+            assert m.bridge is None and m.joins == 1
+            x, y, z = map_frame.move_point((m.T[0], (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0)
+            assert math.degrees(math.atan2(math.hypot(x, y), z)) < 0.5, (silent, x, y, z)
+            # And the pose given out leans as the trunk does, not by what the tie got wrong.
+            tilt = map_frame.move_point((dev.shown()[4], (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0)
+            assert abs(math.degrees(math.asin(-tilt[1])) - math.degrees(dev.roll(dev.t - 0.05))) < 0.5, tilt
+
+
+def stairs(c, seconds, rise, t, z, v, poses=True, rest=9.84):
+    """Feed a Climb so many seconds of a wearer going up at `rise` m/s, bobbing
+    2 cm with every step: the accelerometer at 200 Hz, a pose every 0.1 s
+    stamped 0.05 s behind. Returns (t, z, v) at the end."""
+    kept = collections.deque(maxlen=20)
+    for i in range(int(round(seconds * 200))):
+        t += 0.005
+        new = rise + 0.02 * 4 * math.pi * math.sin(4 * math.pi * (t - 100.0))
+        c.add(t, rest + (new - v) / 0.005)
+        v = new
+        z += v * 0.005
+        kept.append((t, z))
+        if poses and i % 20 == 19 and len(kept) > 10:
+            c.pose(*kept[-11])
+    return t, z, v
+
+
+def test_the_accelerometer_says_how_far_the_stairs_went():
+    c = Climb()
+    t, z, v = stairs(c, 20.0, 0.0, 100.0, 1.2, 0.0)
+    assert c.sure() and abs(c.rest - 9.84) < 0.01
+    # A level floor: nothing to speak of, and less than is acted on.
+    t, z1, v = stairs(c, 3.5, 0.0, t, z, v, poses=False)
+    assert abs(c.since_pose() - (z1 - c.pose_z)) < 0.03 and abs(c.since_pose()) < Climb.LEAST_M / 3
+    # Down a flight, Point-LIO gone half way; and gone on a landing, the next flight begun meanwhile.
+    t, z, v = stairs(c, 8.0, -0.25, t, z1, v)
+    assert c.sure()
+    t, z2, v = stairs(c, 3.5, -0.25, t, z, v, poses=False)
+    assert abs(c.since_pose() - (z2 - c.pose_z)) < 0.05 and c.since_pose() < -0.8, c.since_pose()
+    t, z, v = stairs(c, 8.0, 0.0, t, z2, v)
+    assert c.sure()
+    t, z3, v = stairs(c, 3.5, -0.25, t, z, v, poses=False)
+    assert abs(c.since_pose() - (z3 - c.pose_z)) < 0.05 and c.since_pose() < -0.8, c.since_pose()
+    # The frame moved under it (levelled, laid on a floor, a ride seen late): not gone by until it has caught up.
+    t, z, v = stairs(c, 1.0, 0.0, t, z3 + 0.3, v)
+    assert not c.sure()
+    t, z, v = stairs(c, 6.0, 0.0, t, z, v)
+    assert c.sure()
+
+
+def test_the_held_pose_goes_down_the_stairs_with_the_wearer():
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(10.0, v=(1.0, 0.0))
+        dev.go(6.0, v=(0.5, 0.0), rise=-0.25)
+        assert abs(dev.shown()[3] - dev.at[2]) < 1e-6 and dev.at[2] < 0.0
+        name = dev.shown()[0]
+        dev.go(3.7, v=(0.5, 0.0), rise=-0.25, lio=False)    # Point-LIO gone, half way down the flight
+        assert m.bridge and m.bridge["climbing"] and abs(dev.shown()[3] - dev.at[2]) < 0.1, (dev.shown(), dev.at)
+        dev.restart(yaw0=2.0)
+        dev.go(0.5, v=(0.5, 0.0), rise=-0.25)
+        assert m.bridge is None and m.joins == 1 and dev.shown()[0] == name
+        assert abs(dev.shown()[3] - dev.at[2]) < 0.1, (dev.shown(), dev.at)
+        dev.go(10.0, v=(0.5, 0.0))
+        assert abs(dev.shown()[3] - dev.at[2]) < 0.1, (dev.shown(), dev.at)
+    # On a level floor the height is left as it was, to the millimetre, whatever the accelerometer made of the steps.
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(10.0, v=(1.0, 0.0))
+        dev.go(3.7, v=(1.0, 0.0), lio=False)
+        assert m.bridge and m.bridge["climb"] and not m.bridge["climbing"] and abs(dev.shown()[3] - 1.2) < 1e-6
+
+
+def test_the_held_pose_stops_when_the_wearer_does():
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(10.0, v=(1.2, 0.0))
+        dev.go(5.0, lio=False)                          # stopped dead as Point-LIO went
+        assert m.bridge and dev.shown()[1] - 12.0 < 1.0, dev.shown()
+        was = dev.shown()[1]
+        dev.go(3.0, lio=False)
+        assert dev.shown()[1] - was < 0.05
+    # Not walking to begin with: held where it was.
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(10.0, v=(1.2, 0.0))
+        dev.go(3.0)
+        dev.go(5.0, v=(1.0, 0.0), lio=False)
+        assert m.bridge and close(dev.shown()[1:4], (12.0, 0.0, 1.2), 1e-6), dev.shown()
+
+
+def test_a_pose_that_runs_away_is_not_passed_on():
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(10.0, v=(1.0, 0.0))
+        name = dev.shown()[0]
+        # Smoke: nothing for the lidar to hold on to, and the pose leaves. The wearer walks on.
+        far = [10.0, 0.0, 1.2]
+        dev.worst = 0.0
+        for i in range(25):
+            far[0] += 40.0 * (i + 1)
+            dev.go(0.1, v=(1.0, 0.0), pose=tuple(far))
+        assert m.kills and len(m.kills) == 1 and m.bridge and m.bridge["killed"] is not None
+        assert dev.worst < 0.3, dev.worst
+        # Nor is what it saw from out there.
+        sent = len(m.pub_cloud.msgs)
+        m.raw_xy = (0.0, 0.0)
+        m.on_cloud(xyz_cloud(rospy.Header(), np.array([[900.0, 3.0, 1.0]] * 50, np.float32)))
+        assert len(m.pub_cloud.msgs) == sent
+        # It would not die at the first asking: asked again, once. The wearer has stopped to see what is up.
+        for i in range(60):
+            far[0] += 1000.0
+            dev.go(0.1, pose=tuple(far))
+        assert len(m.kills) == 2 and dev.worst < 1.0, dev.worst
+        dev.go(3.0, lio=False)
+        dev.restart(yaw0=-1.0)
+        dev.go(10.0, v=(0.0, 1.0))
+        assert m.gen == 0 and m.joins == 1 and len(m.kills) == 2 and dev.shown()[0] == name
+        assert dev.worst < 1.0 and abs(dev.shown()[2] - 9.6) < 0.02, (dev.worst, dev.shown())   # its first poses are let go
+
+
+def says(dev, xyz, stamp=None, q=(0.0, 0.0, 0.0, 1.0)):
+    """Point-LIO says this, whatever the device does."""
+    msg = Odometry()
+    msg.header.seq, msg.header.stamp = dev.seq, rospy.Time.from_sec(dev.t - 0.05 if stamp is None else stamp)
+    msg.child_frame_id = "body"
+    p, o = msg.pose.pose.position, msg.pose.pose.orientation
+    p.x, p.y, p.z = xyz
+    o.x, o.y, o.z, o.w = q
+    dev.seq += 1
+    dev.m.on_odom(msg)
+
+
+def test_what_is_no_pose_at_all_is_not_passed_on():
+    # As it came lying on a desk: one pose stamped 0.1 s and 15755 km off, then poses 1e17 m off
+    # stamped as they should be. Here the wearer is walking.
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(10.0, v=(1.0, 0.0))
+        name, sent, dev.worst = dev.shown()[0], len(m.pub_odom.msgs), 0.0
+        says(dev, (15755051.474, -383626.263, 10581183.042), stamp=0.1, q=(0.682, -0.237, 0.345, 0.599))
+        assert len(m.pub_odom.msgs) == sent and len(m.kills) == 1
+        assert m.bridge and close((m.bridge["x"], m.bridge["y"], m.bridge["z"]), dev.at, 1e-6), m.bridge
+        dev.go(1.0, v=(1.0, 0.0), pose=(-4.626e16, -7.113e16, 1.151e17))     # until it has gone
+        dev.go(3.0, v=(1.0, 0.0), lio=False)
+        dev.restart(yaw0=0.5)
+        dev.go(10.0, v=(1.0, 0.0))
+        assert m.gen == 0 and m.joins == 1 and len(m.kills) == 1 and dev.shown()[0] == name
+        assert dev.worst < 1.0 and close(dev.shown()[1:4], dev.at, 1.0), (dev.worst, dev.shown(), dev.at)
+        assert all(abs(c) < 100.0 for sent in m.pub_odom.msgs for c in sent[1:4])
+    # Not a number, no rotation, or stamped before the pose before it: none is a pose.
+    for no_pose in (dict(xyz=(float("nan"), 0.0, 1.2)), dict(xyz=(10.0, 0.0, 1.2), q=(0.0, 0.0, 0.0, 0.0)),
+                    dict(xyz=(10.0, 0.0, 1.2), q=(0.0, 0.0, float("inf"), 1.0)), dict(xyz=(10.0, 0.0, 1.2), stamp=0.1)):
+        with a_node() as (m, dev):
+            dev.go(20.0)
+            dev.go(10.0, v=(1.0, 0.0))
+            sent = len(m.pub_odom.msgs)
+            says(dev, **no_pose)
+            assert len(m.pub_odom.msgs) == sent and len(m.kills) == 1 and m.bridge, no_pose
+            assert close((m.bridge["x"], m.bridge["y"], m.bridge["z"]), (10.0, 0.0, 1.2), 1e-6), m.bridge
+    # A stamp a little before the last is only two scans out of order.
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        says(dev, (0.0, 0.0, 1.2), stamp=dev.t - 0.3)
+        dev.go(1.0)
+        assert not m.kills and m.bridge is None
+    # The first thing a new instance says, and the last of one held for a pause.
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(5.0, v=(1.0, 0.0))
+        m._restart_for(m._hold(dev.clock.t, "tried here", False), dev.clock.t)
+        dev.go(3.0, v=(1.0, 0.0), lio=False)
+        dev.restart()
+        says(dev, (3e9, 0.0, 0.0))
+        dev.go(10.0, v=(1.0, 0.0))
+        assert m.joins == 1 and len(m.kills) == 1 and dev.worst < 1.0, (m.joins, m.kills, dev.worst)
+        dev.go(2.0, v=(1.0, 0.0), lio=False)            # the board busy with something else
+        assert m.bridge and m.bridge["killed"] is None
+        says(dev, (3e9, 0.0, 0.0))
+        assert len(m.kills) == 2 and m.bridge["killed"] is not None
+        dev.go(3.0, v=(1.0, 0.0), lio=False)
+        dev.restart()
+        dev.go(10.0, v=(1.0, 0.0))
+        assert m.joins == 2 and len(m.kills) == 2 and m.gen == 0 and dev.worst < 1.5, (m.joins, m.kills, dev.worst)
+    # With nothing to go on from it is only not passed on.
+    with a_node() as (m, dev):
+        says(dev, (3e9, 0.0, 0.0))
+        says(dev, (float("nan"), 0.0, 0.0))
+        assert not m.pub_odom.msgs and not m.kills and m.last is None
+        dev.go(5.0)
+        assert close(dev.shown()[1:4], dev.at, 1e-6)
+
+
+def test_point_lio_putting_itself_right_by_a_metre_is_not_running_away():
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(5.0, v=(1.0, 0.0))
+        # Out of a lift car, the doors open: its pose steps 1.2 m sideways between two scans, and it walks on.
+        dev.origin = (dev.origin[0], dev.origin[1] - 1.2, dev.origin[2])
+        dev.go(5.0, v=(1.0, 0.0))
+        assert not m.kills and m.bridge is None and m.gen == 0
+        assert close(dev.shown()[1:4], (10.0, 1.2, 1.2), 1e-6), dev.shown()
+        # Leaving at 6 m/s and no faster, it is given two seconds; then the pose is back where
+        # it was before that, and goes on at the wearer's walk.
+        far = list(dev.raw([dev.at])[0])
+        for i in range(19):
+            far[0] += 0.6
+            dev.go(0.1, v=(1.0, 0.0), pose=tuple(far))
+        assert not m.kills and dev.shown()[1] > 20.0
+        for i in range(8):
+            far[0] += 0.6
+            dev.go(0.1, v=(1.0, 0.0), pose=tuple(far))
+        assert len(m.kills) == 1 and m.bridge and abs(dev.shown()[1] - dev.at[0]) < 0.8, (dev.shown(), dev.at)
+        assert abs(dev.shown()[2] - 1.2) < 0.01
+    # Leaving slowly, as one started in mid-walk did: 1.5 m/s² on top of the wearer's walk. By the time
+    # it is no walker's speed it is metres out; the pose goes back to before it began to gain.
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(10.0, v=(1.0, 0.0))
+        far, v = list(dev.raw([dev.at])[0]), 1.0
+        while not m.kills:
+            v += 0.15
+            far[0] += v * 0.1
+            dev.go(0.1, v=(1.0, 0.0), pose=tuple(far))
+        assert 5.0 < v < 10.0 and far[0] - dev.at[0] > 8.0, (v, far, dev.at)
+        assert m.bridge and abs(dev.shown()[1] - dev.at[0]) < 0.6, (dev.shown(), dev.at)
+        assert abs(math.hypot(*m.bridge["v"]) - 1.0) < 0.15, m.bridge["v"]
+
+
+def test_a_point_lio_that_only_paused_is_gone_on_with_and_one_long_silent_is_not():
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(5.0, v=(1.0, 0.0))
+        dev.go(2.0, v=(1.0, 0.0), lio=False)            # the board busy with something else
+        assert m.bridge and close(dev.shown()[1:4], dev.at, 0.2), dev.shown()
+        dev.go(1.0, v=(1.0, 0.0))
+        assert m.bridge is None and not m.kills and m.joins == 0 and m.T == IDENTITY
+        assert close(dev.shown()[1:4], (8.0, 0.0, 1.2), 1e-6)
+        # Five seconds without a scan: where it has got to it cannot know. A new one, from where the pose is held.
+        dev.go(5.0, v=(1.0, 0.0), lio=False)
+        dev.go(1.0, v=(1.0, 0.0))
+        assert len(m.kills) == 1 and close(dev.shown()[1:4], dev.at, 0.2), dev.shown()
+        dev.go(3.0, lio=False)
+        dev.restart()
+        dev.go(1.0, v=(1.0, 0.0))
+        assert m.joins == 1 and m.gen == 0 and close(dev.shown()[1:4], dev.at, 1.0), (dev.shown(), dev.at)
+        # One that says nothing at all is restarted unasked, but not before another's restart of it could be over.
+        dev.go(STUCK_S - 0.5, lio=False)
+        assert len(m.kills) == 1
+        dev.go(1.0, lio=False)
+        assert len(m.kills) == 2
+        dev.go(30.0, lio=False)
+        assert len(m.kills) == 2
+
+
+def test_the_map_is_kept_however_long_point_lio_is_away():
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(5.0, v=(1.0, 0.0))
+        name = dev.shown()[0]
+        # The lidar's cable: no scans, and no IMU either, so nothing to walk the pose on by. It is
+        # held where it was for a while, and then nothing is said.
+        dev.go(BRIDGE_MAX_S + 1.5, lio=False, imu=False)
+        said = len(m.pub_odom.msgs)
+        dev.go(60.0, lio=False, imu=False)
+        assert len(m.pub_odom.msgs) == said and m.bridge and m.bridge["silent"] and not m.lost
+        # Plugged in again.
+        dev.restart(yaw0=0.3)
+        dev.go(1.0)
+        assert m.gen == 0 and m.joins == 1 and dev.shown()[0] == name
+        assert close(dev.shown()[1:4], (5.0, 0.0, 1.2), 0.01), dev.shown()
+
+
+def test_with_the_imu_away_too_only_the_heading_is_tied():
+    # Held level and facing 2.1; the new instance has the device rolled 25° and facing 0.3.
+    held, held_q = (12.0, -3.0, 9.4), quat(0.0, 0.0, 2.1)
+    new, new_q = (0.5, 0.2, 0.1), quat(math.radians(25), 0.0, 0.3)
+    T = tie_heading(held, held_q, new, new_q)
+    assert close(move_point(T, *new), held)
+    # Up in the new instance is up in the map, which tie_frames would have tipped by those 25°.
+    assert close(move_point((T[0], (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    assert abs(move_point((tie_frames(held, held_q, new, new_q)[0], (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0)[2] - 1.0) > 0.05
+    assert abs(yaw_of(q_mul(T[0], new_q)) - 2.1) < 0.05
+
+
+def test_asked_to_start_again_it_is_a_new_map():
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(5.0, v=(1.0, 0.0))
+        name = dev.shown()[0]
+        dev.go(4.0, lio=False)
+        dev.restart(yaw0=1.0)
+        dev.go(2.0, v=(1.0, 0.0))
+        assert m.T != IDENTITY and m.leaving
+        m.on_recalibrate(Bool(data=False))
+        assert m.gen == 0
+        m.on_recalibrate(Bool(data=True))               # the entrypoint, when the stack is up
+        assert m.gen == 1 and m.T == IDENTITY and m.last is None and m.leaving is None and not m.floors
+        dev.go(1.0, v=(1.0, 0.0))
+        raw = dev.raw([dev.at])[0]
+        assert dev.shown()[0] != name and close(dev.shown()[1:4], raw, 1e-6) and m.bridge is None
+
+
+def in_the_lobby(m, dev, rng):
+    """Walked into the lobby of room(), Point-LIO killed there, the wearer
+    turning off while it is away: the pose walked straight on is 1.7 m out."""
+    dev.world = room(rng, 60000)
+    dev.at = (1.5, 2.6, 1.2)
+    dev.restart()                                   # the first instance: its origin where the device lies
+    dev.first = dev.origin
+    dev.go(20.0)
+    dev.go(5.0, v=(0.5, 0.0))
+    assert m.floors and len(m.floors[0].cells) > 300, len(m.floors[0].cells)
+    dev.go(4.0, v=(0.2, 0.3), lio=False)
+
+
+def test_the_walls_drawn_before_put_right_what_the_walking_on_got_wrong():
+    with a_node() as (m, dev):
+        in_the_lobby(m, dev, np.random.default_rng(9))
+        sent = len(m.pub_cloud.msgs)
+        dev.restart(yaw0=0.4)
+        dev.go(0.5, v=(-0.2, 0.1))
+        assert m.joins == 1 and 1.4 < math.dist(dev.shown()[1:3], dev.off()[:2]) < 2.0, (dev.off(), dev.shown())
+        # Eight seconds on the walls seen since are laid on those drawn before.
+        dev.go(4.0, v=(-0.2, 0.1))
+        assert len(m.pub_cloud.msgs) == sent and m.leaving
+        dev.go(5.0, v=(-0.2, 0.1))
+        assert m.leaving is None and m.refit is None
+        assert math.dist(dev.shown()[1:4], dev.off()) < 0.2, (dev.off(), dev.shown())
+        # What was held back is out, where the walls are.
+        assert len(m.pub_cloud.msgs) > sent
+        got = cloud_xyz(m.pub_cloud.msgs[sent]) + dev.first
+        walls = got[(got[:, 2] > 0.5) & (got[:, 2] < 2.3)]
+        assert len(walls) > 2000
+        truth = set(wall_cells((dev.world).astype(np.float32), 0.0).tolist())
+        near = truth | {k + d for k in truth for d in (1, -1, 1 << 32, -(1 << 32))}
+        on = np.isin(wall_cells(walls.astype(np.float32), 0.0), np.fromiter(near, np.int64, len(near))).mean()
+        assert on > 0.9, on
+        assert m.gen == 0
+
+
+def test_walls_that_do_not_fit_at_first_are_tried_again_with_what_is_seen_next():
+    with a_node() as (m, dev):
+        in_the_lobby(m, dev, np.random.default_rng(11))
+        dev.restart(yaw0=-0.7)
+        # For its first seconds the new instance sees a place that is not the one drawn: smoke, a door shut on it.
+        real, dev.world = dev.world, room(np.random.default_rng(5), 30000)[:, [1, 0, 2]] * (1.7, 0.6, 1.0) + (3.0, 1.0, 0.0)
+        for _ in range(EXIT_POSES + 10):
+            if m.leaving is not None or m.bridge:
+                dev.go(0.1, v=(-0.2, 0.1))
+        assert m.leaving is None and m.refit and m.refit["join"] == JOIN_SHIFT_M
+        assert 1.4 < math.dist(dev.shown()[1:3], dev.off()[:2]) < 2.0, (dev.off(), dev.shown())   # left as tied
+        sent = len(m.pub_cloud.msgs)
+        dev.world = real
+        dev.go(11.0, v=(-0.1, -0.2))
+        assert m.refit is None and len(m.pub_cloud.msgs) > sent
+        assert math.dist(dev.shown()[1:4], dev.off()) < 0.25 and m.gen == 0, (dev.off(), dev.shown())
+
+
+def test_a_point_lio_back_as_the_wearer_steps_into_a_lift_is_settled_once_out_of_it():
+    with a_node() as (m, dev):
+        in_the_lobby(m, dev, np.random.default_rng(9))
+        dev.restart(yaw0=0.4)
+        dev.go(3.0, v=(-0.2, 0.1))
+        assert m.joins == 1 and m.leaving and 0 < m.leaving["poses"] < EXIT_POSES
+        # The doors shut: four walls 0.8 m off, and nothing else, for as long as the ride takes.
+        rng = np.random.default_rng(3)
+        side = np.column_stack([rng.uniform(-0.8, 0.8, 4000), np.full(4000, 0.8), rng.uniform(0.0, 2.3, 4000)])
+        car = np.concatenate([side * (1, 1, 1), side * (1, -1, 1), side[:, [1, 0, 2]], side[:, [1, 0, 2]] * (-1, 1, 1)])
+        dev.world = car + (dev.at[0], dev.at[1], 0.0)
+        counted, T, sent = m.leaving["poses"], m.T, len(m.pub_cloud.msgs)
+        dev.go(12.0)
+        assert m.leaving and m.leaving["poses"] <= counted + 1 and m.T == T and len(m.pub_cloud.msgs) == sent
+        # It was a ride, as is known when the car stops. What was seen until then is of the floor that was left.
+        m._rode_unseen(-3.3)
+        assert m.leaving and not m.leaving["clouds"] and m.arriving is None
+        # Out on a floor never seen: nothing to fit, the frame goes on as it was tied.
+        dev.world = room(np.random.default_rng(5), 30000)[:, [1, 0, 2]] * (1.7, 0.6, 1.0) + (3.0, 1.0, 0.0)
+        dev.go(10.0, v=(0.2, 0.0))
+        assert m.leaving is None and m.refit is None and m.gen == 0 and len(m.pub_cloud.msgs) > sent
+        assert 1.4 < math.dist(dev.shown()[1:3], dev.off()[:2]) < 2.0, (dev.off(), dev.shown())
+        assert abs(dev.shown()[3] - (dev.off()[2] - 3.3)) < 0.05, dev.shown()
+        assert len(m.floors) == 2
+
+
+def test_the_ride_log_is_kept_while_the_settings_page_says_so():
+    """测试数据记录: ticked and unticked while the node runs, nothing restarted."""
+    with tempfile.TemporaryDirectory() as d, a_node() as (m, dev):
+        was = (map_frame.RECORD_FLAG, map_frame.RECORD_LOG_DIR, map_frame.RECORD_DEFAULT, map_frame.LOG_DIR)
+        flag, logs = os.path.join(d, "record-test"), os.path.join(d, "logs")
+        map_frame.RECORD_FLAG, map_frame.RECORD_LOG_DIR, map_frame.RECORD_DEFAULT, map_frame.LOG_DIR = flag, logs, False, ""
+        try:
+            def walk(seconds):
+                for _ in range(int(seconds)):
+                    dev.go(1.0, v=(0.3, 0.0))
+                    m.tick()
+
+            def said(on):
+                with open(flag, "w") as f:
+                    f.write("1\n" if on else "0\n")
+
+            walk(5)
+            assert m.log is None and not os.path.exists(logs)        # the box never touched, RECORD_TEST not set
+            said(True)
+            walk(5)
+            assert m.log is not None
+            first = m.log.path
+            said(False)
+            walk(5)
+            assert m.log is None
+            rows = open(first).read().splitlines()
+            kinds = {r[0] for r in rows}
+            assert rows[0].startswith("# t0=") and {"i", "o"} <= kinds, kinds
+            assert 400 < sum(r[0] == "i" for r in rows) < 1500, len(rows)   # the seconds it was ticked, and no more
+            size = os.path.getsize(first)
+            walk(3)
+            assert os.path.getsize(first) == size
+            said(True)                                               # ticked again: another file
+            dev.clock.t += 5.0
+            walk(4)
+            assert m.log is not None and m.log.path != first and len(os.listdir(logs)) == 2
+            os.remove(flag)                                          # no file: as .env says
+            walk(4)
+            assert m.log is None
+            map_frame.RECORD_DEFAULT = True
+            dev.clock.t += 5.0
+            walk(4)
+            assert m.log is not None
+            m.log.close()
+        finally:
+            map_frame.RECORD_FLAG, map_frame.RECORD_LOG_DIR, map_frame.RECORD_DEFAULT, map_frame.LOG_DIR = was
 
 
 if __name__ == "__main__":

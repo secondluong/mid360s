@@ -20,6 +20,12 @@ preprocess:
 mapping:
   imu_en: true
   start_in_aggressive_motion: false
+  # Started on a wearer who is walking (a restart in mid-mission), "down" is
+  # taken where the gyro carried it, not as the plain mean of the
+  # accelerometer: scripts/patch-point-lio.py, patch_start_in_motion. Held
+  # still it changes nothing. false = as upstream. An image built before
+  # that patch does not read this.
+  init_carry_down: true
   extrinsic_est_en: false
   imu_time_inte: 0.005
   satu_acc: 3.0

@@ -35,6 +35,7 @@ if not os.path.isdir(SCRIPTS_DIR):
     SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
 sys.path.insert(0, SCRIPTS_DIR)
 import myview_settings  # noqa: E402
+import walls  # noqa: E402
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -53,6 +54,7 @@ def env_bool(name: str, default: bool) -> bool:
 
 CLOUD_TOPIC = env("RELAY_CLOUD_TOPIC", "/pointlio/cloud_registered")
 ODOM_TOPIC = env("RELAY_ODOM_TOPIC", "/pointlio/odom")
+WALL_TOPIC = env("WALL_TOPIC", "/pointlio/walls")
 BIND = env("LOCAL_VIEWER_BIND", "0.0.0.0")
 PORT = int(env("LOCAL_VIEWER_PORT", "8080"))
 VOXEL = float(env("LOCAL_VIEWER_VOXEL", "0.05"))
@@ -122,6 +124,9 @@ class Hub:
         self.cloud_frames = 0
         self.pose_frames = 0
         self._catchup = False
+        # The walls of the map (scripts/wall_map.py), as the page is told them.
+        self.walls = walls.WallBook()
+        self._walls_hidden = set()   # tiles from before the page was reset, until they change
 
     def bump_session(self, reason: str) -> None:
         with self._lock:
@@ -133,6 +138,10 @@ class Hub:
             self.pose = None
             if reason == "pointlio-restart":
                 self._rebase = None
+                self._walls_hidden = set()
+            else:
+                # The page starts empty: the walls it had go with its cloud.
+                self._walls_hidden = set(self.walls.tiles)
             self._inflight.clear()
             self._inflight_keys.clear()
         self.map.clear()
@@ -170,6 +179,56 @@ class Hub:
         self.map.add_pose(0.0, 0.0, 0.0)
         self.on_pose(pose)
         return True
+
+    # — walls —
+
+    def _walls_for_page(self, tiles) -> dict:
+        """A walls message in the page's frame (see Rebase)."""
+        floors, rb = self.walls.floors, self._rebase
+        if rb is not None:
+            dz = float(rb.origin[2])
+            floors = [dict(f, z=round(f["z"] - dz, 2), z0=round(f["z0"] - dz, 2), z1=round(f["z1"] - dz, 2))
+                      for f in floors]
+            moved = []
+            for t in tiles:
+                ends = np.asarray(t["s"], dtype=np.float64).reshape(-1, 2)
+                ends = rb.points(np.c_[ends, np.zeros(len(ends))])[:, :2].astype(np.float64)
+                t = dict(t, s=np.round(ends.reshape(-1, 4), 2).tolist())
+                if t.get("d"):
+                    # A doorway: its two ends, and the height of its head.
+                    doors = np.asarray(t["d"], dtype=np.float64).reshape(-1, 5)
+                    ends = rb.points(np.c_[doors[:, :4].reshape(-1, 2), np.zeros(2 * len(doors))])[:, :2].astype(np.float64)
+                    t["d"] = np.round(np.c_[ends.reshape(-1, 4), doors[:, 4] - dz], 2).tolist()
+                if t.get("g"):
+                    # A strip of floor: the two ends of its middle line, and its width.
+                    ground = np.asarray(t["g"], dtype=np.float64).reshape(-1, 5)
+                    ends = rb.points(np.c_[ground[:, :4].reshape(-1, 2), np.zeros(2 * len(ground))])[:, :2].astype(np.float64)
+                    t["g"] = np.round(np.c_[ends.reshape(-1, 4), ground[:, 4]], 2).tolist()
+                moved.append(t)
+            tiles = moved
+        return walls.outgoing(self.session, self.walls.t, floors, tiles)
+
+    def on_walls(self, said: dict, everything: bool = False) -> None:
+        """From wall_map.py: what changed, or (everything) all of it so far."""
+        with self._lock:
+            had_floors = self.walls.floors
+            if said.get("frame") != self.walls.frame:
+                self._walls_hidden = set()
+            news = self.walls.hear(said, everything)
+            if news is None:
+                return
+            if everything:
+                news = [t for t in news if (t["f"], t["x"], t["y"]) not in self._walls_hidden]
+            else:
+                self._walls_hidden.difference_update((t["f"], t["x"], t["y"]) for t in said.get("tiles") or [])
+            if not news and self.walls.floors == had_floors:
+                return
+            out = self._walls_for_page(news)
+        self._broadcast_text(out)
+
+    def walls_so_far(self) -> list:
+        with self._lock:
+            return [self._walls_for_page(tiles) for tiles in self.walls.pages(skip=self._walls_hidden)]
 
     def add_client(self, ws: web.WebSocketResponse) -> None:
         with self._lock:
@@ -327,6 +386,7 @@ def attach_ros(hub: Hub) -> None:
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import PointCloud2
     from std_msgs.msg import Bool as BoolMsg
+    from std_msgs.msg import String as StringMsg
 
     last_pose_t = [0.0]
     pending_delta = []
@@ -409,6 +469,15 @@ def attach_ros(hub: Hub) -> None:
     rospy.Subscriber(CLOUD_TOPIC, PointCloud2, on_cloud, queue_size=2)
     rospy.Subscriber(ODOM_TOPIC, Odometry, on_odom, queue_size=20)
     rospy.Subscriber("/myview_relay/recalibrate", BoolMsg, on_recal, queue_size=1)
+
+    def on_walls(msg, everything=False):
+        try:
+            hub.on_walls(json.loads(msg.data), everything)
+        except ValueError:
+            pass
+
+    rospy.Subscriber(WALL_TOPIC, StringMsg, on_walls, queue_size=50)
+    rospy.Subscriber(WALL_TOPIC + "/all", StringMsg, lambda m: on_walls(m, True), queue_size=2)
     rospy.loginfo("[viewer] subscribed %s %s", CLOUD_TOPIC, ODOM_TOPIC)
 
 
@@ -459,7 +528,9 @@ def build_app(hub: Hub) -> web.Application:
     app = web.Application()
 
     async def index(_request):
-        return web.FileResponse(STATIC_DIR / "index.html")
+        # Asked for again every time: the page names its scripts by version (walls.js?v=3), and a
+        # browser left to guess how long this file stays good goes on loading the old ones for hours.
+        return web.FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
     async def api_status(_request):
         return web.json_response(hub.status())
@@ -479,6 +550,7 @@ def build_app(hub: Hub) -> web.Application:
             "settings": myview_settings.public_view(myview_settings.load()),
             "route": myview_settings.read_json(myview_settings.ROUTE),
             "relay": myview_settings.relay_status(),
+            "record": myview_settings.record_view(),
         }
 
     def reselect_route() -> None:
@@ -530,6 +602,25 @@ def build_app(hub: Hub) -> web.Application:
             asyncio.get_running_loop().call_later(1.0, os.kill, 1, signal.SIGTERM)
         return web.json_response({"ok": True, "lidar": saved, "restarting": restart})
 
+    async def api_record(request):
+        """The page's 测试数据记录 box: entrypoint.sh (rosbag) and map_frame.py
+        (the ride log) follow the file this writes, within seconds."""
+        body = await _json_body(request)
+        if not isinstance(body.get("on"), bool):
+            return web.json_response({"ok": False, "error": "on 要是 true 或 false"}, status=400)
+        try:
+            myview_settings.set_record(body["on"])
+        except OSError as e:
+            return web.json_response({"ok": False, "error": f"写不了设置：{e}"}, status=500)
+        print(f"[viewer] test data recording {'on' if body['on'] else 'off'} (settings page)", flush=True)
+        return web.json_response({"ok": True, "record": myview_settings.record_view()})
+
+    async def api_record_clear(request):
+        body = await _json_body(request)
+        loop = asyncio.get_running_loop()
+        done = await loop.run_in_executor(None, myview_settings.clear_test_data, body.get("kept") is True)
+        return web.json_response(dict(done, ok=True, record=myview_settings.record_view()))
+
     async def api_myview_test(request):
         body = await _json_body(request)
         body.pop("enabled", None)
@@ -548,6 +639,8 @@ def build_app(hub: Hub) -> web.Application:
             await ws.send_str(json.dumps(hub.hello(), separators=(",", ":")))
             if hub.pose:
                 await ws.send_str(json.dumps(hub.pose, separators=(",", ":")))
+            for said in hub.walls_so_far():
+                await ws.send_str(json.dumps(said, separators=(",", ":")))
             async for msg in ws:
                 if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.ERROR):
                     break
@@ -642,6 +735,8 @@ def build_app(hub: Hub) -> web.Application:
     app.router.add_post("/api/myview", api_myview_save)
     app.router.add_post("/api/myview/test", api_myview_test)
     app.router.add_post("/api/lidar", api_lidar_save)
+    app.router.add_post("/api/record", api_record)
+    app.router.add_post("/api/record/clear", api_record_clear)
     app.router.add_get("/ws", ws_handler)
     app.router.add_static("/", STATIC_DIR, name="static")
     app.on_startup.append(on_start)

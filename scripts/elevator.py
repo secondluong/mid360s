@@ -45,7 +45,9 @@ class RideDetector:
     V_MIN = 0.4          # m/s gained
     H_MIN = 0.2          # m travelled
     ROUGH_MAX = 1.0      # m/s² RMS: walking shakes harder
-    TURN_MAX = 0.3       # rad/s RMS of tipping: the hand was not steady (rides: up to 0.2).
+    TURN_MAX = 0.4       # rad/s RMS of tipping: the hand was not steady. Rides in the
+                         # hand: up to 0.2; worn, 0.35 on one that 0.3 here turned down,
+                         # so its floor was wrong for the 15 s until the car stopped.
                          # Turning on the spot does not count: people turn to the door
                          # as the car starts, 0.45 rad/s on the ride that was missed for it.
     TILT_MAX = 20.0      # degrees "up" moved in the body; a real ride had 8

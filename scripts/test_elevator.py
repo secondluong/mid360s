@@ -139,6 +139,17 @@ def test_a_push_while_the_hand_tilts_is_not_a_lift():
     assert rejected(run(pushes((5, 0), (1.5, 0.8)), 20, pitch=pitch)[0], "tilted")
 
 
+def test_a_wearer_swaying_as_the_car_starts_is_still_a_lift():
+    # Worn on a person who shifts their weight: 0.35 rad/s of tipping on the
+    # ride recorded. Half as much again is not trusted until the car stops.
+    sway = lambda rms: lambda t: 0.3 + rms * math.sqrt(2) / (2 * math.pi) * math.sin(2 * math.pi * t)
+    events, h = run(LIFT_UP, 20, pitch=sway(0.35))
+    assert kinds(events) == ["start", "stop"], events
+    assert abs(events[1][1] - h) < 0.3
+    events, h = run(LIFT_UP, 20, pitch=sway(0.55))
+    assert kinds(events) == ["reject", "late"] and "tipping" in events[0][1], events
+
+
 def test_a_ride_the_hand_was_too_busy_for_is_caught_when_it_stops():
     # The start is turned down as above, but then the car stops: two pushes
     # that cancel, 9 m between them, and the lidar saw a standing car throughout.

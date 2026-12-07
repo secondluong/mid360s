@@ -95,6 +95,8 @@ html, body {
 .mv-msg.good { color: #8ef0c0; }
 .mv-msg.bad { color: #f0a8b8; }
 .mv-actions { display: flex; gap: 8px; align-items: center; }
+.rec-clear { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.rec-clear button:disabled { opacity: 0.45; cursor: default; }
 .mv-sp { flex: 1; }
 .chk, .num { display: flex; align-items: center; gap: 5px; user-select: none; white-space: nowrap; }
 .num input, .num select {

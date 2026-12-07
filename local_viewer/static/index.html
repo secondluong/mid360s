@@ -4,20 +4,21 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>板载点云 · Mid-360</title>
-  <link rel="stylesheet" href="/style.css?v=12" />
+  <link rel="stylesheet" href="/style.css?v=13" />
 </head>
 <body>
   <header class="bar">
     <div class="brand">板载点云</div>
     <div id="conn" class="pill off">未连接</div>
     <div id="ready" class="pill off">等待里程计</div>
-    <button type="button" id="mvBtn" title="激光雷达 IP、MyView 推送地址">设置</button>
+    <button type="button" id="mvBtn" title="激光雷达 IP、MyView 推送地址、测试数据记录">设置</button>
     <div id="mvPill" class="pill idle" title="">MyView 未启用</div>
 
     <div class="dd" id="layerDd">
-      <button type="button" id="layerBtn" class="dd-btn">图层 4</button>
+      <button type="button" id="layerBtn" class="dd-btn">图层 5</button>
       <div class="dd-menu" hidden>
         <label><input type="checkbox" id="lyCloud" checked /> 点云</label>
+        <label><input type="checkbox" id="lyWalls" checked /> 实墙</label>
         <label><input type="checkbox" id="lyDevice" checked /> 设备</label>
         <label><input type="checkbox" id="lyTraj" checked /> 轨迹</label>
         <label><input type="checkbox" id="lyInfo" checked /> 信息</label>
@@ -74,6 +75,16 @@
       </div>
       <small class="mv-note">Mid-360 出厂 IP 是 192.168.1.1 加机身序列号后两位，例如序列号以 14 结尾就是 192.168.1.114。填序列号后两位会自动算出 IP。更换雷达 IP 后采集程序会重启，约 1 分钟，页面上已有的点云会清空。<span id="lidarState"></span></small>
 
+      <div class="mv-section">测试数据</div>
+      <label class="chk mv-row"><input type="checkbox" id="recOn" /> 测试数据记录</label>
+      <small class="mv-note">勾上就开始记录雷达原始数据、IMU 和电梯识别记录，去掉就停，几秒内生效，不用点“保存”，也不用重启。每分钟约 180 MB，只留最近 <span id="recMinutes">30</span> 分钟。平时使用不要勾。</small>
+      <div class="mv-status" id="recStatus">—</div>
+      <div class="mv-row rec-clear">
+        <button type="button" id="recClear">清除测试数据</button>
+        <label class="chk" title="data/bags/keep 里另外留着做分析、回归对比用的数据"><input type="checkbox" id="recKept" /> 连留存的分析数据一起清</label>
+      </div>
+      <div class="mv-msg" id="recMsg"></div>
+
       <div class="mv-section">MyView 推送</div>
       <p class="modal-sub">把轨迹和点云推送到 MyView，由 MyView 在自己的平台上重建点云、画轨迹。</p>
 
@@ -96,6 +107,17 @@
         </select>
         <span class="mv-err" data-for="via"></span>
       </label>
+      <label class="mv-field">点云清晰度
+        <select id="mvQuality">
+          <option value="smooth">流畅（最省流量）</option>
+          <option value="standard">标清</option>
+          <option value="high">高清</option>
+          <option value="ultra">超清（设备能给的全部）</option>
+          <option value="custom">自定义（在“高级”里填）</option>
+        </select>
+        <small id="mvQualityNote"></small>
+        <span class="mv-err" data-for="cloudQuality"></span>
+      </label>
 
       <details id="mvAdv">
         <summary>高级</summary>
@@ -117,7 +139,12 @@
             <input id="mvPts" type="number" min="500" max="100000" step="500" />
             <span class="mv-err" data-for="cloudMaxPoints"></span>
           </label>
+          <label class="mv-field">抽稀格子（米）
+            <input id="mvVoxel" type="number" min="0" max="2" step="0.05" />
+            <span class="mv-err" data-for="cloudVoxel"></span>
+          </label>
         </div>
+        <small class="mv-note">这三项合起来就是上面的“点云清晰度”，选“自定义”后才能改。每一帧里每个抽稀格子只发一个点，填 0 是不抽稀。</small>
       </details>
 
       <div class="mv-status" id="mvStatus">—</div>
@@ -137,7 +164,8 @@
     { "imports": { "three": "/three-shim.js" } }
   </script>
   <script src="/three.min.js"></script>
-  <script src="/viewer.js?v=75"></script>
-  <script src="/myview.js?v=4"></script>
+  <script src="/walls.js?v=4"></script>
+  <script src="/viewer.js?v=79"></script>
+  <script src="/myview.js?v=6"></script>
 </body>
 </html>

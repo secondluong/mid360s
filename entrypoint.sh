@@ -44,6 +44,29 @@ DRIVER_NODE="${DRIVER_NODE:-/livox_lidar_publisher2}"
 LIO_NODE="${LIO_NODE:-/laserMapping}"
 # Viewer and relay stay on the A55 cores; Point-LIO gets the A76s (LIO_CPUS).
 AUX_CPUS="${AUX_CPUS:-0-3}"
+# In service nothing is recorded. The test data are the raw lidar + IMU as
+# rosbags (record_supervisor) and what the lift detector was fed (map_frame.py's
+# RideLog), for scripts/replay-walk.sh and replay_ride.py. They are recorded
+# while the :8080 settings page's "测试数据记录" is ticked: it writes 1 or 0 to
+# RECORD_TEST_FLAG, and both follow that within seconds, nothing restarted.
+# Until the box has been touched, RECORD_TEST of .env says whether.
+export RECORD_TEST="${RECORD_TEST:-false}"
+export LIDAR_BAG_DIR="${LIDAR_BAG_DIR:-/var/lib/myview-relay/bags}"
+export RECORD_TEST_LOG_DIR="${ELEVATOR_LOG_DIR:-/var/lib/myview-relay/elevator-log}"
+export RECORD_TEST_FLAG="${MYVIEW_SETTINGS_DIR:-/var/lib/myview-relay/settings}/record-test"
+unset ELEVATOR_LOG_DIR      # map_frame.py would log whatever the box says
+record_wanted() {
+  case "$(cat "${RECORD_TEST_FLAG}" 2>/dev/null || true)" in
+    1) return 0 ;;
+    0) return 1 ;;
+  esac
+  [ "${RECORD_TEST}" = "true" ]
+}
+if record_wanted; then
+  echo "[entrypoint] test data: recording to ${LIDAR_BAG_DIR} and ${RECORD_TEST_LOG_DIR}"
+else
+  echo "[entrypoint] test data: not recording (settings page: 测试数据记录)"
+fi
 # Lift rides: Point-LIO publishes under /pointlio/raw and map_frame.py turns
 # that into ODOM_TOPIC / the registered cloud, one map across floors.
 # watch = detect and log only; true = act on it. Off until proven in a real lift.
@@ -52,6 +75,23 @@ export ELEVATOR_GUARD
 if [ "${ELEVATOR_GUARD}" != "false" ]; then
   export LIO_ODOM_OUT="/pointlio/raw/odom"
   export LIO_CLOUD_OUT="/pointlio/raw/cloud_registered"
+fi
+# With ELEVATOR_GUARD=true, a Point-LIO that restarts in mid-walk (diverged,
+# out of memory, crashed, Mid-360 unplugged) goes on in the same map instead
+# of starting a new one, which makes MyView clear what it has drawn.
+MAP_KEEP_ON_RESTART="${MAP_KEEP_ON_RESTART:-true}"
+export MAP_KEEP_ON_RESTART
+# A Point-LIO started in mid-walk takes half a second of a walker's
+# accelerations for "down" and slides about for minutes after. lio_imu.py
+# stands between the IMU and Point-LIO and hands it gravity alone while it
+# starts. On wherever such a restart is carried over, unless set to false.
+if [ "${ELEVATOR_GUARD}" = "true" ] && [ "${MAP_KEEP_ON_RESTART}" != "false" ]; then
+  LIO_SEED_GRAVITY="${LIO_SEED_GRAVITY:-true}"
+else
+  LIO_SEED_GRAVITY="${LIO_SEED_GRAVITY:-false}"
+fi
+if [ "${LIO_SEED_GRAVITY}" = "true" ]; then
+  export LIO_IMU_IN="${LIO_IMU_IN:-/pointlio/imu}"
 fi
 
 LIDAR_WAIT_TIMEOUT_S="${LIDAR_WAIT_TIMEOUT_S:-0}"
@@ -167,7 +207,10 @@ WATCHDOG_PID=""
 MEM_GUARD_PID=""
 LIO_GUARD_PID=""
 MAP_FRAME_PID=""
+LIO_IMU_PID=""
+WALL_MAP_PID=""
 BAG_PID=""
+RECORD_SUP_PID=""
 _LAST_ROUTE_FIX=0
 CONTAINER_START=$(date +%s)
 CONCURRENT_BOOT=0
@@ -571,24 +614,111 @@ map_frame_supervisor() {
   done
 }
 
+# The walls of the map as straight pieces, for the viewer and MyView to draw
+# as slabs (scripts/wall_map.py). Nothing else waits for it.
+wall_map_supervisor() {
+  local pid=""
+  trap '[ -n "${pid}" ] && kill -TERM "${pid}" 2>/dev/null; exit 0' TERM INT
+  while true; do
+    taskset -c "${AUX_CPUS}" python3 -u "${SCRIPTS_DIR}/wall_map.py" &
+    pid=$!
+    wait "${pid}" || true
+    echo "[entrypoint] wall_map exited — restarting"
+    sleep 5
+  done
+}
+
+# Point-LIO has no IMU but what lio_imu.py passes on, so keep it up.
+lio_imu_supervisor() {
+  local pid=""
+  trap '[ -n "${pid}" ] && kill -TERM "${pid}" 2>/dev/null; exit 0' TERM INT
+  while true; do
+    taskset -c "${AUX_CPUS}" python3 -u "${SCRIPTS_DIR}/lio_imu.py" &
+    pid=$!
+    wait "${pid}" || true
+    echo "[entrypoint] lio_imu exited — restarting"
+    sleep 1
+  done
+}
+
 # Raw lidar + IMU of a walk, to run it through Point-LIO again with other
 # settings (scripts/replay-walk.sh). About 175 MB a minute: for tuning, not
-# for leaving on.
+# for leaving on. Recorded while the settings page's box is ticked
+# (record_wanted): looked at every few seconds, rosbag started and stopped.
+record_supervisor() {
+  trap 'stop_bag_recorder; exit 0' TERM INT
+  while true; do
+    if record_wanted; then
+      if [ -z "${BAG_PID}" ] || ! kill -0 "${BAG_PID}" 2>/dev/null; then
+        start_bag_recorder
+      fi
+    elif [ -n "${BAG_PID}" ]; then
+      echo "[entrypoint] test data: recording stopped"
+      stop_bag_recorder
+    fi
+    sleep 3 &
+    wait $! || true
+  done
+}
+
+# rosbag closes the bag it is writing on INT.
+stop_bag_recorder() {
+  [ -n "${BAG_PID}" ] || return 0
+  local _
+  kill -INT "${BAG_PID}" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    kill -0 "${BAG_PID}" 2>/dev/null || break
+    sleep 0.5
+  done
+  kill -KILL "${BAG_PID}" 2>/dev/null || true
+  wait "${BAG_PID}" 2>/dev/null || true
+  BAG_PID=""
+}
+
 start_bag_recorder() {
-  [ -n "${LIDAR_BAG_DIR:-}" ] || return 0
   mkdir -p "${LIDAR_BAG_DIR}" || return 0
   local minutes="${LIDAR_BAG_MINUTES:-30}" oldest
-  # Delete the oldest until what is kept leaves room for this run.
+  # Delete the oldest until what is kept leaves room for this run. keep/ is
+  # where walks are put aside by hand: counted, it was over the limit by
+  # itself, and every start deleted the whole of the walk before.
   local keep_kb=$(( (${LIDAR_BAG_MAX_MB:-8000} - minutes * 180) * 1024 ))
-  while [ "$(du -sk "${LIDAR_BAG_DIR}" | cut -f1)" -gt "${keep_kb}" ]; do
+  while [ "$(du -sk --exclude=keep "${LIDAR_BAG_DIR}" | cut -f1)" -gt "${keep_kb}" ]; do
     oldest="$(ls -tr "${LIDAR_BAG_DIR}"/*.bag* 2>/dev/null | head -1 || true)"
     [ -n "${oldest}" ] || break
     rm -f "${oldest}"
   done
   echo "[entrypoint] recording raw lidar + IMU to ${LIDAR_BAG_DIR} (last ${minutes} min)"
-  taskset -c "${AUX_CPUS}" rosbag record --lz4 --split --duration=60 --max-splits="${minutes}" -o "${LIDAR_BAG_DIR}/walk" \
+  local before=/tmp/lidar-bags-before
+  ls "${LIDAR_BAG_DIR}"/walk_*.bag > "${before}" 2>/dev/null || true
+  taskset -c "${AUX_CPUS}" rosbag record --lz4 --split --duration=60 -o "${LIDAR_BAG_DIR}/walk" \
     "${IMU_TOPIC}" "${CLOUD_TOPIC}" "${LIO_ODOM_OUT:-${ODOM_TOPIC}}" __name:=lidar_bag >/dev/null 2>&1 &
   BAG_PID=$!
+  # rosbag splits by the wall clock. The board boots with a stale one, and
+  # when NTP first answers it goes forward by minutes: rosbag then closes an
+  # empty split for every minute that never was, and --max-splits deleted as
+  # many real ones for them (the first minute of a walk, in the field). So
+  # the last ${minutes} are kept here instead, counting only bags with
+  # something in them.
+  ( trap - TERM INT
+    while kill -0 "${BAG_PID}" 2>/dev/null; do
+      sleep 20
+      prune_bags "${minutes}" "${before}"
+    done ) &
+}
+
+# Of the bags this run has closed: delete the empty ones, and all but the
+# newest $1 of the rest. $2 lists the bags that were there before this run.
+prune_bags() {
+  local f kept=0
+  for f in $(ls "${LIDAR_BAG_DIR}"/walk_*.bag 2>/dev/null | grep -vxFf "$2" \
+             | sed 's/.*_\([0-9]*\)\.bag$/\1 &/' | sort -rn | cut -d' ' -f2-); do
+    if [ "$(stat -c %s "${f}" 2>/dev/null || echo 0)" -lt 65536 ]; then
+      rm -f "${f}"
+      continue
+    fi
+    kept=$((kept + 1))
+    [ "${kept}" -le "$1" ] || rm -f "${f}"
+  done
 }
 
 # Point-LIO is respawned by roslaunch. Kill it before its RSS can fill the
@@ -630,6 +760,12 @@ signal_recalibrate() {
   fi
 }
 
+# map_frame.py ties a restarted Point-LIO to the map there was. Only when it
+# is acting on what it sees (ELEVATOR_GUARD=true; watch only looks on).
+map_kept_on_restart() {
+  [ "${ELEVATOR_GUARD}" = "true" ] && [ "${MAP_KEEP_ON_RESTART}" != "false" ]
+}
+
 network_watchdog() {
   local lidar_up=1 down_count=0 up_count=0
   echo "[watchdog] monitoring Mid-360 + routes every ${LIDAR_WATCHDOG_INTERVAL_S}s"
@@ -653,7 +789,11 @@ network_watchdog() {
         sleep "${IMU_SETTLE_S}"
         restart_lidar_stack || true
         wait_for_topic "${ODOM_TOPIC}" "odometry" || true
-        signal_recalibrate
+        if map_kept_on_restart; then
+          echo "[watchdog] Mid-360 back — map_frame carries the map on, no new map session"
+        else
+          signal_recalibrate
+        fi
         lidar_up=1
       elif [ "${lidar_up}" -eq 1 ]; then
         up_count=0
@@ -684,8 +824,14 @@ cleanup() {
   if [ -n "${MAP_FRAME_PID}" ] && kill -0 "${MAP_FRAME_PID}" 2>/dev/null; then
     kill -TERM "${MAP_FRAME_PID}" 2>/dev/null || true
   fi
-  if [ -n "${BAG_PID}" ] && kill -0 "${BAG_PID}" 2>/dev/null; then
-    kill -INT "${BAG_PID}" 2>/dev/null || true
+  if [ -n "${LIO_IMU_PID}" ] && kill -0 "${LIO_IMU_PID}" 2>/dev/null; then
+    kill -TERM "${LIO_IMU_PID}" 2>/dev/null || true
+  fi
+  if [ -n "${WALL_MAP_PID}" ] && kill -0 "${WALL_MAP_PID}" 2>/dev/null; then
+    kill -TERM "${WALL_MAP_PID}" 2>/dev/null || true
+  fi
+  if [ -n "${RECORD_SUP_PID}" ] && kill -0 "${RECORD_SUP_PID}" 2>/dev/null; then
+    kill -TERM "${RECORD_SUP_PID}" 2>/dev/null || true      # it closes rosbag's bag
   fi
   if [ -n "${LINK_MON_PID}" ] && kill -0 "${LINK_MON_PID}" 2>/dev/null; then
     kill -TERM "${LINK_MON_PID}" 2>/dev/null || true
@@ -741,11 +887,19 @@ roslaunch --screen "${LAUNCH_FILE}" &
 LAUNCH_PID=$!
 
 wait_for_roscore || cleanup
+if [ "${LIO_SEED_GRAVITY}" = "true" ]; then
+  lio_imu_supervisor &
+  LIO_IMU_PID=$!
+fi
 python3 "${SCRIPTS_DIR}/lio_watchdog.py" &
 LIO_GUARD_PID=$!
 if [ "${ELEVATOR_GUARD}" != "false" ]; then
   map_frame_supervisor &
   MAP_FRAME_PID=$!
+fi
+if [ "${WALL_MAP:-true}" = "true" ]; then
+  wall_map_supervisor &
+  WALL_MAP_PID=$!
 fi
 
 # ── 6. First sensor window + settle ─────────────────────────────────
@@ -779,7 +933,8 @@ network_watchdog &
 WATCHDOG_PID=$!
 pointlio_mem_guard &
 MEM_GUARD_PID=$!
-start_bag_recorder
+record_supervisor &
+RECORD_SUP_PID=$!
 
 # ── 9. Keep the on-board viewer as the main process ─────────────────
 start_local_viewer

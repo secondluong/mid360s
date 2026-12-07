@@ -13,6 +13,11 @@ reach MyView, otherwise 4G when 4G reaches the public internet; "wifi" and
 needs no socket options. Each uplink also gets a source-address table so the
 other one can still be probed while it is not carrying the push.
 
+The page's "测试数据记录" box is here too: a file (RECORD) that says whether
+the test data — the raw lidar + IMU as rosbags, and what the lift detector
+was fed — are being recorded. entrypoint.sh starts and stops rosbag by it and
+map_frame.py its ride log, within seconds and with nothing restarted.
+
 CLI:
   myview_settings.py shell            shell assignments for entrypoint/fix-routes
   myview_settings.py lidar-ip         lidar IP in effect (settings page, else .env)
@@ -30,6 +35,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -42,6 +48,7 @@ LIDAR = "lidar.json"
 ROUTE = "route.json"
 ROUTE_STATE = ".route-state.json"
 RELAY_STATUS = "relay-status.json"
+RECORD = "record-test"      # "1" / "0": the settings page's 测试数据记录; not there: RECORD_TEST of .env
 
 DEFAULT_PORT = 3000
 PIN_METRIC = "50"
@@ -62,6 +69,22 @@ DEVICE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 PLACEHOLDER_HOSTS = ("your-myview-host", "host.docker.internal")
 # auto: WiFi first, 4G fallback. wifi / 4g: pin the push to that uplink.
 VIA_MODES = ("auto", "wifi", "4g")
+
+# How much of the cloud goes to MyView, as the settings page names it (like a
+# video's 流畅 / 标清 / 高清 / 超清). Three numbers make it up: of each scan one
+# point is sent per cube of cloudVoxel metres (0: every point), cloudHz scans a
+# second are sent, and no more than cloudMaxPoints points of each. MyView keeps
+# every point it is sent (one per 5 cm), so more a second is a denser map
+# sooner, and more data over the uplink. "custom" is the three numbers as typed.
+# Point-LIO gives one point per LIO_FILTER_SURF_M (0.2 m) of a scan at 10 Hz:
+# "ultra" is all of that, and nothing here can send more.
+CLOUD_QUALITY = {
+    "smooth":   {"cloudVoxel": 0.4, "cloudHz": 2.0,  "cloudMaxPoints": 8000},
+    "standard": {"cloudVoxel": 0.4, "cloudHz": 5.0,  "cloudMaxPoints": 8000},
+    "high":     {"cloudVoxel": 0.2, "cloudHz": 5.0,  "cloudMaxPoints": 20000},
+    "ultra":    {"cloudVoxel": 0.0, "cloudHz": 10.0, "cloudMaxPoints": 20000},
+}
+CUSTOM = "custom"
 
 
 # ── settings file ────────────────────────────────────────────────────
@@ -134,8 +157,17 @@ def env_defaults() -> dict:
         "deviceId": _env("MYVIEW_DEVICE_ID", "lidar-t6-mid360s-01"),
         "cloudHz": float(_env("RELAY_CLOUD_HZ", "5")),
         "cloudMaxPoints": int(_env("RELAY_CLOUD_MAX_POINTS", "8000")),
+        "cloudVoxel": float(_env("CLOUD_OUT_VOXEL_M", "0.4")),
         "via": "auto",
     }
+
+
+def cloud_quality(s: dict) -> str:
+    """Which of CLOUD_QUALITY the three numbers of s are, or "custom"."""
+    for name, preset in CLOUD_QUALITY.items():
+        if all(abs(float(s.get(k, -1)) - v) < 1e-6 for k, v in preset.items()):
+            return name
+    return CUSTOM
 
 
 def _valid_ipv4(h: str) -> bool:
@@ -192,6 +224,23 @@ def merge(update: dict, base: dict) -> Tuple[dict, Dict[str, str]]:
         else:
             out["deviceId"] = d
 
+    quality = str(update.get("cloudQuality") or "").strip().lower()
+    if quality in CLOUD_QUALITY:
+        # A named quality is its three numbers, whatever else was sent along.
+        update = {k: v for k, v in update.items() if k not in ("cloudHz", "cloudMaxPoints", "cloudVoxel")}
+        out.update(CLOUD_QUALITY[quality])
+    elif quality and quality != CUSTOM:
+        errors["cloudQuality"] = "点云清晰度只能是 流畅、标清、高清、超清 或 自定义"
+
+    if "cloudVoxel" in update:
+        try:
+            v = float(update["cloudVoxel"])
+            if v != 0 and not 0.05 <= v <= 2:
+                raise ValueError
+            out["cloudVoxel"] = v
+        except (TypeError, ValueError):
+            errors["cloudVoxel"] = "抽稀格子要在 0.05-2 米之间，或填 0 表示不抽稀"
+
     if "cloudHz" in update:
         try:
             v = float(update["cloudHz"])
@@ -216,6 +265,8 @@ def merge(update: dict, base: dict) -> Tuple[dict, Dict[str, str]]:
             errors["via"] = "推送路由只能是 自动、WiFi 或 4G"
         else:
             out["via"] = v
+
+    out["cloudQuality"] = cloud_quality(out)
 
     if out.get("enabled") and not out.get("host"):
         errors.setdefault("host", "启用推送前要先填 MyView IP")
@@ -261,6 +312,134 @@ def save_lidar(update: dict) -> Tuple[Optional[dict], Dict[str, str]]:
     return load_lidar(), {}
 
 
+# ── test data ────────────────────────────────────────────────────────
+
+BUSY_S = 10.0    # a recording written to this lately is still being written
+
+
+def record_on() -> bool:
+    """Whether the test data are to be recorded: as the settings page last
+    said, and until it has said anything, RECORD_TEST of .env."""
+    try:
+        with open(path(RECORD), "r", encoding="utf-8") as f:
+            v = f.read().strip()
+    except OSError:
+        v = ""
+    if v in ("0", "1"):
+        return v == "1"
+    return _env("RECORD_TEST", "false") == "true"
+
+
+def set_record(on: bool) -> bool:
+    d = settings_dir()
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{RECORD}.", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("1\n" if on else "0\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path(RECORD))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return bool(on)
+
+
+def bag_dir() -> str:
+    return _env("LIDAR_BAG_DIR", "/var/lib/myview-relay/bags")
+
+
+def ride_log_dir() -> str:
+    return _env("RECORD_TEST_LOG_DIR", "/var/lib/myview-relay/elevator-log")
+
+
+def _recordings() -> Tuple[list, list]:
+    """(path, bytes, seconds since written) of every file the test recording
+    wrote, and of every file put aside under keep/ of the bags."""
+    now = time.time()
+    made, kept = [], []
+
+    def note(into, name):
+        try:
+            st = os.stat(name)
+        except OSError:
+            return
+        into.append((name, st.st_size, now - st.st_mtime))
+
+    for folder, ok in ((bag_dir(), lambda n: n.endswith((".bag", ".bag.active"))),
+                       (ride_log_dir(), lambda n: n.startswith("ride-") and n.endswith(".csv"))):
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for n in names:
+            full = os.path.join(folder, n)
+            if ok(n) and os.path.isfile(full):
+                note(made, full)
+    for top, _dirs, names in os.walk(os.path.join(bag_dir(), "keep")):
+        for n in names:
+            note(kept, os.path.join(top, n))
+    return made, kept
+
+
+def _busy(name: str, age: float) -> bool:
+    """Still open: rosbag's bag of this minute, map_frame.py's ride log. Both
+    are written to many times a second. (A clock that was just set back makes
+    a file newer than now: that is not an old one either.)"""
+    return age < BUSY_S and name.endswith((".active", ".csv"))
+
+
+def record_view() -> dict:
+    """For the settings page: whether it records, what there is, what room is left."""
+    made, kept = _recordings()
+    out = {
+        "on": record_on(),
+        "recording": any(n.endswith(".active") and age < BUSY_S for n, _, age in made),
+        "files": len(made),
+        "bytes": sum(b for _, b, _ in made),
+        "keptFiles": len(kept),
+        "keptBytes": sum(b for _, b, _ in kept),
+        "minutes": int(float(_env("LIDAR_BAG_MINUTES", "30"))),
+    }
+    try:
+        du = shutil.disk_usage(bag_dir())
+        out["freeBytes"], out["diskBytes"] = du.free, du.total
+    except OSError:
+        pass
+    return out
+
+
+def clear_test_data(kept: bool = False) -> dict:
+    """Delete what the test recording wrote: the bags and the ride logs, but
+    not a file still being written. kept: what was put aside under keep/ too."""
+    made, aside = _recordings()
+    removed = freed = busy = 0
+    for name, size, age in made + (aside if kept else []):
+        if _busy(name, age):
+            busy += 1
+            continue
+        try:
+            os.remove(name)
+        except OSError:
+            continue
+        removed += 1
+        freed += size
+    if kept:
+        # The folders the walks were put aside in, now empty.
+        for top, _dirs, _names in os.walk(os.path.join(bag_dir(), "keep"), topdown=False):
+            if top != os.path.join(bag_dir(), "keep"):
+                try:
+                    os.rmdir(top)
+                except OSError:
+                    pass
+    print(f"[settings] test data cleared: {removed} files, {freed / 1e6:.0f} MB"
+          f"{' (keep/ too)' if kept else ''}{f', {busy} still being written' if busy else ''}", flush=True)
+    return {"removed": removed, "freedBytes": freed, "busy": busy}
+
+
 def server_url(s: dict) -> str:
     if not s.get("host"):
         return ""
@@ -271,6 +450,7 @@ def public_view(s: dict) -> dict:
     v = dict(s)
     v["hasToken"] = bool(s.get("token"))
     v["url"] = server_url(s)
+    v["cloudQualities"] = CLOUD_QUALITY
     return v
 
 

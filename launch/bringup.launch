@@ -9,7 +9,8 @@
 
     With ELEVATOR_GUARD the entrypoint points Point-LIO at /pointlio/raw/…
     (LIO_ODOM_OUT / LIO_CLOUD_OUT) and scripts/map_frame.py republishes on
-    the names above.
+    the names above. With LIO_SEED_GRAVITY it reads the IMU from
+    scripts/lio_imu.py (LIO_IMU_IN) instead of /livox/imu.
 
     Relay is started by entrypoint.sh, not here.
     LIVOX_CONFIG_PATH must be set to the stamped MID360_config.json.
@@ -39,6 +40,7 @@
         name="laserMapping" output="screen" respawn="true" respawn_delay="2"
         launch-prefix="taskset -c $(optenv LIO_CPUS 4-7)">
     <rosparam command="load" file="$(arg pointlio_config)"/>
+    <param name="common/imu_topic" type="string" value="$(optenv LIO_IMU_IN /livox/imu)"/>
 
     <param name="use_imu_as_input" type="bool" value="0"/>
     <param name="prop_at_freq_of_imu" type="bool" value="1"/>
