@@ -52,6 +52,13 @@ A few points of ceiling, far off or through a door, lay no floor: the
 squares they make, a few together with none about them, are left out
 (whole).
 
+Stairs and lifts are drawn by neither. A height the device only held on
+its way (a landing; where it stood on a flight) is no floor until it has
+gone AWAY from where it came onto it, and nothing of it is given out. Where
+it went on the stairs, off every floor, and where it stood in a lift's car
+(_between), no wall is given out and no floor, on the floor it left and on
+the one it came to (_hollow): the path is all there is of them.
+
 No ROS, so it can be tested anywhere (test_walls.py).
 """
 
@@ -137,6 +144,13 @@ STEM = 0.2          # m, a column of plan: points overhead with points lower in 
 SPECK = 8           # squares of floor that touch (2 m2): fewer by themselves are not given out
 NEWS = 8            # squares of floor more in a tile, for it to be given out for that alone,
 NEWS_SCANS = 50     # or so many scans since the first of them
+
+AWAY = 5.0          # m from where the device came onto a height it held, for that to be a floor: a landing is smaller
+CLIMB = 0.3         # m of height off a floor it then left: from there on the device was on the stairs
+STAIRS = 1.0        # m about its path there: the flight, and the walls it runs between
+LIFT_S = 2.0        # s without a scan, and the height another by LEAVE after them: a lift
+CAR = 2.0           # m about where the device stood in it: the car
+STUB = 0.3          # m of a wall left by a flight or a car, or less: not given out
 
 STEPS = int(round((HIGH - LOW) / BIN))
 ABOVE = 1 << STEPS  # with the steps' bits: points were seen in the cell higher than HIGH
@@ -571,8 +585,11 @@ class Tile:
 class Level:
     """A floor: a height the device is carried at, and the walls seen from it."""
 
-    def __init__(self, ident, z):
+    def __init__(self, ident, z, real=True):
         self.id = ident
+        self.real = real         # a floor, and not a height held on the stairs: the device went AWAY on it
+        self.came = None         # where the device came onto it, (x, y), while that is not known
+        self.void = {}           # (tx, ty) → (PLATES, PLATES) of bool: the squares that are stairs, or a lift's car
         self.z = z               # the device's height in the map while on it, m
         self.z_first = z         # ... as it was first: what hangs is told by where it is, not by where the device is
         self.tiles = {}          # (tx, ty) → Tile
@@ -645,6 +662,9 @@ class WallMap:
         self.at = None           # where the device was last, (x, y)
         self.scan = 0            # scans so far
         self.scanned = None      # when the last scan was
+        self.trail = []          # (t, x, y, z) of the device at the scans of the last seconds
+        self.trip = None         # the stairs the device is on, since it left a floor (_between)
+        self.rode = None         # (x, y) where a lift took it from, until the floor it let it out on is known
         self.pose = None         # the last pose walk() was given: (the floor it was on, t, x, y)
         self.trod = None         # where the path has come to on that floor, (x, y)
 
@@ -673,7 +693,7 @@ class WallMap:
                 self.on = lv
                 break
         else:
-            self.on = Level(len(self.levels), z)
+            self.on = Level(len(self.levels), z, real=not self.levels)   # where it starts, the device is on a floor
             self.levels.append(self.on)
         return self.on
 
@@ -758,6 +778,149 @@ class WallMap:
         return (np.round(np.array(out).reshape(-1, 4), 2),
                 np.round(np.vstack([np.asarray(doors).reshape(-1, 5), np.array(more)]), 2))
 
+    # — stairs and lifts —
+
+    def _between(self, t, x, y, z, was, lv):
+        """The device at this scan (on the floor lv, or on none; on was at the
+        scan before): whether it is between floors, and what of the floors
+        is stairs or a lift for that.
+
+        Off a floor with the scans coming all the while, it is on the stairs
+        (trip) until it is on a floor again, the heights it holds on the way
+        being landings: floors only once it has gone AWAY on one. Where it
+        went meanwhile is stairs on the floor it left, on the one it comes
+        to, and on those landings should they turn out floors. That is where
+        its height went on changing: the steps before the first of a flight
+        and after the last are at the floor's height (CLIMB), and are floor.
+
+        With no scans for LIFT_S and its height another after, it rode a
+        lift: the car is where the last scan found it, on the floor it was
+        on. On the floor it comes to, if that is a new one, the car is there
+        as well: a new floor's map begins where the old one's was left
+        (map_frame.py), and nothing is seen until the device is 8 s out of
+        the car, so where the scans begin again is not it. A floor mapped
+        before has its map laid back on it there, by how much is not known
+        here: the car is where the device once rode from, or not marked.
+        Either way a lift stops at floors, and this is one."""
+        trip = self.trip
+        last = self.trail[-1] if self.trail else None
+        if last is not None and t - last[0] > LIFT_S:
+            # On the stairs it is Point-LIO that was away, and the stairs go on.
+            if abs(z - last[3]) >= LEAVE and (was is not None or trip is None):
+                if was is not None:
+                    self._hollow([was], self._about(last[1], last[2], CAR))
+                self.rode, self.trip, trip, was = (last[1], last[2]), None, None, None
+            del self.trail[:]
+        if lv is None:
+            if trip is None and was is not None:
+                trip = self.trip = {"of": [was], "cells": set(), "open": [], "wait": []}
+                for _, px, py, pz in reversed(self.trail):
+                    if abs(pz - was.z) < CLIMB:
+                        break
+                    trip["open"].insert(0, (px, py, pz))
+            elif trip is not None and was is not None:
+                self._stairs(trip, trip["wait"])          # off a landing: what it walked of it
+                trip["wait"] = []
+            if trip is not None:
+                self._stairs(trip, [p for p in trip["open"] if abs(p[2] - z) >= CLIMB])
+                trip["open"] = [p for p in trip["open"] if abs(p[2] - z) < CLIMB] + [(x, y, z)]
+        elif trip is not None:
+            if lv is not was:
+                self._stairs(trip, [p for p in trip["open"] if abs(p[2] - lv.z) >= CLIMB])
+                trip["wait"] = [p for p in trip["open"] if abs(p[2] - lv.z) < CLIMB]
+                trip["open"] = []
+                if lv not in trip["of"]:
+                    trip["of"].append(lv)
+                    self._hollow([lv], trip["cells"])
+            if lv.real:
+                self.trip = None                          # on a floor: what it walked of it is floor
+            else:
+                trip["wait"].append((x, y, z))
+        self.trail.append((t, x, y, z))
+        while t - self.trail[0][0] > 20.0:
+            self.trail.pop(0)
+        if lv is None:
+            return
+        if self.rode is not None:
+            if not lv.real and lv.came is None:
+                self._hollow([lv], self._about(self.rode[0], self.rode[1], CAR))
+            self.rode, lv.real = None, True
+        if lv.real:
+            return
+        if lv is not was or lv.came is None:
+            lv.came = (x, y)
+        elif math.hypot(x - lv.came[0], y - lv.came[1]) >= AWAY:
+            lv.real, self.trip = True, None               # its tiles wait in stale and laid: given out from now on
+
+    @staticmethod
+    def _about(x, y, r):
+        """The squares of plan whose middle is within r of x, y: {(i, j)}."""
+        n = int(r / PLATE) + 1
+        ci, cj = int(math.floor(x / PLATE)), int(math.floor(y / PLATE))
+        return {(i, j) for i in range(ci - n, ci + n + 1) for j in range(cj - n, cj + n + 1)
+                if math.hypot((i + 0.5) * PLATE - x, (j + 0.5) * PLATE - y) <= r}
+
+    def _stairs(self, trip, points):
+        """The device went by these points on the stairs: STAIRS about them
+        is stairs on the floors of the trip."""
+        more = set()
+        for p in points:
+            more |= self._about(p[0], p[1], STAIRS)
+        more -= trip["cells"]
+        if more:
+            trip["cells"] |= more
+            self._hollow(trip["of"], more)
+
+    def _hollow(self, levels, cells):
+        """These squares of plan are stairs, or a lift's car, on these floors:
+        no wall is given out in them and no floor. The tiles that this is
+        news for are fitted and laid again."""
+        for lv in levels:
+            news = set()
+            for i, j in cells:
+                key = (i // PLATES, j // PLATES)
+                hole = lv.void.get(key)
+                if hole is None:
+                    hole = lv.void[key] = np.zeros((PLATES, PLATES), dtype=bool)
+                if not hole[i % PLATES, j % PLATES]:
+                    hole[i % PLATES, j % PLATES] = True
+                    news.add(key)
+            for key in news:
+                if key in lv.tiles:
+                    lv.stale.add(key)
+                g = lv.ground.get(key)
+                if g is not None:
+                    self._more(lv, key, g, NEWS)
+
+    def _hole(self, lv, key):
+        """The squares of a tile that are stairs or a lift's car on this
+        floor: (PLATES, PLATES) of bool, or None."""
+        return lv.void.get(key)
+
+    def _hollowed(self, lv, key, stand, doors):
+        """The walls of a tile and its doorways (as _passed gives them)
+        without what of them is on the stairs or in a lift's shaft; what is
+        left of a piece is given out if it is longer than STUB."""
+        hole = self._hole(lv, key)
+        if hole is None or not (len(stand) or len(doors)):
+            return stand, doors
+        corner = np.array([key[0] * TILE, key[1] * TILE])
+
+        def left(s):
+            a, r = np.asarray(s[:2], dtype=np.float64), np.asarray(s[2:4], dtype=np.float64) - s[:2]
+            length = float(np.hypot(*r))
+            n = max(1, int(math.ceil(length / CELL)))
+            at = np.clip(np.floor((a + ((np.arange(n) + 0.5) / n)[:, None] * r - corner) / PLATE).astype(np.int64), 0, PLATES - 1)
+            out = ~hole[at[:, 0], at[:, 1]]
+            if out.all():
+                return [s]
+            edge = np.flatnonzero(np.diff(np.r_[False, out, False].astype(np.int8)))
+            return [np.r_[a + r * (i / n), a + r * (j / n), s[4:]] for i, j in zip(edge[::2], edge[1::2]) if (j - i) * length / n > STUB]
+
+        stand = [p for s in stand for p in left(s)]
+        doors = [p for d in doors for p in left(d)]
+        return np.round(np.array(stand).reshape(-1, 4), 2), np.round(np.array(doors).reshape(-1, 5), 2)
+
     # — the floor —
 
     def _roofed(self, lv, xy, under):
@@ -816,11 +979,13 @@ class WallMap:
             about = np.zeros((3 * PLATES, 3 * PLATES), dtype=bool)
             for a in (-1, 0, 1):
                 for b in (-1, 0, 1):
-                    h = lv.ground.get((key[0] + a, key[1] + b))
+                    near = (key[0] + a, key[1] + b)
+                    h = lv.ground.get(near)
                     if h is not None:
-                        about[(a + 1) * PLATES:(a + 2) * PLATES, (b + 1) * PLATES:(b + 2) * PLATES] = h.cells.reshape(PLATES, PLATES)
+                        there, hole = h.cells.reshape(PLATES, PLATES), self._hole(lv, near)
+                        about[(a + 1) * PLATES:(a + 2) * PLATES, (b + 1) * PLATES:(b + 2) * PLATES] = there if hole is None else there & ~hole
             cells = whole(about, PLATES, 2 * PLATES)
-            g.held = bool((g.cells.reshape(PLATES, PLATES) & ~cells).any())
+            g.held = bool((about[PLATES:2 * PLATES, PLATES:2 * PLATES] & ~cells).any())
             g.strips = strips(cells, key[0] * TILE, key[1] * TILE)
             g.grown = 0
         lv.laid.discard(key)
@@ -830,7 +995,9 @@ class WallMap:
 
     def add(self, t, device, xyz):
         """A scan in the map's frame, seen from device (x, y, z) at time t."""
+        was = self.on
         lv = self._level(t, float(device[2]))
+        self._between(t, float(device[0]), float(device[1]), float(device[2]), was, lv)
         self.scanned = t
         self.at = (float(device[0]), float(device[1]))
         xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
@@ -1160,6 +1327,7 @@ class WallMap:
             tile.segs = segs
         stand, doors = self._doorways(lv, tile.segs, cells, heads, (x0, y0, x0 + TILE, y0 + TILE))
         stand, doors = self._passed(lv, (tx, ty), stand, doors)
+        stand, doors = self._hollowed(lv, (tx, ty), stand, doors)
         if same(stand, tile.walls, SAME) and same(doors, tile.doors, (SAME, SAME, SAME, SAME, HEAD_BIN + 0.001)):
             return False
         tile.walls, tile.doors = stand, doors
@@ -1271,7 +1439,7 @@ class WallMap:
             for key in lv.known:
                 self._stand(lv, *key)
             lv.known.clear()
-        todo = [(lv, k) for lv in self.levels for k in lv.stale]
+        todo = [(lv, k) for lv in self.levels if lv.real for k in lv.stale]
         if self.at is not None:
             ax, ay = self.at
             todo.sort(key=lambda e: (e[0] is not self.on,
@@ -1284,7 +1452,7 @@ class WallMap:
             if self._fit(lv, tx, ty):
                 tile = lv.tiles[(tx, ty)]
                 out.append((lv.id, tx, ty, tile.walls, tile.doors, self._lay(lv, (tx, ty))))
-        more = [(lv, k) for lv in self.levels for k in lv.laid
+        more = [(lv, k) for lv in self.levels if lv.real for k in lv.laid
                 if lv.ground[k].grown >= NEWS or self.scan - lv.ground[k].since >= NEWS_SCANS]
         more.sort(key=lambda e: -e[0].ground[e[1]].grown)
         for lv, key in more:
@@ -1303,6 +1471,8 @@ class WallMap:
         segs, doorways, floor)]."""
         out = []
         for lv in self.levels:
+            if not lv.real:
+                continue
             for key in sorted(set(lv.tiles) | set(lv.ground)):
                 t, g = lv.tiles.get(key), lv.ground.get(key)
                 if (t is not None and (len(t.walls) or len(t.doors))) or (g is not None and len(g.strips)):
@@ -1311,7 +1481,8 @@ class WallMap:
         return out
 
     def floors(self):
-        return [lv.about(self.carried) for lv in self.levels]
+        """The floors, as the messages give them: not the heights the device only held on the stairs."""
+        return [lv.about(self.carried) for lv in self.levels if lv.real]
 
 
 def message(frame, t, floors, tiles):

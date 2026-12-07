@@ -406,7 +406,9 @@ class Rooms(unittest.TestCase):
                 wm.add(t + 0.1 * i, (1.0, 1.0, z), wall(rng, (1.5, -2), (1.5, 3), 900, z0=z - 0.4, z1=z + 1.6))
             else:
                 wm.add(t + 0.1 * i, (1.0, 1.0, z), np.zeros((0, 3)))
-        scans(wm, lambda: wall(rng, (-2, 0.03), (3, 0.03), 900, z0=2.8, z1=4.8), device=(1.0, 1.0, 3.2), t0=t + 6.0)
+        above = lambda: wall(rng, (-2, 4.03), (3, 4.03), 900, z0=2.8, z1=4.8)
+        t = scans(wm, above, device=(1.0, 1.0, 3.2), t0=t + 6.0)
+        walked(wm, above, (1.0, 1.0), (7.0, 1.0), t, z=3.2)   # and away from the stairs on it: a floor
         while wm.take(most=50):
             pass
         by_floor = {}
@@ -415,7 +417,7 @@ class Rooms(unittest.TestCase):
         self.assertEqual(sorted(by_floor), [0, 1])
         self.assertAlmostEqual(length(np.array(by_floor[0])), 20.0, delta=0.6)
         self.assertAlmostEqual(length(np.array(by_floor[1])), 5.0, delta=0.15)   # in two tiles, so two pieces
-        self.assertLess(off_line(np.array(by_floor[1]), (-2, 0.03), (3, 0.03)), 0.03)
+        self.assertLess(off_line(np.array(by_floor[1]), (-2, 4.03), (3, 4.03)), 0.03)
         floors = wm.floors()
         self.assertAlmostEqual(floors[0]["z"], 0.0, delta=0.05)
         self.assertAlmostEqual(floors[1]["z"], 3.2, delta=0.05)
@@ -839,6 +841,103 @@ class Floor(unittest.TestCase):
         self.assertEqual(wm.take(), [])
         wm.scan += walls.NEWS_SCANS
         self.assertEqual([(f, x, y) for f, x, y, *_ in wm.take()], [(0, 0, 0)])
+
+
+class Between(unittest.TestCase):
+    """Stairs and lifts are not drawn: no wall and no floor where the device
+    went between floors, and nothing of a height it only held on its way."""
+
+    def given(self, wm):
+        all_of(wm)
+        got = {}
+        for f, _, _, segs, _, ground in wm.everything():
+            pieces, plates = got.setdefault(f, ([], set()))
+            pieces.extend(np.asarray(segs).tolist())
+            plates |= squares(ground)[0]
+        return got
+
+    @staticmethod
+    def stairs(lv, x, y):
+        i, j = int(x // walls.PLATE), int(y // walls.PLATE)
+        hole = lv.void.get((i // walls.PLATES, j // walls.PLATES))
+        return hole is not None and bool(hole[i % walls.PLATES, j % walls.PLATES])
+
+    def test_stairs_and_their_landings_are_not_drawn(self):
+        rng = np.random.default_rng(61)
+        wm = WallMap()
+        # A wall the flight runs along, 0.6 m from where the device goes up it, and a ceiling over the floor.
+        beside = lambda: wall(rng, (-3, 0.63), (9, 0.63), 2400)
+        t = scans(wm, lambda: np.concatenate([beside(), ceiling(rng, -3, -2, 9, 0.6)]), device=(0.0, 0.0, 0.0), n=12)
+        t = walked(wm, beside, (0.0, 0.0), (2.0, 0.0), t)
+        for i in range(1, 41):                                 # up the first flight, 4 m along for 1.6 m
+            t += 0.1
+            wm.add(t, (2.0 + 0.1 * i, 0.0, 0.04 * i), beside())
+        landing = lambda: wall(rng, (7.03, -1), (7.03, 1), 600, z0=1.2, z1=3.2)
+        for i in range(25):                                    # a breath on the landing
+            t += 0.1
+            wm.add(t, (6.0, 0.0, 1.6), landing())
+        for i in range(1, 41):                                 # and the second
+            t += 0.1
+            wm.add(t, (6.0 + 0.1 * i, 0.0, 1.6 + 0.04 * i), np.zeros((0, 3)))
+        above = lambda: wall(rng, (12.03, -8), (12.03, 2), 2000, z0=2.8, z1=4.8)
+        t = scans(wm, above, device=(10.0, 0.0, 3.2), t0=t + 0.1)
+        self.assertEqual([f["id"] for f in wm.floors()], [0])             # not until the device has gone away on it
+        walked(wm, above, (10.0, 0.0), (10.0, -6.0), t, z=3.2)
+        wm.scan += walls.NEWS_SCANS
+        got = self.given(wm)
+        self.assertEqual([f["id"] for f in wm.floors()], [0, 2])          # the landing is no floor,
+        self.assertEqual(sorted(got), [0, 2])                             # and nothing of it is given out
+        pieces, plates = got[0]
+        # The wall beside the stairs is not drawn along them: from the first step on, as far as they went.
+        self.assertFalse([p for p in pieces if max(p[0], p[2]) > 2.5], pieces)
+        self.assertAlmostEqual(length(np.array(pieces).reshape(-1, 4)), 5.0, delta=0.5)
+        # Nor is there floor under them; there is, before them and beside them.
+        self.assertFalse({(x, y) for x, y in plates if 2.5 <= x < 8.5 and -0.5 <= y < 0.5})
+        self.assertTrue({(-1.0, -1.0), (0.5, 0.0), (4.0, -2.0), (8.0, -2.0)} <= plates)
+        # The floor arrived at has its wall whole: the stairs did not come that way,
+        self.assertAlmostEqual(length(np.array(got[2][0])), 10.0, delta=0.3)
+        # and what was walked of it is not stairs.
+        self.assertTrue(self.stairs(wm.levels[2], 8.0, 0.0))
+        self.assertFalse(self.stairs(wm.levels[2], 10.0, 0.0))
+        self.assertFalse(self.stairs(wm.levels[2], 10.0, -2.0))
+
+    def test_a_lift_s_car_is_not_drawn(self):
+        rng = np.random.default_rng(62)
+        wm = WallMap()
+        # In the car, its door open on the wall across the lobby; then the door shuts.
+        car = lambda door: np.concatenate([room(rng, -1, -1, 1, 1, door=door), ceiling(rng, -1, -1, 1, 1),
+                                           wall(rng, (-3, -5.03), (3, -5.03), 1200), ceiling(rng, -3, -5, 3, -1.2)])
+        t = scans(wm, lambda: car((-0.5, 0.5)), device=(0.0, 0.0, 0.0), n=12)
+        for i in range(12):
+            wm.add(t + 0.1 * i, (0.0, 0.0, 0.0), car(None))
+        wm.scan += walls.NEWS_SCANS
+        pieces, plates = self.given(wm)[0]
+        self.assertGreater(length(np.array(pieces)), 12.0)                 # the car is walls like any other, until it goes
+        self.assertIn((0.0, 0.0), plates)
+        # Seven metres down, and not a scan on the way; out of it, and along the corridor there.
+        there = lambda: wall(rng, (-3, -6.03), (9, -6.03), 2400, z0=-7.4, z1=-5.4)
+        t = scans(wm, there, device=(0.0, -3.0, -7.0), t0=t + 15.0)
+        walked(wm, there, (0.0, -3.0), (6.0, -3.0), t, z=-7.0)
+        wm.scan += walls.NEWS_SCANS
+        got = self.given(wm)
+        self.assertEqual(sorted(got), [0, 1])
+        pieces, plates = got[0]
+        near = lambda x, y: math.hypot(x, y) < walls.CAR
+        self.assertFalse([p for p in pieces if near(*p[:2]) or near(*p[2:])], pieces)
+        self.assertAlmostEqual(length(np.array(pieces).reshape(-1, 4)), 6.0, delta=0.3)     # the lobby's wall is left
+        self.assertFalse({(x, y) for x, y in plates if near(x + 0.25, y + 0.25)})
+        self.assertIn((0.0, -4.0), plates)                                 # and the lobby's floor
+        self.assertAlmostEqual(length(np.array(got[1][0])), 12.0, delta=0.3)
+        # On the floor arrived at, a new one, the car is where it was: the scans began again out of it.
+        self.assertTrue(self.stairs(wm.levels[1], 0.0, 0.0))
+        self.assertFalse(self.stairs(wm.levels[1], 0.0, -3.0))
+        self.assertFalse(self.stairs(wm.levels[0], 0.0, -3.0))
+        # Back up in it, to where the map is laid on the floor again: no telling here where that put the car.
+        t = scans(wm, lambda: car(None), device=(0.0, 0.0, -7.0), t0=t + 60.0, n=12)
+        scans(wm, lambda: car((-0.5, 0.5)), device=(4.0, -3.0, 0.0), t0=t + 15.0, n=12)
+        self.assertIs(wm.on, wm.levels[0])
+        self.assertTrue(self.stairs(wm.levels[1], 1.0, 0.0))
+        self.assertFalse(self.stairs(wm.levels[0], 4.0, -3.0))
 
 
 class Book(unittest.TestCase):
