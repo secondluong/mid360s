@@ -43,9 +43,14 @@ seen: the wall is drawn with a doorway where the path went through it
 
 A floor is a height the device is carried at. The band of heights goes with
 the device, so a floor is its walls whatever height the map gives it. What
-it is drawn on is where the lidar saw across at that height, and where the
-device went (_seen_floor): squares of PLATE, a tile's given out as strips
-(strips) for a slab to be laid under the walls.
+it is drawn on is what has a ceiling over it (_roofed): squares of PLATE
+that had PLATE_POINTS points overhead in one scan, PLATE_SEEN times, a
+tile's given out as strips (strips) for a slab to be laid under the walls.
+Points overhead with points under them are a wall on its way up, and no
+ceiling: a wall with the sky over it has no floor along it.
+A few points of ceiling, far off or through a door, lay no floor: the
+squares they make, a few together with none about them, are left out
+(whole).
 
 No ROS, so it can be tested anywhere (test_walls.py).
 """
@@ -124,7 +129,12 @@ PAUSE = 1.0         # s without a pose, after which the path begins anew
 
 PLATES = 16         # squares of floor along a tile's side
 PLATE = TILE / PLATES   # m, 0.5
-PLATE_SEEN = 3      # scans that saw across a square (or into it): floor
+ROOF = 2.2          # m above the floor: what is seen higher (and no higher than TOP_TO above the device) is the
+                    # ceiling. Lower are the heads of doors and what stands about in a room
+PLATE_POINTS = 3    # points of ceiling over a square in one scan, for that scan to have seen a ceiling there,
+PLATE_SEEN = 3      # and so many such scans: floor. Fewer is the thin edge of what the lidar reaches
+STEM = 0.2          # m, a column of plan: points overhead with points lower in it (in the same scan) are a wall going up
+SPECK = 8           # squares of floor that touch (2 m2): fewer by themselves are not given out
 NEWS = 8            # squares of floor more in a tile, for it to be given out for that alone,
 NEWS_SCANS = 50     # or so many scans since the first of them
 
@@ -476,16 +486,54 @@ def strips(cells, x0, y0):
     return np.round(np.array(sorted(out)).reshape(-1, 5), 2)
 
 
+def squares(xy, side):
+    """The squares of plan, side m each, that the points xy lie in: which
+    (n, 2, counted from the map's origin), and a number for each that no
+    other square has."""
+    p = np.floor(np.asarray(xy) / side).astype(np.int64)
+    return p, (p[:, 0] << 32) + (p[:, 1] & 0xFFFFFFFF)
+
+
+def whole(cells, a, b, least=SPECK):
+    """The squares [a:b, a:b] of cells (bool, [i, j]) without those that are
+    fewer than `least` together: together are squares that touch, at a
+    side or at a corner, anywhere in cells."""
+    n, m = cells.shape
+    left = cells.tolist()
+    out = np.zeros((b - a, b - a), dtype=bool)
+    for i in range(a, b):
+        for j in range(a, b):
+            if not left[i][j]:
+                continue
+            left[i][j] = False
+            clump, at = [(i, j)], 0
+            while at < len(clump):
+                p, q = clump[at]
+                at += 1
+                for u in range(max(p - 1, 0), min(p + 2, n)):
+                    row = left[u]
+                    for v in range(max(q - 1, 0), min(q + 2, m)):
+                        if row[v]:
+                            row[v] = False
+                            clump.append((u, v))
+            if len(clump) >= least:
+                for p, q in clump:
+                    if a <= p < b and a <= q < b:
+                        out[p - a, q - a] = True
+    return out
+
+
 class Ground:
-    """The floor of a tile: which of its squares the lidar saw across."""
-    __slots__ = ("seen", "cells", "strips", "grown", "since")
+    """The floor of a tile: which of its squares have a ceiling over them."""
+    __slots__ = ("seen", "cells", "strips", "grown", "since", "held")
 
     def __init__(self):
-        self.seen = np.zeros(PLATES * PLATES, dtype=np.uint8)   # scans that saw across each, up to PLATE_SEEN
+        self.seen = np.zeros(PLATES * PLATES, dtype=np.uint8)   # scans that saw a ceiling over each, up to PLATE_SEEN
         self.cells = np.zeros(PLATES * PLATES, dtype=bool)      # floor
         self.strips = np.zeros((0, 5))                          # as given out (strips)
         self.grown = 0                                          # squares more since then,
         self.since = 0                                          # the first of them in this scan
+        self.held = False                                       # some of its squares were too few together to give out
 
 
 class Tile:
@@ -528,7 +576,7 @@ class Level:
         self.z = z               # the device's height in the map while on it, m
         self.z_first = z         # ... as it was first: what hangs is told by where it is, not by where the device is
         self.tiles = {}          # (tx, ty) → Tile
-        self.ground = {}         # (tx, ty) → Ground: the floor seen there, walls or none
+        self.ground = {}         # (tx, ty) → Ground: the floor there (under a ceiling), walls or none
         self.laid = set()        # tiles with more floor than was given out
         self.path = {}           # (tx, ty) → [(x1, y1, x2, y2)]: the steps of the device's path that begin or end there
         self.stale = set()       # tiles to fit again
@@ -590,6 +638,7 @@ class WallMap:
         self.bodies = min(STEPS, max(0, int((self.open - LOW) / BIN + 1e-6)))   # the steps of height a body is in,
         self.body = (1 << self.bodies) - 1                                       # a bit each
         self.tallest = int(round((TALLEST - OPEN) / HEAD_BIN))   # the steps below that
+        self.roof = ROOF - carried      # m above the device: the ceiling is no lower
         self.levels = []
         self.on = None           # the Level the device is on
         self.heights = []        # (t, z) of the last seconds
@@ -659,8 +708,6 @@ class WallMap:
         if math.hypot(x - ax, y - ay) < STRIDE:
             return
         self.trod = (x, y)
-        c = np.floor(np.array([x, y]) / PLATE).astype(np.int64)
-        self._floor(lv, c[0] + np.repeat((-1, 0, 1), 3), c[1] + np.tile((-1, 0, 1), 3), sure=True)   # it stood on something
         step = (ax, ay, x, y)
         for key in {(int(ax // TILE), int(ay // TILE)), (int(x // TILE), int(y // TILE))}:
             lv.path.setdefault(key, []).append(step)
@@ -713,31 +760,24 @@ class WallMap:
 
     # — the floor —
 
-    def _seen_floor(self, lv, o, ij, xy):
-        """The squares of floor this scan saw across: those its rays went
-        over (ij: the cells along them, _through), those its points lie in
-        (xy), and those about the device (o), where nothing is looked at."""
-        per = int(round(PLATE / CELL))
-        reach = int(self.far / PLATE) + 2
-        side = 2 * reach + 1
-        c = np.floor(np.asarray(o, dtype=np.float64) / PLATE).astype(np.int64)
-        hit = np.zeros(side * side, dtype=bool)
-        for p in (ij // per, np.floor(xy / PLATE).astype(np.int64)):
-            p = p - c + reach
-            ok = (p >= 0).all(axis=1) & (p < side).all(axis=1)
-            hit[p[ok, 0] * side + p[ok, 1]] = True
-        for a in (-1, 0, 1):
-            for b in (-1, 0, 1):
-                hit[(reach + a) * side + reach + b] = True
-        f = np.flatnonzero(hit)
-        self._floor(lv, f // side + c[0] - reach, f % side + c[1] - reach)
-
-    def _floor(self, lv, pi, pj, sure=False):
-        """The squares pi, pj (counted from the map's origin) were seen across
-        once more; or (sure) are floor: the device went over them."""
+    def _roofed(self, lv, xy, under):
+        """The points of a scan higher than a ceiling may be (xy), and those
+        lower (under). Those with none under them (in the same STEM of plan)
+        are ceiling: a square with PLATE_POINTS of them over it has a ceiling
+        in this scan, and with PLATE_SEEN such scans it is floor. What is
+        under a ceiling has a floor; where the ceiling is a few points,
+        there is none to draw."""
+        if len(under):
+            xy = xy[~np.isin(squares(xy, STEM)[1], squares(under, STEM)[1])]
+        p, key = squares(xy, PLATE)
+        key, first, count = np.unique(key, return_index=True, return_counts=True)
+        p = p[first[count >= PLATE_POINTS]]
+        if not len(p):
+            return
+        pi, pj = p[:, 0], p[:, 1]
         tx, ty = pi // PLATES, pj // PLATES
         loc = (pi - tx * PLATES) * PLATES + (pj - ty * PLATES)
-        tkey = (tx << 32) + ty
+        tkey = (tx << 32) + (ty & 0xFFFFFFFF)
         for k in np.unique(tkey):
             m = tkey == k
             key = (int(tx[m][0]), int(ty[m][0]))
@@ -746,14 +786,24 @@ class WallMap:
                 g = lv.ground[key] = Ground()
             sq = loc[m]
             sq = sq[g.seen[sq] < PLATE_SEEN]
-            g.seen[sq] = PLATE_SEEN if sure else g.seen[sq] + 1
+            g.seen[sq] += 1
             new = sq[g.seen[sq] == PLATE_SEEN]
             if len(new):
                 g.cells[new] = True
-                if not g.grown:
-                    g.since = self.scan
-                g.grown += len(new)
-                lv.laid.add(key)
+                self._more(lv, key, g, len(new))
+                # With more floor here, the few squares held back next door may be few no longer.
+                for a in (-1, 0, 1):
+                    for b in (-1, 0, 1):
+                        near = (key[0] + a, key[1] + b)
+                        h = lv.ground.get(near)
+                        if h is not None and h.held and h is not g:
+                            self._more(lv, near, h, 1)
+
+    def _more(self, lv, key, g, n):
+        if not g.grown:
+            g.since = self.scan
+        g.grown += n
+        lv.laid.add(key)
 
     def _lay(self, lv, key):
         """The floor of a tile as it is given out, brought up to what was seen
@@ -762,7 +812,16 @@ class WallMap:
         if g is None:
             return np.zeros((0, 5))
         if g.grown:
-            g.strips = strips(g.cells, key[0] * TILE, key[1] * TILE)
+            # With the tiles about it: a few squares at its edge may be the edge of many.
+            about = np.zeros((3 * PLATES, 3 * PLATES), dtype=bool)
+            for a in (-1, 0, 1):
+                for b in (-1, 0, 1):
+                    h = lv.ground.get((key[0] + a, key[1] + b))
+                    if h is not None:
+                        about[(a + 1) * PLATES:(a + 2) * PLATES, (b + 1) * PLATES:(b + 2) * PLATES] = h.cells.reshape(PLATES, PLATES)
+            cells = whole(about, PLATES, 2 * PLATES)
+            g.held = bool((g.cells.reshape(PLATES, PLATES) & ~cells).any())
+            g.strips = strips(cells, key[0] * TILE, key[1] * TILE)
             g.grown = 0
         lv.laid.discard(key)
         return g.strips
@@ -782,6 +841,9 @@ class WallMap:
         up = d[(r2 < TOP_NEAR ** 2) & (d[:, 2] >= TOP_FROM) & (d[:, 2] < TOP_TO), 2]
         if len(up):
             lv.tops += np.bincount(((up - TOP_FROM) / TOP_STEP).astype(np.int64), minlength=len(lv.tops))[:len(lv.tops)]
+        roof = (d[:, 2] >= self.roof) & (d[:, 2] < TOP_TO) & (r2 < self.far ** 2)
+        if roof.any():
+            self._roofed(lv, xyz[roof, :2], xyz[(d[:, 2] >= LOW) & (d[:, 2] < self.roof) & (r2 < self.far ** 2), :2])
         keep = (d[:, 2] >= LOW) & (d[:, 2] < HIGH) & (r2 >= NEAR ** 2) & (r2 < self.far ** 2)
         if not keep.any():
             return
@@ -973,14 +1035,12 @@ class WallMap:
         count = np.ceil((rng - BEYOND - NEAR) / CELL).astype(np.int64)
         ok = count > 0
         if not ok.any():
-            self._seen_floor(lv, o, np.zeros((0, 2), dtype=np.int64), xy)
             return
         v, rng, dz, count = v[ok], rng[ok], dz[ok], count[ok]
         u = v / rng[:, None]
         ray = np.repeat(np.arange(len(count)), count)
         along = NEAR + (np.arange(len(ray)) - np.repeat(np.cumsum(count) - count, count) + 0.5) * CELL
         ij = np.floor((o + u[ray] * along[:, None]) / CELL).astype(np.int64)
-        self._seen_floor(lv, o, ij, xy)
         high = dz[ray] * along / rng[ray]                 # the ray there, above the device
         step = np.clip(((high - LOW) / BIN).astype(np.int64), 0, STEPS - 1)
         tij = ij // TILE_CELLS
@@ -1203,7 +1263,7 @@ class WallMap:
         device first and no more than `most` a call: [(level id, tx, ty, segs,
         doorways, floor)]. Then, of the tiles that only have more floor than
         was given out (NEWS squares of it, or for NEWS_SCANS scans), those
-        with the most.
+        with the most, if what is given out of it is not what it was.
         within: seconds after which no further tile is begun (the rest wait
         for the next call): scans are not taken in meanwhile."""
         began = time.monotonic()
@@ -1230,9 +1290,12 @@ class WallMap:
         for lv, key in more:
             if len(out) >= most or (out and within is not None and time.monotonic() - began > within):
                 break
-            tile = lv.tiles.get(key)
+            tile, had = lv.tiles.get(key), lv.ground[key].strips
+            laid = self._lay(lv, key)
+            if laid.shape == had.shape and (laid == had).all():
+                continue                      # squares too few together to be given out: nothing new to say
             out.append((lv.id, key[0], key[1], tile.walls if tile else np.zeros((0, 4)),
-                        tile.doors if tile else np.zeros((0, 5)), self._lay(lv, key)))
+                        tile.doors if tile else np.zeros((0, 5)), laid))
         return out
 
     def everything(self):

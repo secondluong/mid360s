@@ -24,7 +24,10 @@
  * A doorway that lies across two tiles comes as two pieces, end to end; no
  * post is stood where they meet.
  *
- * A tile may also say its floor ("g"); that is not drawn.
+ * A tile's floor ("g": strips of x1, y1, x2, y2 along the middle and the
+ * width across) is what has a ceiling over it, as far as that was seen:
+ * a plate at the floor's height under the walls, a little see-through, so
+ * that the storey below still shows under it.
  */
 (function (global) {
   const THICK = 0.12;                 // m, a slab's thickness
@@ -34,6 +37,7 @@
   const POST = 0.09;                  // m, how wide a frame's posts are and how high its beam
   const SILL = 0.04;                  // m, how high the sill lies
   const JOIN = 0.12;                  // m, two doorways whose ends are this near are one
+  const PLATE = [0.62, 0.69, 0.78];   // the floor plate's colour
 
   function WallLayer(THREE, scene, opts) {
     opts = opts || {};
@@ -47,10 +51,20 @@
       opacity: opts.opacity != null ? opts.opacity : 0.92,
       side: THREE.DoubleSide,
     });
+    // The plate is drawn before the walls and writes no depth: what stands
+    // on it and what lies under it are both seen through it.
+    this.plateMaterial = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: opts.plateOpacity != null ? opts.plateOpacity : 0.55,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
     this.color = opts.color || [1, 1, 1];
     this.frame = opts.frame || FRAME;
+    this.plate = opts.plate || PLATE;
     this.floors = new Map();   // id → {z, z0, z1}
-    this.tiles = new Map();    // "f/x/y" → {f, segs, doors, mesh}
+    this.tiles = new Map();    // "f/x/y" → {f, segs, doors, ground, mesh, floor}
     this.band = null;
   }
 
@@ -66,10 +80,11 @@
     let doors = false;
     for (const t of msg.tiles || []) {
       const key = t.f + "/" + t.x + "/" + t.y;
-      const tile = this.tiles.get(key) || { f: t.f, segs: [], doors: [], mesh: null };
+      const tile = this.tiles.get(key) || { f: t.f, segs: [], doors: [], ground: [], mesh: null, floor: null };
       doors = doors || tile.doors.length > 0 || (t.d || []).length > 0;
       tile.segs = t.s || [];
       tile.doors = t.d || [];
+      tile.ground = t.g || [];
       this.tiles.set(key, tile);
       said.add(tile);
     }
@@ -109,19 +124,37 @@
     return n;
   };
 
+  // Square metres of floor plate.
+  WallLayer.prototype.floorArea = function () {
+    let a = 0;
+    for (const tile of this.tiles.values()) {
+      for (const g of tile.ground) a += Math.hypot(g[2] - g[0], g[3] - g[1]) * g[4];
+    }
+    return a;
+  };
+
+  // Whether the floor plates are drawn (they are, unless switched off).
+  WallLayer.prototype.setFloorVisible = function (on) {
+    this.noFloor = !on;
+    this._show();
+  };
+
   WallLayer.prototype._show = function () {
     for (const tile of this.tiles.values()) {
       const fl = this.floors.get(tile.f);
       const on = !this.band || !fl || (fl.z >= this.band[0] && fl.z <= this.band[1]);
       if (tile.mesh) tile.mesh.visible = on;
+      if (tile.floor) tile.floor.visible = on && !this.noFloor;
     }
   };
 
   WallLayer.prototype._drop = function (tile) {
-    if (!tile.mesh) return;
-    this.group.remove(tile.mesh);
-    tile.mesh.geometry.dispose();
-    tile.mesh = null;
+    for (const k of ["mesh", "floor"]) {
+      if (!tile[k]) continue;
+      this.group.remove(tile[k]);
+      tile[k].geometry.dispose();
+      tile[k] = null;
+    }
   };
 
   // Whether the doorway d goes on past its end (0 or 1) in another piece.
@@ -142,6 +175,7 @@
     this._drop(tile);
     const fl = this.floors.get(tile.f);
     if (!fl) return;
+    this._plate(tile, fl);
     if (!(tile.segs.length || tile.doors.length)) return;
     const z1 = fl.z1, h = THICK / 2;
     const pos = [], col = [];
@@ -199,7 +233,33 @@
     geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
     geo.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
     tile.mesh = new THREE.Mesh(geo, this.material);
+    tile.mesh.renderOrder = 1;
     this.group.add(tile.mesh);
+  };
+
+  // The tile's floor: each strip a flat piece at the height the walls stand on.
+  WallLayer.prototype._plate = function (tile, fl) {
+    const THREE = this.THREE;
+    const pos = [], col = [], c = this.plate, z = fl.z0;
+    for (const g of tile.ground || []) {
+      const dx = g[2] - g[0], dy = g[3] - g[1];
+      const len = Math.hypot(dx, dy), half = g[4] / 2;
+      if (!(len > 1e-3) || !(half > 1e-3)) continue;
+      const nx = (-dy / len) * half, ny = (dx / len) * half;
+      const a = [g[0] - nx, g[1] - ny], b = [g[2] - nx, g[3] - ny];
+      const d = [g[2] + nx, g[3] + ny], e = [g[0] + nx, g[1] + ny];
+      for (const p of [a, b, d, a, d, e]) {
+        pos.push(p[0], p[1], z);
+        col.push(c[0], c[1], c[2]);
+      }
+    }
+    if (!pos.length) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+    tile.floor = new THREE.Mesh(geo, this.plateMaterial);
+    tile.floor.renderOrder = 0;
+    this.group.add(tile.floor);
   };
 
   global.WallLayer = WallLayer;

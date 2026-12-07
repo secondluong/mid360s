@@ -34,6 +34,12 @@ def room(rng, x0, y0, x1, y1, door=None, per_m=150, z=0.0):
     return pts
 
 
+def ceiling(rng, x0, y0, x1, y1, per_m2=60, z=1.4):
+    """The ceiling over x0..x1, y0..y1 as one scan of points, z above the device (at height 0)."""
+    n = int(per_m2 * (x1 - x0) * (y1 - y0))
+    return np.c_[rng.uniform(x0, x1, n), rng.uniform(y0, y1, n), z + rng.normal(0, 0.01, n)]
+
+
 def scans(wm, make, device=(1.0, 1.0, 0.0), n=10, t0=0.0):
     """Stand at device for n scans (after the height has held long enough)."""
     for i in range(int(walls.STEADY_S * 10) + 2):
@@ -757,17 +763,22 @@ class Floor(unittest.TestCase):
         cells[6, 6] = False
         self.assertEqual(len(walls.strips(cells, 0, 0)), 1)
 
-    def test_a_room_s_floor_is_where_the_lidar_saw_across_it(self):
+    def test_a_room_s_floor_is_where_its_ceiling_is_seen(self):
         rng = np.random.default_rng(51)
         wm = WallMap()
-        scans(wm, lambda: room(rng, -2, -1.5, 4, 2.5), device=(1.0, 0.5, 0.0), n=12)
+
+        def scan():
+            # The room and its ceiling; and through the door, far off, a point or two of another ceiling.
+            return np.concatenate([room(rng, -2, -1.5, 4, 2.5), ceiling(rng, -2, -1.5, 4, 2.5),
+                                   ceiling(rng, 6, -1.5, 12, 2.5, per_m2=2)])
+
+        scans(wm, scan, device=(1.0, 0.5, 0.0), n=12)
         all_of(wm)
         ground = floor_of(wm)
         covered, twice = squares(ground)
         self.assertFalse(twice)
         inside = {(x, y) for x in np.arange(-2.0, 4.0, 0.5) for y in np.arange(-1.5, 2.5, 0.5)}
-        self.assertEqual(inside - covered, set())                              # all of the room,
-        self.assertTrue(all(-2.5 <= x < 4.5 and -2.0 <= y < 3.0 for x, y in covered), covered - inside)   # and no further than its walls
+        self.assertEqual(covered, inside)                                      # the room, and no more
         # It is said with the tile, and kept by whoever keeps the walls.
         m = walls.message("map-1-1", 3.0, wm.floors(), wm.everything())
         self.assertEqual(sum(len(t.get("g", [])) for t in m["tiles"]), len(ground))
@@ -775,39 +786,59 @@ class Floor(unittest.TestCase):
         book.hear(m)
         self.assertAlmostEqual(sum(area(t["g"]) for page in book.pages() for t in page), area(ground))
 
+    def test_no_ceiling_no_floor(self):
+        rng = np.random.default_rng(54)
+        wm = WallMap()
+        # Walls and nothing over them (a yard), walked across; and what is lower than a ceiling is (a table, a door's head).
+        t = scans(wm, lambda: np.concatenate([room(rng, -2, -1.5, 4, 2.5), ceiling(rng, -2, -1.5, 4, 2.5, z=0.6)]),
+                  device=(1.0, 0.5, 0.0), n=12)
+        walked(wm, lambda: room(rng, -2, -1.5, 4, 2.5), (1.0, 0.5), (3.0, 0.5), t)
+        wm.scan += walls.NEWS_SCANS
+        self.assertGreater(length(all_of(wm)), 15.0)
+        self.assertEqual(len(floor_of(wm)), 0)
+
+    def test_a_few_squares_by_themselves_are_no_floor(self):
+        rng = np.random.default_rng(55)
+        wm = WallMap()
+        # A ceiling well seen, but 1 m by 1.5 of it (a lamp, a sign), and nothing near.
+        t = scans(wm, lambda: ceiling(rng, 5.0, 1.0, 6.0, 2.5), device=(0.0, 0.0, 0.0), n=6)
+        wm.scan += walls.NEWS_SCANS
+        self.assertEqual(wm.take(most=50), [])                                 # and nothing is said of the tile
+        self.assertEqual(len(floor_of(wm)), 0)
+        # More of it next to that, in the tile next door: the squares are no longer few, in either tile.
+        for i in range(6):
+            wm.add(t + 0.1 * i, (0.0, 0.0, 0.0), ceiling(rng, 6.0, 1.0, 10.0, 2.5))
+        wm.scan += walls.NEWS_SCANS
+        self.assertEqual(sorted((x, y) for _, x, y, *_ in wm.take(most=50)), [(0, 0), (1, 0)])
+        covered, _ = squares(floor_of(wm))
+        self.assertEqual(covered, {(x, y) for x in np.arange(5.0, 10.0, 0.5) for y in np.arange(1.0, 2.5, 0.5)})
+
     def test_more_floor_is_given_out_by_itself(self):
         rng = np.random.default_rng(52)
         wm = WallMap()
-        t = scans(wm, lambda: wall(rng, (-3, 3.03), (3, 3.03), 1500), device=(0.0, 0.0, 0.0), n=12)
+        scan = lambda y0: np.concatenate([wall(rng, (-3, 3.03), (3, 3.03), 1500), ceiling(rng, -3, y0, 3, 3)])
+        t = scans(wm, lambda: scan(0.0), device=(0.0, 0.0, 0.0), n=12)
         all_of(wm)
         before = area(floor_of(wm))
-        self.assertGreater(before, 5.0)
-        for i in range(12):                                    # the same wall from further back: more floor before it
-            wm.add(t + 0.1 * i, (0.0, -3.0, 0.0), wall(rng, (-3, 3.03), (3, 3.03), 1500))
+        self.assertAlmostEqual(before, 18.0, delta=0.01)
+        for i in range(12):                                    # the same wall from further back: more ceiling before it
+            wm.add(t + 0.1 * i, (0.0, -3.0, 0.0), scan(-3.0))
         got = wm.take(most=50)
         self.assertTrue(got)
-        self.assertGreater(area(floor_of(wm)), before + 5.0)
+        self.assertAlmostEqual(area(floor_of(wm)), 36.0, delta=0.01)
         self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)             # the wall as it was
         self.assertEqual(wm.take(most=50), [])
         # A square or two more is no news until it has been a while.
         wm.add(t + 2.0, (0.0, -3.0, 0.0), np.zeros((0, 3)))
         lv = wm.levels[0]
         g = lv.ground[(0, 0)]
-        g.cells[-1], g.grown, g.since = True, 1, wm.scan
+        at = 6 * walls.PLATES + 6                               # the square at (3, 3), by the floor's corner
+        self.assertFalse(g.cells[at])
+        g.cells[at], g.grown, g.since = True, 1, wm.scan
         lv.laid.add((0, 0))
         self.assertEqual(wm.take(), [])
         wm.scan += walls.NEWS_SCANS
         self.assertEqual([(f, x, y) for f, x, y, *_ in wm.take()], [(0, 0, 0)])
-
-    def test_the_floor_goes_where_the_device_went(self):
-        rng = np.random.default_rng(53)
-        wm = WallMap()
-        t = scans(wm, lambda: wall(rng, (-3, 3.03), (3, 3.03), 600), device=(0.0, 0.0, 0.0), n=4)
-        t = walked(wm, lambda: np.zeros((0, 3)), (0.0, 0.0), (0.0, -6.0), t)     # nothing in sight
-        wm.scan += walls.NEWS_SCANS
-        all_of(wm)
-        covered, _ = squares(floor_of(wm))
-        self.assertTrue({(0.0, y) for y in np.arange(-6.0, 0.0, 0.5)} <= covered)
 
 
 class Book(unittest.TestCase):
