@@ -1827,8 +1827,10 @@ class MapFrame:
             along the plumb line, all the way    −0.7 m   −0.8 m
             one lean fitted to all 90 s          −1.2 m   −1.1 m
 
-        What the ground really does there is not known; the last two rows are
-        the best there is, and they are 0.5 m apart. One reading of 8 s on a
+        The ground there looks level, the wearer says: no steps, no ramp. A
+        fall of 1 in 100, which is what the last two rows come to, is not
+        seen on foot, so that does not tell 0 m from −1 m; what was levelled
+        once is the furthest out by either. One reading of 8 s on a
         walker is good to 0.4° or so, which is 0.5 m at that distance, and
         what was read went on changing by 1.2° on the way, the same in both
         maps: levelled by the first of it, both came out lowest of all. (An
