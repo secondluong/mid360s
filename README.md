@@ -75,6 +75,33 @@ docker compose build
 docker compose up -d
 ```
 
+### 配置在哪里；把代码更新到另一台机子
+
+配置分两份，容器启动时先读 `.env`、再读 `config/common.env`，同一项两边都有时以后者为准：
+
+- `config/common.env`（**在 git 里，随代码更新，所有设备一样**）：功能开关和参数 —— 电梯识别 `ELEVATOR_GUARD`、
+  实墙 / 地板 / 门窗 `WALL_*`、`WALLS_TO_MYVIEW`、点云密度、启动等待时间等。里面的值就是开发机在用的值。
+- `.env`（**不在 git 里，每台机子自己的**）：雷达 IP、网口、MyView 地址 / 设备 ID / token、构建镜像源。模板是 `.env.example`。
+  功能项写在这里不起作用（以前 `.env` 里留着的 `ELEVATOR_GUARD=false` 之类不用删，已经被盖掉）。
+- 网页“设置”里填的（MyView 地址、设备 ID、点云清晰度、测试数据记录）存在 `data/settings/`，也是每台机子自己的，不随代码走。
+
+另一台机子更新代码：
+
+```bash
+git pull
+docker compose up -d      # 不是 docker restart：环境变量只在重建容器时读一次；重启整机也可以（开机服务跑的就是这一句）
+docker logs myview-lidar-bridge-ros 2>&1 | grep "settings:"
+# 应该看到：[entrypoint] settings: ELEVATOR_GUARD=true MAP_KEEP_ON_RESTART=true LIO_SEED_GRAVITY=true WALL_MAP=true WALLS_TO_MYVIEW=true
+```
+
+启动日志里如果有 `WARN: the Point-LIO in this image is older than scripts/patch-point-lio.py`，说明那台的镜像是旧的
+（Point-LIO 的 C++ 补丁是构建镜像时打进去的，`git pull` 更新不到），要再跑一次 `docker compose build && docker compose up -d`。
+
+分成两份之前，代码拉到另一台机子上电梯、实墙、地板可能都不起作用，仓库里看不出来的东西有三样：`.env` 不在 git 里，
+而 `.env.example` 和代码的默认值是 `ELEVATOR_GUARD=false`、`WALLS_TO_MYVIEW=false`（开发机的 `.env` 里是 `true`）；
+改了 `.env` 只 `docker restart` 不生效；Point-LIO 的补丁在镜像里，镜像不重建就还是旧的。
+实墙和地板在 MyView 上显示还要求 MyView 服务器是接好 walls 的版本（mysystem 最新）。
+
 成功日志示例：
 
 ```
@@ -104,7 +131,7 @@ http://<T6的WiFi IP>:8080
 
 页面图层里的「实墙」：设备把看到的墙算成直线段（`scripts/walls.py`、`wall_map.py`，话题 `/pointlio/walls`），
 页面画成从地面到天花板的实心板（`local_viewer/static/walls.js`），大场景里比点云好认。走在前面的人起初也会
-被画成一小段，人走开、激光看穿过去之后撤掉。`.env`：`WALL_MAP`（总开关）、`WALLS_TO_MYVIEW`（发给 MyView，
+被画成一小段，人走开、激光看穿过去之后撤掉。`config/common.env`：`WALL_MAP`（总开关）、`WALLS_TO_MYVIEW`（发给 MyView，
 默认关）、`WALL_DEVICE_HEIGHT_M`（佩戴高度）、`WALL_CEILING`（头顶看得到天花板的地方，够不到天花板的
 柜子、货架不算墙；默认开）、`WALL_DOORWAYS`（门画成门框：看得到门楣的门，门洞上方照样是墙，
 和“没扫到的缺口”分得开；默认开）。一面墙只画一段：墙的两个面、靠墙的东西是挨着的两排格子，并排的两段只留长的那段。给 MyView 的消息格式、画法和联调步骤见
@@ -148,7 +175,7 @@ http://<T6的WiFi IP>:8080
 平时什么都不录。要录一趟测试数据：网页 `:8080` 点“设置”，勾上 **测试数据记录**——几秒内开始录，不用点“保存”，
 也不用重启；去掉勾就停。录的是原始激光 + IMU（rosbag，`data/bags`，约 180 MB/分钟，只留最近 `LIDAR_BAG_MINUTES` 分钟）
 和电梯识别记录（`data/elevator-log`），给 `scripts/replay-walk.sh` / `replay_ride.py` 重放用。勾选状态存在
-`data/settings/record-test` 里，重启、断电后还在；这个文件不存在时（从没在网页上动过）按 `.env` 的 `RECORD_TEST`。
+`data/settings/record-test` 里，重启、断电后还在；这个文件不存在时（从没在网页上动过）按 `config/common.env` 的 `RECORD_TEST`。
 勾选框下面写着是不是正在录、已经录了多少、磁盘还剩多少。
 
 **清除测试数据** 按钮删掉 `data/bags` 里的录包和 `data/elevator-log` 里的记录（先问一句）；正在写的那一分钟不删，

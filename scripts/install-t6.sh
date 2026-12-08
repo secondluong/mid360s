@@ -90,9 +90,7 @@ set_env() {
 
 set_env LIDAR_IP "${LIDAR_IP}"
 set_env PC_IP "${PC_IP}"
-set_env LOCAL_VIEWER true
 set_env MYVIEW_RELAY false
-set_env MYVIEW_WAIT false
 if [ "${MIRROR}" = "true" ]; then
   set_env LIVOX_SDK2_REPO "https://kkgithub.com/Livox-SDK/Livox-SDK2.git"
   set_env LIVOX_ROS_DRIVER2_REPO "https://kkgithub.com/Livox-SDK/livox_ros_driver2.git"

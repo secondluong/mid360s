@@ -41,8 +41,13 @@ services:
       - ./data/bags:/var/lib/myview-relay/bags
       - ./data/gift:/opt/myview-relay/data/gift:ro
       - ./data/fireman:/opt/myview-relay/data/fireman:ro
+    # .env: this board's own (lidar IP, interfaces, MyView address / ID / token),
+    # not in git. config/common.env: what the stack does (lift rides, walls,
+    # timings), in git and the same on every board. The later file wins, so a
+    # setting left over in a board's .env cannot differ from the code it runs.
     env_file:
       - .env
+      - config/common.env
     environment:
       ROS_DISTRO: noetic
     logging:

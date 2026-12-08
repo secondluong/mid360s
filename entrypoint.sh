@@ -49,7 +49,7 @@ AUX_CPUS="${AUX_CPUS:-0-3}"
 # RideLog), for scripts/replay-walk.sh and replay_ride.py. They are recorded
 # while the :8080 settings page's "测试数据记录" is ticked: it writes 1 or 0 to
 # RECORD_TEST_FLAG, and both follow that within seconds, nothing restarted.
-# Until the box has been touched, RECORD_TEST of .env says whether.
+# Until the box has been touched, RECORD_TEST of config/common.env says whether.
 export RECORD_TEST="${RECORD_TEST:-false}"
 export LIDAR_BAG_DIR="${LIDAR_BAG_DIR:-/var/lib/myview-relay/bags}"
 export RECORD_TEST_LOG_DIR="${ELEVATOR_LOG_DIR:-/var/lib/myview-relay/elevator-log}"
@@ -93,6 +93,10 @@ fi
 if [ "${LIO_SEED_GRAVITY}" = "true" ]; then
   export LIO_IMU_IN="${LIO_IMU_IN:-/pointlio/imu}"
 fi
+# What this container was started with: config/common.env comes with the code,
+# and a board whose lifts or walls do nothing mostly has these otherwise.
+echo "[entrypoint] settings: ELEVATOR_GUARD=${ELEVATOR_GUARD} MAP_KEEP_ON_RESTART=${MAP_KEEP_ON_RESTART}" \
+  "LIO_SEED_GRAVITY=${LIO_SEED_GRAVITY} WALL_MAP=${WALL_MAP:-true} WALLS_TO_MYVIEW=${WALLS_TO_MYVIEW:-false}"
 
 LIDAR_WAIT_TIMEOUT_S="${LIDAR_WAIT_TIMEOUT_S:-0}"
 LAN_WAIT_TIMEOUT_S="${LAN_WAIT_TIMEOUT_S:-30}"
@@ -766,6 +770,20 @@ ensure_driver_patched() {
     || echo "[entrypoint] WARN: livox driver patch/build failed — stamps follow the wall clock"
 }
 
+# Point-LIO is patched when the image is built (scripts/patch-point-lio.py).
+# Code pulled onto a board whose image is older runs the unpatched one, and
+# nothing else says so.
+warn_if_image_is_old() {
+  local src="${CATKIN_WS:-/opt/catkin_ws}/src/point_lio"
+  [ -d "${src}/src" ] || return 0
+  if ! grep -q "buffers(mtx_buffer)" "${src}/src/li_initialization.cpp" 2>/dev/null \
+     || ! grep -rq "carried_acc" "${src}/src" "${src}/include" 2>/dev/null; then
+    echo "[entrypoint] WARN: the Point-LIO in this image is older than scripts/patch-point-lio.py —" \
+      "rebuild it: docker compose build && docker compose up -d"
+  fi
+  return 0
+}
+
 signal_recalibrate() {
   if rostopic list >/dev/null 2>&1; then
     rostopic pub -1 /myview_relay/recalibrate std_msgs/Bool "data: true" >/dev/null 2>&1 || true
@@ -894,6 +912,7 @@ wait_for_lidar
 wait_for_lidar_route
 apply_routes true
 ensure_driver_patched
+warn_if_image_is_old
 echo "[entrypoint] starting roslaunch ${LAUNCH_FILE}"
 roslaunch --screen "${LAUNCH_FILE}" &
 LAUNCH_PID=$!
