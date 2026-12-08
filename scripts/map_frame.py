@@ -13,7 +13,9 @@ height comes from the accelerometer. The new instance's frame is then laid on th
 downstream it is still one map, with the floors stacked at their real heights.
 The heading across the ride is the gyro's, from the last pose before the car to
 a few seconds after it (_orientation_for_ride, _leave_car): inside the car and
-in its doorway Point-LIO's own was off by several degrees.
+in its doorway Point-LIO's own was off by several degrees. What the gyro itself
+runs off meanwhile is seen by the car's walls in the lidar's own scans, and
+taken out (CarWalls).
 Which way is up comes from the accelerometer (Plumb): the new frame is tilted,
 about where it was tied, until gravity is straight down in it (_level). With
 MAP_KEEP_LEVEL=true the frame is also tilted on as Point-LIO's own map leans
@@ -21,6 +23,8 @@ MAP_KEEP_LEVEL=true the frame is also tilted on as Point-LIO's own map leans
 asked for.
 When the lift stops at a floor that was mapped before, the new instance's frame
 is then fitted to that map by the walls and the ceiling (Floor, _back_on_floor).
+So it is when such a floor is walked back to, by the stairs, with a Point-LIO
+that has not drawn on it yet (_drawn_before).
 Which floor that is goes by the height, and between two rides the height is
 Point-LIO's, which drifts: a ride that begins where an earlier one ended is
 counted from the height that one ended at (_landing).
@@ -51,6 +55,7 @@ import collections
 import glob
 import math
 import os
+import struct
 import subprocess
 import threading
 import time
@@ -68,6 +73,7 @@ RAW_CLOUD = os.environ.get("LIO_CLOUD_OUT", "/pointlio/raw/cloud_registered")
 OUT_ODOM = os.environ.get("RELAY_ODOM_TOPIC", "/pointlio/odom")
 OUT_CLOUD = os.environ.get("RELAY_CLOUD_TOPIC", "/pointlio/cloud_registered")
 IMU_TOPIC = os.environ.get("RELAY_IMU_TOPIC", "/livox/imu")
+SCAN_TOPIC = os.environ.get("DRIVER_CLOUD_TOPIC", "/livox/lidar")   # the lidar's own scans (CarWalls)
 LIO_NODE = os.environ.get("LIO_NODE", "/laserMapping")
 ACT = os.environ.get("ELEVATOR_GUARD", "watch") == "true"
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
@@ -142,6 +148,13 @@ ARRIVE_M = 2.5         # a lift's stop this close to it may be at that floor too
                        # less than a storey, and the height walked out of doors has come back 1.8 m out
 LANDING_NEAR_M = 5.0   # a ride beginning or ending this near, in plan, where one did before,
 LANDING_SAME_M = 1.5   # and this near in height, is at that landing again (_landing)
+WALKED_SEEN = 100      # a floor walked back to is fitted to if it was drawn in this many scans (20 s): not a
+                       # landing of the stairs
+WALKED_TRIES = 8       # times over, REFIT_CLOUDS scans each: the way back to what was drawn may be through
+                       # what was not
+WALKED_FIT = 0.8       # and by this share of the walls, not FLOOR_FIT: nothing says the device is there, as a
+                       # lift's stop does, and on the last stairs up to a floor its walls fitted 2.5 m and
+                       # 3.5 m off, at 63–78%; where they were, 86–100%
 FLOOR_CLOUDS = 40      # scans the fit is made with: the last ones, once Point-LIO has settled
 REFIT_CLOUDS = 100     # scans after that for the second, finer fit (10 s of walking)
 REFIT_SHIFT_M = 2.5    # the first fit can leave 4° of turn, and that is 1.5 m after 10 s of walking
@@ -253,6 +266,161 @@ class Gyro:
     def forget(self):
         """Point-LIO restarted: its next orientation is in another frame."""
         self.ref = None
+
+
+LIVOX_POINT = np.dtype([("dt", "<u4"), ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
+                        ("r", "u1"), ("tag", "u1"), ("line", "u1")])
+
+
+def livox_xyz(buff):
+    """A livox CustomMsg as it came off the wire: (stamp, its points' x, y, z
+    as an (n, 3) float32 array, the lidar's own frame). Taken apart here:
+    rospy makes an object of every point, 20000 of them ten times a second."""
+    sec, nsec, name = struct.unpack_from("<III", buff, 4)
+    at = 16 + name + 16   # header; then timebase, point_num, lidar_id, rsvd[3]
+    (count,) = struct.unpack_from("<I", buff, at)
+    pts = np.frombuffer(buff, dtype=LIVOX_POINT, count=count, offset=at + 4)
+    return sec + nsec * 1e-9, np.stack([pts["x"], pts["y"], pts["z"]], axis=1)
+
+
+class CarWalls:
+    """How fast the heading carried by the gyro runs off, by the walls of a
+    lift car.
+
+    Through a ride the heading is the gyro's (_orientation_for_ride,
+    _leave_car), less the bias learnt against Point-LIO before the car. That
+    bias is good to 0.1 °/s: learnt while walking it swings by as much, and
+    the gyro's own wanders (at rest 2.65 °/s about one axis, 1.99 six minutes
+    later). A ride is 40–50 s from the last pose outside the car to the
+    eighth second out of it: on a recorded walk the three rides turned the
+    map -1.0°, +1.8° and +1.8°, and the floor walked back to by the stairs
+    was drawn a second time 2° round.
+
+    A lift car does not turn, and it is a box. So in a frame that the gyro
+    alone turns, its walls stay where they are, and as much as they are seen
+    to turn there the gyro has run off. Which way they run is where the
+    points, laid flat, bunch most along two axes at right angles (bunched),
+    so it is known to a quarter turn, which is enough: it is followed from
+    one scan to the next. Only in a small place (CAR_MAX_M, as everywhere),
+    and only by what is within that of the lidar and near its own height.
+
+    On that walk the walls turned -1.3° in the gyro's frame through the first
+    ride and +4.2° through the other two (one stay in the car, the wearer
+    out of it for 4 s at the stop between), which is what the map was then
+    found turned by. Not at one rate: 1° of the first while the wearer
+    walked in and turned round, nothing for 20 s standing, and in the second
+    stay nothing for 20 s and then 0.15 °/s, held another way. A bias learnt
+    at a walk is not the bias of the gyro held still at another tilt, so no
+    better bias is made of it for the seconds either side; what the walls
+    say is taken as it is, for as long as they are seen (turned).
+    """
+
+    BIN = 0.03         # m, the histograms' cells
+    BAND_M = 0.8       # points this far above and below the lidar
+    NEAR_M = 0.3       # and further than this from it: nearer is the wearer
+    MOST = 4000        # points looked at, of a scan
+    LEAST = 800        # fewer in the band: nothing said
+    SHARP = 2.0        # the walls bunch this many times better along their own axes than 45° from them
+    KEEP_S = 300.0
+    GAP_S = 4.0        # after this long unseen they are looked for all round again
+    MIN_S = 5.0        # they must have been watched this long,
+    MIN_N = 30         # in this many scans, for what they say to be gone by,
+    END_S = 2.0        # and the first and the last so long of it are what is compared
+    MAX_RATE = math.radians(0.3)  # the gyro running off faster than this (per second),
+    MAX_STEP = math.radians(1.0)  # and this much more, is not believed of it
+
+    def __init__(self, far=CAR_MAX_M):
+        self.far = far
+        self.up = None       # the accelerometer over the last second or so: which way is up in the lidar
+        self.ref = None      # the gyro's own axis the walls' direction is counted from
+        self.rows = collections.deque()   # (t, which way the walls run, rad)
+
+    def add_imu(self, ax, ay, az):
+        if self.up is None:
+            self.up = [ax, ay, az]
+        else:
+            u = self.up
+            u[0] += 0.005 * (ax - u[0])
+            u[1] += 0.005 * (ay - u[1])
+            u[2] += 0.005 * (az - u[2])
+
+    def bunched(self, xy, angles):
+        """How well the points xy (n, 2) bunch along axes turned by each of angles."""
+        c, s = np.cos(angles), np.sin(angles)
+        x, y = xy[:, :1], xy[:, 1:]
+        w = np.concatenate([x * c + y * s, y * c - x * s], axis=1)   # (n, 2k)
+        span = int(2 * self.far / self.BIN) + 4
+        idx = np.floor(w / self.BIN).astype(np.int64) + span // 2 + np.arange(w.shape[1]) * span
+        h = np.bincount(idx.ravel(), minlength=w.shape[1] * span).reshape(w.shape[1], span).astype(np.float64)
+        h = h[:, 1:] + h[:, :-1]   # a wall on the edge between two cells is in both
+        score = (h * h).sum(axis=1)
+        return score[:len(angles)] + score[len(angles):]
+
+    def add_scan(self, t, xyz, gyro_q):
+        """A scan of the lidar (n, 3), its own frame, and the gyro's
+        orientation at its time. Returns how far it reaches sideways (as
+        scan_reach), or None."""
+        if self.up is None or not len(xyz):
+            return None
+        u = np.asarray(self.up)
+        R = np.asarray(q_matrix(gyro_q))
+        up = R @ (u / np.linalg.norm(u))      # in the gyro's frame
+        if self.ref is None or abs(self.ref @ up) > 0.8:
+            self.ref = np.eye(3)[int(np.argmin(np.abs(up)))]
+            self.rows.clear()
+        e1 = self.ref - (self.ref @ up) * up
+        e1 /= np.linalg.norm(e1)
+        p = xyz.astype(np.float64) @ (np.stack([e1, np.cross(up, e1), up]) @ R).T   # level, turned by the gyro alone
+        r = np.hypot(p[:, 0], p[:, 1])
+        seen = r > self.NEAR_M
+        if seen.sum() < self.LEAST:
+            return None
+        reach = float(np.percentile(r[seen], 80))
+        while self.rows and self.rows[0][0] < t - self.KEEP_S:
+            self.rows.popleft()
+        if reach > self.far:
+            return reach
+        xy = p[seen & (r < self.far) & (np.abs(p[:, 2]) < self.BAND_M), :2]
+        xy = xy[::max(1, len(xy) // self.MOST)]
+        if len(xy) < self.LEAST:
+            return reach
+        last = self.rows[-1] if self.rows else None
+        near = last is not None and t - last[0] < self.GAP_S
+        if near:
+            cand = last[1] + np.radians(np.arange(-2.0, 2.01, 0.25))
+        else:
+            cand = np.radians(np.arange(0.0, 90.0, 1.0))
+        s = self.bunched(xy, cand)
+        i = int(s.argmax())
+        if near and i in (0, len(cand) - 1):
+            return reach      # not where they were: left for now, looked for all round after GAP_S
+        fine = cand[i] + np.radians(np.arange(-0.5 if not near else -0.2, 0.51 if not near else 0.21, 0.05))
+        f = self.bunched(xy, fine)
+        th = float(fine[int(f.argmax())])
+        if f.max() < self.SHARP * self.bunched(xy, np.array([th + math.pi / 4]))[0]:
+            return reach      # no box
+        if last is not None:
+            th += round((last[1] - th) / (math.pi / 2)) * (math.pi / 2)   # the quarter turn nearest where they were
+        self.rows.append((t, th))
+        return reach
+
+    def turned(self, t0, t1):
+        """How far the walls turned in the gyro's frame between t0 and t1,
+        rad: by that much the heading the gyro carried over that time has run
+        ahead. None if they were not watched long enough to say.
+
+        From the first two seconds they were seen to the last two (the
+        median of each: one scan is good to 0.5°, and the Mid-360's pattern
+        makes every other one read alike). Not a rate fitted through all of
+        it: it is not one rate. See the class."""
+        rows = [r for r in self.rows if t0 <= r[0] <= t1]
+        if len(rows) < self.MIN_N or rows[-1][0] - rows[0][0] < self.MIN_S:
+            return None
+        first = float(np.median([th for t, th in rows if t <= rows[0][0] + self.END_S]))
+        last = float(np.median([th for t, th in rows if t >= rows[-1][0] - self.END_S]))
+        if abs(last - first) > self.MAX_RATE * (rows[-1][0] - rows[0][0]) + self.MAX_STEP:
+            return None
+        return last - first
 
 
 def move_point(T, x, y, z):
@@ -562,11 +730,14 @@ class Floor:
         self.level = level     # the device's height in the map while on it, m (the mean)
         self.lift_z = None     # and when it last stood in a lift car here
         self.seen = 0
+        self.inst = None       # the Point-LIO instance that last drew on it (MapFrame.inst),
+        self.tried = None      # and the one whose frame was last laid on it, or was to be and would not fit
         self.cells = set()     # where its walls are
         self.top = {}          # cell → ceiling height
 
-    def add(self, xyz, z):
+    def add(self, xyz, z, inst=None):
         self.seen += 1
+        self.inst = inst
         self.level += (z - self.level) / self.seen
         self.cells.update(wall_cells(xyz, z).tolist())
         top = self.top
@@ -824,6 +995,9 @@ class MapFrame:
         self.z_out = None      # last height published
         self.z_hist = collections.deque()
         self.gyro = Gyro()
+        self.car = CarWalls()
+        self.scan_type = None  # what comes on SCAN_TOPIC, once seen
+        self.inst = 0          # which Point-LIO instance of this map is running: counted as their frames are tied
         self.up = None         # Plumb of the Point-LIO instance now running
         self.climb = Climb()
         self.raw_off = None    # (t, its last orientation with the gyro's turn taken off)
@@ -837,6 +1011,8 @@ class MapFrame:
         rospy.Subscriber(IMU_TOPIC, Imu, self.on_imu, queue_size=400, tcp_nodelay=True)
         rospy.Subscriber(RAW_ODOM, Odometry, self.on_odom, queue_size=50, tcp_nodelay=True)
         rospy.Subscriber(RAW_CLOUD, PointCloud2, self.on_cloud, queue_size=4, buff_size=1 << 22)
+        if ACT:
+            rospy.Subscriber(SCAN_TOPIC, rospy.AnyMsg, self.on_scan, queue_size=1, buff_size=1 << 22)
         rospy.Subscriber("/myview_relay/recalibrate", Bool, self.on_recalibrate, queue_size=1)
 
     @property
@@ -859,6 +1035,7 @@ class MapFrame:
             self.gyro.add(t, w.x, w.y, w.z)
             k = self.imu_scale
             self.shake.add(k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
+            self.car.add_imu(a.x * k, a.y * k, a.z * k)
             if self.up and self.raw_off and 0.0 <= t - self.raw_off[0] < 0.4:
                 # The latest pose, turned on by the gyro to this sample.
                 self.up.add(t, q_mul(self.raw_off[1], self.gyro.q), a.x * k, a.y * k, a.z * k)
@@ -888,6 +1065,29 @@ class MapFrame:
                     rospy.logwarn("[map-frame] lift ride dropped (%s) — height unchanged", val)
                     self._ride_ended(0.0)
 
+    def on_scan(self, msg):
+        """The lidar's own scans, for the walls of a lift car (CarWalls):
+        Point-LIO's are no use there, being away for much of a ride."""
+        if self.scan_type is None:
+            self.scan_type = msg._connection_header.get("type", "")
+            if not self.scan_type.endswith("/CustomMsg"):
+                rospy.logwarn("[map-frame] %s is %s, not a livox CustomMsg — the heading through a lift ride "
+                              "stays the gyro's alone", SCAN_TOPIC, self.scan_type)
+        if not self.scan_type.endswith("/CustomMsg"):
+            return
+        with self.lock:
+            # Where there may be a car about: in a ride or just out of one, or by Point-LIO's last scan.
+            if not (self.bridge or self.ride_z0 is not None or self.leaving
+                    or (self.reach is not None and self.reach <= CAR_MAX_M + 1.0)):
+                return
+        try:
+            stamp, xyz = livox_xyz(msg._buff)
+        except (struct.error, ValueError):
+            return
+        with self.lock:
+            # The scan is a tenth of a second long; the gyro as it was half way through.
+            self.car.add_scan(stamp + 0.05, xyz, self.gyro.at(stamp + 0.05))
+
     def _watched(self, kind, val):
         """ELEVATOR_GUARD=watch: say what would have happened."""
         z = self.last["z"] if self.last else float("nan")
@@ -914,10 +1114,11 @@ class MapFrame:
         self._in_a_car_at(self.ride_z0)
         rospy.logwarn("[map-frame] lift ride — restarting Point-LIO, holding the pose meanwhile")
         last = self.last
+        q, since = self._orientation_for_ride(t0, last)
         self.bridge = {
             "x": last["x"], "y": last["y"], "z": last["z"],
-            # Orientation = this, turned on by what the gyro has turned since.
-            "q": self._orientation_for_ride(t0, last),
+            # Orientation = this, turned on by what the gyro has turned since: since when (_car_turned).
+            "q": q, "q_t": since,
             "stamp": last["stamp"], "child": last["child"], "mono": time.monotonic(),
             "seq": self.raw_seq, "fresh": False, "old_seen": 0.0, "retried": False,
             "ride": True, "silent": False,
@@ -965,7 +1166,7 @@ class MapFrame:
                 v = None
         self.bridge = {
             "x": last["x"], "y": last["y"], "z": last["z"],
-            "q": last["off"],
+            "q": last["off"], "q_t": None,
             "stamp": last["stamp"], "child": last["child"], "mono": last["mono"],
             "seq": self.raw_seq, "fresh": False, "old_seen": 0.0, "retried": False,
             "ride": False, "silent": False, "killed": None,
@@ -1111,7 +1312,8 @@ class MapFrame:
                 self._new_map("asked to start again")
 
     def _orientation_for_ride(self, t0, last):
-        """The orientation to carry through a ride that began at t0, gyro taken off.
+        """The orientation to carry through a ride that began at t0, gyro taken
+        off, and the time of the pose its heading is that of.
 
         The tilt is Point-LIO's latest. The heading is not: on the recorded
         rides it had crept up to 6° by the time the car was known to be
@@ -1119,25 +1321,37 @@ class MapFrame:
         does not see). The heading of the last pose before the car, carried by
         the gyro for those ten seconds, came within 2°. Failing such a pose,
         the one the ride began with.
+
+        As far as the gyro is then seen to run off against the car's walls,
+        that is taken out where the heading is used (_car_turned).
         """
         now = last["off"]
         if self.leaving:
             # Not out of the car since the last ride (it stopped at a floor on
             # the way): still the heading that ride was given.
-            t, q = t0, self.leaving["q"]
+            t, q, since = t0, self.leaving["q"], self.leaving["q_t"]
+            if since is None:
+                since = t0   # a Point-LIO still settling (_hold): the heading it was tied with
         else:
             before = [h for h in self.q_hist if h[0] <= t0] or list(self.q_hist)
             outside = [h for h in before if h[2] and h[0] >= t0 - BEFORE_CAR_S]
             if not (outside or before):
-                return now
+                return now, last["stamp"].to_sec()
             t, q, _ = (outside or before)[-1]
+            since = t
         # Both have the gyro taken off, so they differ by what Point-LIO turned
         # and the gyro did not. Only its part about the vertical is undone.
         x, y, z, w = q_mul(q, q_inv(now))
         n = math.hypot(z, w)
         rospy.loginfo("[map-frame] heading taken from %.1f s before the ride: Point-LIO has turned "
                       "%+.1f° since that the gyro has not", t0 - t, -math.degrees(2 * math.atan2(z, w)))
-        return q_mul((0.0, 0.0, z / n, w / n), now)
+        return q_mul((0.0, 0.0, z / n, w / n), now), since
+
+    def _car_turned(self, since, stamp):
+        """How far the heading carried by the gyro from `since` has run ahead
+        by stamp, rad, by the walls of the lift car (CarWalls). 0 where they
+        do not say, or it is not a ride that is carried over."""
+        return (self.car.turned(since, stamp) or 0.0) if since is not None else 0.0
 
     def _landing(self, x, y, z):
         """The lift landing the device is at, a ride beginning or ending
@@ -1329,12 +1543,16 @@ class MapFrame:
                 self._climb(b, now)
                 held = (b["x"], b["y"], b["z"])
                 hold_q = q_mul(b["q"], self.gyro.at(stamp))
+                ahead = self._car_turned(b["q_t"], stamp)
+                if ahead:
+                    hold_q = q_mul((0.0, 0.0, math.sin(-ahead / 2), math.cos(-ahead / 2)), hold_q)
                 # The lidar's cable: the IMU is in the lidar, so the gyro was away too.
                 blind = not b["ride"] and (self.gyro.lost_t or 0.0) > b["stamp"].to_sec()
                 self.T = (tie_heading if blind else tie_frames)(held, hold_q, (p.x, p.y, p.z), q)
                 self.bridge = None
-                self.leaving = {"q": b["q"], "poses": 0, "mono": None, "off": [], "clouds": [],
+                self.leaving = {"q": b["q"], "q_t": b["q_t"], "poses": 0, "mono": None, "off": [], "clouds": [],
                                 "tied": (p.x, p.y, p.z), "car": b["ride"]}
+                self.inst += 1
                 self.up = Plumb(stamp)
                 if b["ride"]:
                     rospy.loginfo("[map-frame] Point-LIO is back after %.1fs — same map continues",
@@ -1388,7 +1606,7 @@ class MapFrame:
             msg.header.frame_id = self.frame
             if held_back is not None:
                 # What was seen since the restart, now that the frame is where it stays.
-                self._floor_at(self.last["z"]).add(held_back, self.last["z"])
+                self._floor_at(self.last["z"]).add(held_back, self.last["z"], self.inst)
                 self.clouds += 1
                 held_back = xyz_cloud(Header(stamp=msg.header.stamp, frame_id=self.frame), held_back)
         p.x, p.y, p.z = x, y, z
@@ -1409,6 +1627,9 @@ class MapFrame:
         there, about where the device is. No clouds until then (on_cloud).
         The frame is levelled there as well (_level).
 
+        The gyro runs off as well: 1–4° in a ride, on a walk with three. As
+        far as the car's walls showed it to (CarWalls), that is taken out.
+
         The same is done for an instance that came up anywhere else (_hold):
         started while the wearer walks, its first poses swing as much. What it
         saw meanwhile is returned as map points once the frame is where it
@@ -1427,13 +1648,15 @@ class MapFrame:
             if lv["poses"] > EXIT_POSES - EXIT_MEAN:
                 lv["off"].append(heading_off(self.T, lv["q"], self.gyro.at(stamp), raw_q))
         if lv["poses"] >= EXIT_POSES:
-            angle = sum(lv["off"]) / len(lv["off"])
+            ahead = self._car_turned(lv["q_t"], stamp)
+            angle = sum(lv["off"]) / len(lv["off"]) - ahead
             self.T = turn_frame(self.T, angle, raw_xyz)
             self.leaving = None
             self.q_hist.clear()   # those were in the frame as it was
-            rospy.loginfo("[map-frame] %s — heading taken again: Point-LIO had turned %+.1f° that the gyro had not",
+            rospy.loginfo("[map-frame] %s — heading taken again: Point-LIO had turned %+.1f° that the gyro had not%s",
                           "out of the lift car" if lv["car"] else "the new Point-LIO has settled",
-                          -math.degrees(angle))
+                          -math.degrees(angle),
+                          ", the gyro itself %+.1f° by the car's walls" % math.degrees(ahead) if ahead else "")
             if not lv["car"]:
                 # Started in mid-walk, Point-LIO takes half a second of the accelerometer for
                 # straight down, and its map lay 2.5° and 3.6° off: left so, the height was 0.4–0.75 m
@@ -1553,6 +1776,8 @@ class MapFrame:
         q, t = self.T
         xyz = xyz @ np.asarray(q_matrix(q), np.float32).T + np.asarray(t, np.float32)
         here = move_point(self.T, *raw_xyz)
+        for floor in floors:
+            floor.tried = self.inst   # here and in _fit_again, and no more (_drawn_before)
         floor, found = self._which_floor(floors, xyz, here, FLOOR_SHIFT_M)
         self.refit = {"floor": floor, "clouds": []}
         if self._lay_on(floor, xyz, here, None, FLOOR_SHIFT_M, False, found=found) is None:
@@ -1609,6 +1834,8 @@ class MapFrame:
         Hence the walking on, and JOIN_SHIFT_M.
         """
         floor, self.arriving = self.arriving, None
+        if floor is not None:
+            floor.tried = self.inst   # here and in _fit_again, and no more (_drawn_before)
         if not lv["clouds"]:
             return None
         xyz = thin(np.concatenate(lv["clouds"]))   # every callback waits while this is fitted
@@ -1638,23 +1865,95 @@ class MapFrame:
             # None of them the first time, by what was in view beside the lift: as wide again, by all seen since.
             floor, found = self._which_floor(rf["floors"], xyz, here, REFIT_SHIFT_M)
             T = self._lay_on(floor, xyz, here, None, REFIT_SHIFT_M, True, found=found)
+        elif rf.get("walked"):
+            T = self._walked_back(rf, xyz, here)
         else:
             T = self._lay_on(rf["floor"], xyz, here, (REFIT_TURN_DEG, REFIT_WIDE_DEG, 0.25), REFIT_SHIFT_M, True)
         if "before" in rf:
             xyz = np.concatenate([rf["before"], xyz])   # goes where the rest goes, and had no say in where
         if T is not None:
             xyz = xyz @ np.asarray(q_matrix(T[0]), np.float32).T + np.asarray(T[1], np.float32)
-        k = np.floor(xyz / CELL).astype(np.int64) + (1 << 20)
-        _, first = np.unique((k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2], return_index=True)
-        return xyz_cloud(header, xyz[first])
+        xyz = thin(xyz)
+        if rf.get("walked"):
+            self._drawn_again(rf, T, xyz, here[2])
+        return xyz_cloud(header, xyz)
+
+    def _drawn_before(self, z):
+        """The floors within ARRIVE_M of height z that an earlier Point-LIO
+        drew and the one now running has neither drawn on nor been laid on,
+        nearest first. Not the landings of the stairs (WALKED_SEEN).
+
+        While there are any, the scans are held back and the frame is fitted
+        to what was drawn (on_cloud, _fit_again, _walked_back), as after a
+        lift. A lift's stop at a floor mapped before lays the map back on it
+        (_back_on_floor); the stairs did not. Down by lift, up two rides to
+        another floor and from there up the stairs to the floor the walk
+        began on, the map had turned 2° on the way, and the rooms walked
+        through again were drawn again, 2° round.
+
+        Not a floor the running Point-LIO has drawn on: it fits its scans to
+        its own map of that, and is where it was. And by more than the
+        height (FLOOR_SAME_M): that is Point-LIO's, and up 7.8 m of stairs it
+        made 6.9. The floor at the top was 1.2 m off, a landing nearer.
+        """
+        return sorted((f for f in self.floors if f.inst != self.inst and f.tried != self.inst
+                       and f.seen >= WALKED_SEEN and f.cells and abs(f.level - z) < ARRIVE_M),
+                      key=lambda f: abs(f.level - z))
+
+    def _walked_back(self, rf, xyz, here):
+        """Fit the scans held since the device came by a floor drawn before
+        (_drawn_before) to its walls. Returns the move, or None.
+
+        The height stays the one held unless the ceiling says otherwise: the
+        device may be on the stairs yet, or on its way past."""
+        rf["near"] = near = self._drawn_before(here[2])
+        walls = xyz[(xyz[:, 2] > here[2] + 0.2) & (xyz[:, 2] < here[2] + 1.5), :2].astype(np.float64)
+        reach = REFIT_SHIFT_M + math.radians(REFIT_WIDE_DEG) * 0.5 * FLOOR_HALF_M
+        for floor in near:
+            if may_fit(floor.cells, walls, here[:2], reach) < FLOOR_FIT:
+                continue   # not where its walls are, whatever is done with them
+            found = find_floor(floor.cells, walls, here[:2], REFIT_TURN_DEG, REFIT_SHIFT_M, 0.25, REFIT_WIDE_DEG)
+            self.raw_mono = time.monotonic()   # that Point-LIO was not heard meanwhile is this node's doing (tick)
+            yaw, dx, dy, fit = found
+            # As far as was looked is no fit: the best may lie further, and what fits there is something else.
+            most = REFIT_SHIFT_M - CELL / 2
+            if fit < WALKED_FIT or max(abs(dx), abs(dy)) > most or abs(math.degrees(yaw)) > REFIT_WIDE_DEG - 0.01:
+                rospy.loginfo("[map-frame] by a floor drawn before, but what is seen does not fit it well enough "
+                              "to go by (%d%%, %+.1f, %+.1f m off and %+.1f° round)", 100 * fit, dx, dy,
+                              math.degrees(yaw))
+                continue
+            return self._lay_on(floor, xyz, here, None, REFIT_SHIFT_M, True, level=False, found=found)
+        return None
+
+    def _drawn_again(self, rf, T, xyz, z):
+        """After _walked_back: xyz (map frame, thinned) are the scans it was
+        tried with, T the move if they fitted. Not fitted, they are tried
+        again with the next ones, and kept out of the floors' walls until
+        then: drawn in, they would be what the next fit best."""
+        near = rf["near"]
+        if T is None and near and rf["walked"] > 1:
+            self.refit = {"clouds": [], "walked": rf["walked"] - 1, "seen": rf["seen"] + [(xyz, z)]}
+            return
+        if near:
+            if T is None:
+                rospy.loginfo("[map-frame] what is seen here does not fit the floor drawn before — "
+                              "left as dead reckoning has it")
+            for floor in near:
+                floor.tried = self.inst   # laid on one, the frame is on them all
+        up = move_point(T, self.last["x"], self.last["y"], z)[2] - z if T is not None else 0.0
+        for old, old_z in rf["seen"] + [(xyz, z)]:
+            if T is not None and old is not xyz:
+                old = old @ np.asarray(q_matrix(T[0]), np.float32).T + np.asarray(T[1], np.float32)
+            self._floor_at(old_z + up).add(old, old_z + up, self.inst)
 
     def _lay_on(self, floor, xyz, here, turns, shift_m, slope, level=True, found=None):
         """Fit map-frame points xyz, seen from here, to floor and move the
         frame by what it takes. Returns that move as a transform, or None.
         turns: (degrees tried first, degrees tried at most, step). level: with
         too little ceiling to go by, take the height the floor was walked at
-        (after a lift; without one the height held is the better). found:
-        what find_floor has said already (_which_floor)."""
+        (after a lift; without one the height held is the better, and a
+        ceiling 1.5 m off is the next storey's). found: what find_floor has
+        said already (_which_floor)."""
         if found is None:
             turn_deg, wide_deg, step_deg = turns
             walls = xyz[(xyz[:, 2] > here[2] + 0.2) & (xyz[:, 2] < here[2] + 1.5), :2].astype(np.float64)
@@ -1670,7 +1969,7 @@ class MapFrame:
         up = floor.height_off(moved, here[2], slope)
         by = "the ceiling"
         # Further than 1.5 m it is some other ceiling, unless that is how far the floor itself is (_which_floor).
-        if up is None or (abs(up[0]) > 1.5 and abs(up[0] - (floor.level - here[2])) > 0.5):
+        if up is None or (abs(up[0]) > 1.5 and (not level or abs(up[0] - (floor.level - here[2])) > 0.5)):
             up, by = (floor.level - here[2], 0.0, 0.0), "the height it was walked at before"
             if not level:
                 up, by = (0.0, 0.0, 0.0), "nothing: too little ceiling in view"
@@ -1678,6 +1977,7 @@ class MapFrame:
         px, py = here[0] + dx, here[1] + dy
         move = shift_frame(IDENTITY, yaw, here, (dx, dy, up[0] + up[1] * px + up[2] * py), up[1:])
         self.T = (q_mul(move[0], self.T[0]), move_point(move, *self.T[1]))
+        self.q_hist.clear()   # those were in the frame as it was (_orientation_for_ride)
         if level and self.landed is not None:
             # The landing this ride ended at was put down where dead reckoning had the device.
             self.landed[:] = move_point(move, *self.landed)
@@ -1695,6 +1995,7 @@ class MapFrame:
         self.bridge = None
         self.leaving = None
         self.floors, self.arriving, self.beside, self.refit = [], None, [], None
+        self.inst += 1
         self.landings, self.landed = [], None
         self.up, self.raw_off = None, None
         self.leaned = [0.0, 0.0, 0.0, 0.0]
@@ -1743,6 +2044,10 @@ class MapFrame:
             z = self.last["z"] if self.last else None
             self.clouds += 1
             remember = ACT and z is not None and self.clouds % 2 == 0
+            if ACT and z is not None and not self.refit and self._drawn_before(z):
+                rospy.loginfo("[map-frame] by a floor an earlier Point-LIO drew (%+.2f m from this height) — the scans "
+                              "are held until they are fitted to it", self._drawn_before(z)[0].level - z)
+                self.refit = {"clouds": [], "walked": WALKED_TRIES, "seen": []}
         if T != IDENTITY:
             move_cloud(msg, T)
         if self.refit:
@@ -1761,7 +2066,7 @@ class MapFrame:
         if remember:
             xyz = cloud_xyz(msg)
             with self.lock:
-                self._floor_at(z).add(xyz, z)
+                self._floor_at(z).add(xyz, z, self.inst)
 
     # ── Held pose while Point-LIO restarts ───────────────────────────
 

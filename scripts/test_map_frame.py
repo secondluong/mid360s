@@ -8,6 +8,7 @@ import collections
 import contextlib
 import math
 import os
+import struct
 import tempfile
 
 import numpy as np
@@ -18,7 +19,7 @@ from std_msgs.msg import Bool, Header
 
 os.environ.pop("ELEVATOR_LOG_DIR", None)   # .env's: the tests' rides are not the board's
 import map_frame
-from map_frame import (ARRIVE_M, BRIDGE_MAX_S, Climb, EXIT_POSES, FLOOR_FIT, FLOOR_SHIFT_M, JOIN_SHIFT_M, FLOOR_WIDE_DEG, IDENTITY, LEVEL_STEP_DEG, LEVEL_WINDOW_S, STUCK_S, Floor,
+from map_frame import (ARRIVE_M, BRIDGE_MAX_S, CarWalls, Climb, EXIT_POSES, WALKED_SEEN, WALKED_TRIES, livox_xyz, FLOOR_FIT, FLOOR_SHIFT_M, JOIN_SHIFT_M, FLOOR_WIDE_DEG, IDENTITY, LEVEL_STEP_DEG, LEVEL_WINDOW_S, STUCK_S, Floor,
                        Gyro, MapFrame, Plumb, cloud_xyz, find_floor, heading_off, move_cloud, move_point, q_inv, q_mul,
                        may_fit, q_turn, shift_frame, tie_frames, tie_heading, turn_frame, turn_of, wall_cells, xyz_cloud)
 
@@ -182,7 +183,7 @@ def test_a_floor_seen_again_turned_further_is_looked_for_further():
         assert fit > 0.8, fit
     # The node does look that far: its frame ends up turned by all of it.
     m = MapFrame.__new__(MapFrame)
-    m.T, m.landed = IDENTITY, None
+    m.T, m.landed, m.q_hist, m.inst = IDENTITY, None, collections.deque(), 0
     m._back_on_floor([floor], off.astype(np.float32), tuple(was))
     assert abs(math.degrees(turn_of(m.T[0])[2]) + 11.0) < 0.6 and m.refit["floor"] is floor
     assert np.abs(np.array(move_point(m.T, *was)) - (4.0, 3.0, 1.2)).max() < 0.12, move_point(m.T, *was)
@@ -243,6 +244,7 @@ def bare_node(z):
     m.landings, m.landed = [], None
     m.z_out, m.late_step, m.leaving = None, 0.0, None
     m.up, m.leaned, m.refit, m.level_t = None, [0.0, 0.0, 0.0, 0.0], None, 0.0
+    m.q_hist, m.car, m.inst = collections.deque(), CarWalls(), 0
     m.last = {"x": 3.0, "y": 4.0, "z": z}
     return m
 
@@ -250,7 +252,7 @@ def bare_node(z):
 def walked(m, xyz, z):
     """What on_cloud does with a cloud once it is published."""
     m.last["z"] = z
-    m._floor_at(z).add(xyz, z)
+    m._floor_at(z).add(xyz, z, m.inst)
 
 
 def test_a_ride_seen_only_when_over_moves_the_height_and_the_floor():
@@ -618,8 +620,8 @@ def test_levelling_gives_back_the_height_lost_on_the_way_out_of_the_car():
     m.up = Plumb(100.0)
     carried(m.up, (0.0, 0.0), 9.0)
     m.gyro, m.q_hist = Gyro(), collections.deque()
-    m.leaving = {"q": held_q, "poses": EXIT_POSES - 1, "mono": 0.0, "off": [], "clouds": [], "tied": tied,
-                 "car": True}
+    m.leaving = {"q": held_q, "q_t": None, "poses": EXIT_POSES - 1, "mono": 0.0, "off": [], "clouds": [],
+                 "tied": tied, "car": True}
     m._leave_car(1.0, True, 100.0, now, raw_q)
     # Level again about the car, where the height was known: the floor walked since is at that height.
     assert m.leaving is None
@@ -745,6 +747,8 @@ class Carried:
         self.worst = 0.0                 # the furthest a pose given out has been from the device, in plan
         self.sway = 0.0                  # rad: how far the wearer's trunk rolls to either side, once a second
         self.vz = 0.0                    # m/s: up or down the stairs
+        self.scans = False               # the lidar's own scans of `world` are fed as well (on_scan)
+        self.gyro_off = 0.0              # rad/s the gyro reads about the vertical with the device at rest
 
     def restart(self, yaw0=0.0):
         """A new instance: its frame starts where the device is, turned by yaw0."""
@@ -777,13 +781,20 @@ class Carried:
                     msg.linear_acceleration.z = g * math.cos(roll)
                     msg.angular_velocity.x = self.sway * 2 * math.pi * math.cos(2 * math.pi * t)
                     msg.angular_velocity.y = turn * math.sin(roll)
-                    msg.angular_velocity.z = turn * math.cos(roll)
+                    msg.angular_velocity.z = turn * math.cos(roll) + self.gyro_off
                     self.m.on_imu(msg)
             c, s = math.cos(turn * 0.1), math.sin(turn * 0.1)
             vx, vy = c * vx - s * vy, s * vx + c * vy
             self.t += 0.1
             self.clock.t += 0.1
             self.at = (self.at[0] + vx * 0.1, self.at[1] + vy * 0.1, self.at[2])
+            if self.scans and self.world is not None:
+                # In the lidar's own frame, as the device faced half way through the scan.
+                near = self.world[np.hypot(self.world[:, 0] - self.at[0], self.world[:, 1] - self.at[1]) < 14]
+                c, s = math.cos(turn * 0.05 - self.heading), math.sin(turn * 0.05 - self.heading)
+                d = near - self.at
+                self.m.on_scan(wire(self.t - 0.1, np.stack([c * d[:, 0] - s * d[:, 1], s * d[:, 0] + c * d[:, 1],
+                                                            d[:, 2]], axis=1)))
             if lio:
                 x, y, z = pose or self.raw([self.at])[0]
                 if self.world is not None:
@@ -813,6 +824,117 @@ class Carried:
     def shown(self):
         """The last pose the node gave out: (map name, x, y, z, q, stamp)."""
         return self.m.pub_odom.msgs[-1]
+
+
+def wire(stamp, xyz, name=b"livox_frame"):
+    """A livox CustomMsg of these points as rospy hands one on unread (AnyMsg)."""
+    pts = np.zeros(len(xyz), map_frame.LIVOX_POINT)
+    pts["x"], pts["y"], pts["z"] = np.asarray(xyz, np.float32).T
+    sec = int(stamp)
+    msg = rospy.AnyMsg()
+    msg._buff = (struct.pack("<IIII", 7, sec, int(round((stamp - sec) * 1e9)), len(name)) + name
+                 + struct.pack("<QIB3x", 0, len(pts), 192) + struct.pack("<I", len(pts)) + pts.tobytes())
+    msg._connection_header = {"type": "livox_ros_driver2/CustomMsg"}
+    return msg
+
+
+def a_car(rng, at, half=0.8):
+    """Points on the four walls of a lift car about `at`."""
+    side = np.column_stack([rng.uniform(-half, half, 4000), np.full(4000, half), rng.uniform(0.0, 2.3, 4000)])
+    car = np.concatenate([side * (1, 1, 1), side * (1, -1, 1), side[:, [1, 0, 2]], side[:, [1, 0, 2]] * (-1, 1, 1)])
+    return car + (at[0], at[1], 0.0)
+
+
+def test_a_scan_is_read_as_the_lidar_sent_it():
+    xyz = np.array([[1.5, -2.0, 0.25], [0.0, 0.0, 0.0], [-7.25, 3.0, 1.0]], np.float32)
+    stamp, got = livox_xyz(wire(1796710950.25, xyz)._buff)
+    assert abs(stamp - 1796710950.25) < 1e-6 and got.dtype == np.float32 and (got == xyz).all()
+    stamp, got = livox_xyz(wire(12.5, xyz[:0], name=b"")._buff)
+    assert stamp == 12.5 and got.shape == (0, 3)
+
+
+def in_a_car(walls, seconds, runs_off, turn=lambda t: 0.0, tilt=(0.05, -0.08), every=0.1, rng=None):
+    """Feed CarWalls so many seconds in a lift car, the device held tilted and
+    turned as `turn` says (rad, at t), the gyro running off `runs_off` rad/s
+    about the vertical. Returns (when it began, when it ended)."""
+    rng = rng or np.random.default_rng(2)
+    car = a_car(rng, (0.3, -0.2)) - (0.0, 0.0, 1.2)        # the device off the middle of it, 1.2 m up
+    lean = quat(tilt[0], tilt[1], 0.0)
+    t0 = 500.0
+    for i in range(int(seconds / every)):
+        t = t0 + i * every
+        body = q_mul(quat(0.0, 0.0, turn(t - t0)), lean)                    # the device in the car
+        said = q_mul(quat(0.0, 0.0, turn(t - t0) + runs_off * (t - t0)), lean)   # and as the gyro has it
+        R = np.array([map_frame.move_point((q_inv(body), (0.0, 0.0, 0.0)), *e) for e in np.eye(3)]).T
+        for _ in range(int(every * 200)):
+            walls.add_imu(*(R @ (0.0, 0.0, 9.81)))
+        pts = car[rng.random(len(car)) < 0.5] @ R.T + rng.normal(0.0, 0.01, (1, 3))
+        walls.add_scan(t, pts.astype(np.float32), said)
+    return t0, t0 + seconds
+
+
+def test_the_walls_of_a_lift_car_show_how_far_the_gyro_has_run_off():
+    # Standing, then turning round to face the door and back: the gyro 0.1 °/s ahead all the while.
+    turn = lambda t: 0.0 if t < 10 else min(3.0, 0.5 * (t - 10)) if t < 25 else max(0.5, 3.0 - 0.4 * (t - 25))
+    for rate in (0.1, -0.15, 0.0):
+        walls = CarWalls()
+        t0, t1 = in_a_car(walls, 40.0, math.radians(rate), turn)
+        got = walls.turned(t0, t1)
+        # Less the second at either end that the first and the last of it are the middle of.
+        assert got is not None and abs(math.degrees(got) - rate * 38.0) < 0.25, (rate, math.degrees(got))
+        # Since half way: half of it.
+        assert abs(math.degrees(walls.turned(t0 + 20.0, t1)) - rate * 18.0) < 0.25
+    # Too short a look says nothing; nor do walls further off than a car's, or what is no box at all.
+    walls = CarWalls()
+    t0, t1 = in_a_car(walls, 3.0, 0.002)
+    assert walls.turned(t0, t1) is None
+    rng = np.random.default_rng(4)
+    hall, heap = CarWalls(), CarWalls()
+    for i in range(300):
+        for w in (hall, heap):
+            w.add_imu(0.0, 0.0, 9.81)
+        far = hall.add_scan(500.0 + 0.1 * i, (a_car(rng, (0.0, 0.0), 6.0) - (0, 0, 1.2)).astype(np.float32), (0.0, 0.0, 0.0, 1.0))
+        heap.add_scan(500.0 + 0.1 * i, rng.uniform(-1.5, 1.5, (6000, 3)).astype(np.float32), (0.0, 0.0, 0.0, 1.0))
+    assert far > 2.5 and not hall.rows and hall.turned(500.0, 530.0) is None
+    assert len(heap.rows) < 30 and heap.turned(500.0, 530.0) is None
+    # More than a gyro runs off is something else turning: not believed.
+    walls = CarWalls()
+    t0, t1 = in_a_car(walls, 20.0, math.radians(1.0))
+    assert walls.turned(t0, t1) is None
+
+
+def test_the_heading_through_a_ride_is_put_right_by_the_car_walls():
+    """Held still in the car the gyro reads otherwise than it did at a walk,
+    and the heading it carries from the door to eight seconds out of the car
+    runs off with it: 3° here. The car's walls say by how much."""
+    for scans in (True, False):
+        with a_node() as (m, dev):
+            rng = np.random.default_rng(9)
+            lobby = dev.world = room(rng, 60000)
+            dev.at, dev.scans = (1.5, 2.6, 1.2), scans
+            dev.restart()
+            dev.first = dev.origin
+            dev.go(20.0)
+            dev.go(5.0, v=(0.5, 0.0))
+            # Into the car, and round to face the door.
+            dev.world, dev.gyro_off = a_car(rng, dev.at), math.radians(0.1)
+            dev.go(6.0, turn=0.5)
+            m._ride_started(dev.t)
+            assert m.bridge and m.kills
+            dev.go(4.0, lio=False)
+            dev.restart(yaw0=1.0)
+            dev.go(18.0)
+            m._ride_ended(-9.0)
+            dev.go(2.0)
+            # Out on the floor below, built like the one above.
+            dev.world, dev.gyro_off = lobby, 0.0
+            dev.go(10.0, v=(0.3, 0.1))
+            assert m.leaving is None and m.joins == 0 and m.gen == 0
+            off = math.degrees((yaw_of(dev.shown()[4]) - dev.heading + math.pi) % (2 * math.pi) - math.pi)
+            if scans:
+                assert len(m.car.rows) > 250 and abs(off) < 0.4, off
+            else:
+                assert 2.6 < off < 3.4, off
 
 
 def test_a_point_lio_restarted_in_mid_walk_goes_on_in_the_same_map():
@@ -1244,6 +1366,147 @@ def test_a_point_lio_back_as_the_wearer_steps_into_a_lift_is_settled_once_out_of
         assert 1.4 < math.dist(dev.shown()[1:3], dev.off()[:2]) < 2.0, (dev.off(), dev.shown())
         assert abs(dev.shown()[3] - (dev.off()[2] - 3.3)) < 0.05, dev.shown()
         assert len(m.floors) == 2
+
+
+def back_up_the_stairs(rng, scans=WALKED_SEEN + 20):
+    """A node that drew room() with its first Point-LIO and the stairs down
+    from it, and has ridden twice since: its third is the one running.
+    Returns (it, the Floor at the top)."""
+    m = bare_node(1.2)
+    for _ in range(scans):
+        walked(m, room(rng, 6000).astype(np.float32), 1.2)
+    top = m.floors[0]
+    for z in np.arange(1.2, -6.2, -0.15):
+        walked(m, (stairwell(rng) + (0, 0, z - 1.2)).astype(np.float32), z)
+    m.inst = 2
+    return m, top
+
+
+def held(m, xyz, at):
+    """The scans held back are these, the device now at `at`: fit them."""
+    m.refit["clouds"] = [np.asarray(xyz, np.float32)]
+    m.last.update(x=float(at[0]), y=float(at[1]), z=float(at[2]))
+    return cloud_xyz(m._fit_again(Header(frame_id="map")))
+
+
+def test_a_floor_drawn_before_is_looked_for_from_the_stairs_up_to_it():
+    rng = np.random.default_rng(12)
+    m, top = back_up_the_stairs(rng)
+    # The landings on the way were drawn before too, in passing: not what is looked for.
+    assert len(m.floors) >= 4 and m._drawn_before(-5.0) == [] and m._drawn_before(-1.4) == []
+    # The floor is, from most of a storey below it: up 7.8 m of stairs Point-LIO made 6.9.
+    assert m._drawn_before(-1.2) == [top] and m._drawn_before(0.3) == [top] and m._drawn_before(3.6) == [top]
+    assert m._drawn_before(3.8) == []
+    # Not by the Point-LIO that drew it, nor by one that has been laid on it or has drawn on it since.
+    m.inst = 0
+    assert m._drawn_before(1.2) == []
+    m.inst, top.tried = 2, 2
+    assert m._drawn_before(1.2) == []
+    top.tried = 1
+    assert m._drawn_before(1.2) == [top]
+    walked(m, room(rng, 6000).astype(np.float32), 1.2)
+    assert top.inst == 2 and m._drawn_before(1.2) == []
+    # Nor a floor that was only passed through.
+    m, top = back_up_the_stairs(rng, scans=WALKED_SEEN - 20)
+    assert m._drawn_before(1.2) == []
+
+
+def test_a_floor_walked_back_to_by_the_stairs_is_laid_on_what_was_drawn_of_it():
+    rng = np.random.default_rng(12)
+    m, top = back_up_the_stairs(rng)
+    m.refit = {"clouds": [], "walked": WALKED_TRIES, "seen": []}
+    # Ten seconds on, in the lobby: 2° round and half a metre out, as the rides left the map,
+    # and 0.9 m low, as the stairs did.
+    _, off, _, was = seen_again(rng, math.radians(2.0), np.array([0.4, -0.3, 0.9]))
+    cells = len(top.cells)
+    out = held(m, off, was)
+    assert m.refit is None and top.tried == 2 and top.inst == 2
+    assert abs(math.degrees(turn_of(m.T[0])[2]) - 2.0) < 0.8, math.degrees(turn_of(m.T[0])[2])
+    assert np.abs(np.array(move_point(m.T, *was)) - (4.0, 3.0, 1.2)).max() < 0.15, move_point(m.T, *was)
+    # What was held back goes out where the walls were drawn, and adds next to nothing to them.
+    walls = out[(out[:, 2] > 0.5) & (out[:, 2] < 2.3)]
+    near = top.cells | {k + d for k in top.cells for d in (1, -1, 1 << 32, -(1 << 32))}
+    assert np.isin(wall_cells(walls, 0.0), np.fromiter(near, np.int64, len(near))).mean() > 0.9
+    assert len(top.cells) < 1.25 * cells, (cells, len(top.cells))
+    assert m._drawn_before(1.2) == []
+
+
+def test_a_floor_walked_back_to_is_fitted_once_the_way_leads_to_what_was_drawn():
+    rng = np.random.default_rng(13)
+    m, top = back_up_the_stairs(rng)
+    m.refit = {"clouds": [], "walked": WALKED_TRIES, "seen": []}
+    # Out of the stairs by another door, into rooms not walked before: 30 m off, nothing to go by.
+    cells = set(top.cells)
+    other = stairwell(rng).astype(np.float32) + (30.0, 40.0, 0.0)
+    for tried in (1, 2):
+        held(m, other, (52.0, 43.0, 1.2))
+        assert m.T == IDENTITY and m.refit["walked"] == WALKED_TRIES - tried and len(m.refit["seen"]) == tried
+        assert top.cells == cells and top.inst == 0 and top.tried is None   # kept out of the walls, still to be fitted
+    # Then the lobby: fitted, and what was seen on the way goes where the rest goes.
+    _, off, _, was = seen_again(rng, math.radians(-2.5), np.array([-0.5, 0.4, 0.0]))
+    held(m, off, was)
+    assert m.refit is None and top.inst == 2 and top.tried == 2
+    assert abs(math.degrees(turn_of(m.T[0])[2]) + 2.5) < 0.8, math.degrees(turn_of(m.T[0])[2])
+    there = other @ np.asarray(map_frame.q_matrix(m.T[0]), np.float32).T + np.asarray(m.T[1], np.float32)
+    near = top.cells | {k + d for k in top.cells for d in (1, -1, 1 << 32, -(1 << 32))}
+    assert np.isin(wall_cells(there, 0.0), np.fromiter(near, np.int64, len(near))).mean() > 0.95   # as they now lie
+    assert not np.isin(wall_cells(other, 0.0), np.fromiter(top.cells, np.int64, len(top.cells))).all()
+
+
+def test_a_floor_walked_back_to_that_never_fits_is_left_as_it_is():
+    rng = np.random.default_rng(14)
+    m, top = back_up_the_stairs(rng)
+    m.refit = {"clouds": [], "walked": WALKED_TRIES, "seen": []}
+    other = stairwell(rng).astype(np.float32) + (30.0, 40.0, 0.0)
+    for tried in range(WALKED_TRIES):
+        assert m.refit and m.refit["walked"] == WALKED_TRIES - tried
+        held(m, other, (52.0, 43.0, 1.2))
+    assert m.refit is None and m.T == IDENTITY and top.tried == 2 and m._drawn_before(1.2) == []
+    assert np.isin(wall_cells(other, 0.0), np.fromiter(top.cells, np.int64, len(top.cells))).all()
+    # Gone on up the stairs meanwhile, past the floor: nothing fitted, and it is still to be, another time.
+    m, top = back_up_the_stairs(rng)
+    m.refit = {"clouds": [], "walked": WALKED_TRIES, "seen": []}
+    _, off, _, was = seen_again(rng, math.radians(2.0), np.array([0.4, -0.3, 0.0]))
+    held(m, off + (0.0, 0.0, 2.8), (was[0], was[1], 4.0))
+    assert m.refit is None and m.T == IDENTITY and top.tried is None and top.inst == 0
+    assert m._drawn_before(1.5) == [top]
+    # On the storey above, built alike, with the height a metre out: its walls are the walls
+    # drawn, and the plan is laid on them; its ceiling is not the ceiling drawn, and the height stays.
+    m, top = back_up_the_stairs(rng)
+    m.refit = {"clouds": [], "walked": WALKED_TRIES, "seen": []}
+    held(m, off + (0.0, 0.0, 1.8), (was[0], was[1], 3.0))
+    assert abs(math.degrees(turn_of(m.T[0])[2]) - 2.0) < 0.8 and top.tried == 2
+    assert abs(move_point(m.T, was[0], was[1], 3.0)[2] - 3.0) < 1e-6 and len(m.floors[-1].cells) and m.floors[-1] is not top
+
+
+def test_walking_back_to_a_floor_puts_the_map_back_on_it_as_the_scans_come():
+    with a_node() as (m, dev):
+        rng = np.random.default_rng(15)
+        dev.world = room(rng, 60000)
+        dev.at = (1.5, 2.6, 1.2)
+        dev.restart()
+        dev.first = dev.origin
+        dev.go(20.0)
+        dev.go(10.0, v=(0.3, 0.0))
+        top = m.floors[0]
+        assert len(m.floors) == 1 and top.seen >= WALKED_SEEN and top.inst == 0 and m.refit is None
+        # Two rides and another floor later (not played here), back by the stairs: the Point-LIO
+        # that came up in the last car has the map 2° round and half a metre out by now.
+        m.inst = 2
+        dev.yaw0, dev.origin = math.radians(2.0), (dev.origin[0] + 0.4, dev.origin[1] - 0.3, dev.origin[2])
+        sent = len(m.pub_cloud.msgs)
+        dev.go(5.0, v=(0.2, 0.1))
+        assert m.refit and m.refit["walked"] == WALKED_TRIES and len(m.pub_cloud.msgs) == sent
+        assert 0.4 < math.dist(dev.shown()[1:3], dev.off()[:2]) < 0.8
+        dev.go(6.0, v=(0.2, 0.1))
+        assert m.refit is None and len(m.pub_cloud.msgs) > sent and top.inst == 2 and top.tried == 2
+        assert math.dist(dev.shown()[1:4], dev.off()) < 0.15, (dev.off(), dev.shown())
+        assert abs(yaw_of(dev.shown()[4]) - dev.heading) < math.radians(0.4)
+        assert m.gen == 0 and m.joins == 0 and not m.kills
+        # From here on the scans go out as they come.
+        sent = len(m.pub_cloud.msgs)
+        dev.go(2.0, v=(0.2, 0.1))
+        assert len(m.pub_cloud.msgs) >= sent + 19 and m.refit is None
 
 
 def test_the_ride_log_is_kept_while_the_settings_page_says_so():

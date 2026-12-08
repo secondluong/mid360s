@@ -64,6 +64,7 @@ LIO_LOOP=$!
 
 LIO_NODE="${NODE}" LIO_ODOM_OUT=/replay/raw/odom LIO_CLOUD_OUT=/replay/raw/cloud \
   RELAY_ODOM_TOPIC=/replay/odom RELAY_CLOUD_TOPIC=/replay/cloud RELAY_IMU_TOPIC=/replay/imu \
+  DRIVER_CLOUD_TOPIC=/replay/lidar \
   ELEVATOR_GUARD="${REPLAY_GUARD:-true}" ELEVATOR_LOG_DIR="${REPLAY_LOG_DIR:-}" \
   python3 -u "${SCRIPTS}/map_frame.py" __name:=replay_map_frame 2>&1 | grep --line-buffered -a "map-frame" &
 
