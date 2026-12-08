@@ -183,7 +183,7 @@ def test_a_floor_seen_again_turned_further_is_looked_for_further():
         assert fit > 0.8, fit
     # The node does look that far: its frame ends up turned by all of it.
     m = MapFrame.__new__(MapFrame)
-    m.T, m.landed, m.q_hist, m.inst = IDENTITY, None, collections.deque(), 0
+    m.T, m.landed, m.q_hist, m.inst, m.steps = IDENTITY, None, collections.deque(), 0, collections.deque()
     m._back_on_floor([floor], off.astype(np.float32), tuple(was))
     assert abs(math.degrees(turn_of(m.T[0])[2]) + 11.0) < 0.6 and m.refit["floor"] is floor
     assert np.abs(np.array(move_point(m.T, *was)) - (4.0, 3.0, 1.2)).max() < 0.12, move_point(m.T, *was)
@@ -241,7 +241,7 @@ def bare_node(z):
     """A MapFrame without a node: only what a ride touches, the device at height z."""
     m = MapFrame.__new__(MapFrame)
     m.T, m.bridge, m.ride_z0, m.arriving, m.beside, m.floors = IDENTITY, None, None, None, [], []
-    m.landings, m.landed = [], None
+    m.landings, m.landed, m.stop, m.steps = [], None, None, collections.deque()
     m.z_out, m.late_step, m.leaving = None, 0.0, None
     m.up, m.leaned, m.refit, m.level_t = None, [0.0, 0.0, 0.0, 0.0], None, 0.0
     m.q_hist, m.car, m.inst = collections.deque(), CarWalls(), 0
@@ -377,6 +377,50 @@ def test_a_landing_is_one_storey_and_one_lift():
     m.gen, m.boot, m.det, m.trail, m.z_hist, m.q_hist = 0, 1, RideDetectorStub(), collections.deque(), collections.deque(), collections.deque()
     m._new_map("asked")
     assert m.landings == [] and m.landed is None
+
+
+def test_a_ride_from_the_floor_the_last_one_ended_on_is_counted_from_there_if_no_stairs_were_walked():
+    # The field: down to the street by lift, 90 m out of doors and back at a run, and up by the
+    # car across the lobby, 5.6 m from the one come down in. Point-LIO came back 2.4 m lower.
+    def trip(walk, board=(6.4, 10.4)):
+        m = bare_node(-3.5)
+        m.last.update(x=2.4, y=14.2)
+        m.ride_z0 = m._landing(2.4, 14.2, -18.5, True)[2]
+        m._ride_ended(-14.0)
+        assert abs(m.last["z"] + 32.5) < 1e-9 and m.stop == [2.4, 14.2, -32.5]
+        for x, y, z in walk:
+            m._on_one_floor(x, y, z)
+        m.last.update(x=board[0], y=board[1], z=walk[-1][2])
+        return m, m._landing(board[0], board[1], walk[-1][2], True)[2]
+
+    out = [(2.4 - d, 14.2, -32.5 - 2.4 * d / 90) for d in np.arange(0.0, 45.0, 0.4)]
+    back = [(2.4 - 45.0 + d, 14.2, -32.5 - 1.2 - 2.4 * d / 90) for d in np.arange(0.0, 45.0, 0.4)]
+    m, z0 = trip(out + back)
+    assert abs(z0 + 32.5) < 1e-9 and len(m.landings) == 2, z0
+    m.ride_z0 = z0
+    m._ride_ended(32.9)
+    assert abs(m.last["z"] - 0.4) < 1e-9
+    # Standing about does not make a path of the pose's wandering, nor stairs of it.
+    rng = np.random.default_rng(3)
+    m, z0 = trip(out + back + [(2.4 + 0.03 * a, 14.2 + 0.03 * b, -34.9 + 0.03 * c) for a, b, c in rng.normal(size=(3000, 3))])
+    assert abs(z0 + 32.5) < 1e-9 and m.steps[-1][0] < 110.0
+    # A ride ending there is another matter: where it comes out is what was to be found.
+    assert m._landing(6.4, 10.4, -34.9)[2] == -34.9
+    # Down the stairs meanwhile, 2.4 m in 9 m of path: the storey below.
+    stairs = [(2.4 + 0.5 * d, 14.2, -32.5) for d in np.arange(0.0, 6.0, 0.4)] + \
+             [(5.4 + 0.2 * d, 16.0, -32.5 - 2.4 * d / 9) for d in np.arange(0.0, 9.0, 0.3)]
+    m, z0 = trip(stairs)
+    assert m.stop is None and abs(z0 + 34.9) < 0.1 and len(m.landings) == 3
+    # No stairs, but 30 m off at the end, or more than a storey lower: not the landing left.
+    m, z0 = trip(out[:80], board=(2.4 - 32.0, 14.2))
+    assert m.stop is not None and abs(z0 - out[79][2]) < 1e-9
+    m, z0 = trip([(2.4 - d, 14.2, -32.5 - 3.0 * d / 90) for d in np.arange(0.0, 90.0, 0.4)], board=(6.4, 10.4))
+    assert m.stop is not None and abs(z0 + 35.49) < 0.02, z0
+    # The frame laid on a floor mapped before goes up or down; the device has not.
+    m, _ = trip(out[:20])
+    assert len(m.steps) == 20
+    m._lay_on(Floor(0.0), np.zeros((0, 3), np.float32), (0.0, 0.0, 0.0), None, 1.0, False, found=(0.0, 0.0, 0.0, 1.0))
+    assert not m.steps and m.stop is not None
 
 
 class RideDetectorStub:

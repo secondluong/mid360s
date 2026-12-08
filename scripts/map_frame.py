@@ -148,6 +148,10 @@ ARRIVE_M = 2.5         # a lift's stop this close to it may be at that floor too
                        # less than a storey, and the height walked out of doors has come back 1.8 m out
 LANDING_NEAR_M = 5.0   # a ride beginning or ending this near, in plan, where one did before,
 LANDING_SAME_M = 1.5   # and this near in height, is at that landing again (_landing)
+BANK_M = 10.0          # a ride beginning this near, in plan, where the last one ended, with no stairs walked since
+STOREY_M = 2.8         # and less than a storey from it in height, begins on the floor that one ended on
+STAIRS_M = 1.0         # the height changing by this much
+STAIRS_RUN_M = 8.0     # within this much of path is the stairs, or a ramp, and no level floor (_on_one_floor)
 WALKED_SEEN = 100      # a floor walked back to is fitted to if it was drawn in this many scans (20 s): not a
                        # landing of the stairs
 WALKED_TRIES = 8       # times over, REFIT_CLOUDS scans each: the way back to what was drawn may be through
@@ -976,6 +980,8 @@ class MapFrame:
         self.floors = []       # every Floor walked on in this map; a staircase is a few
         self.landings = []     # [x, y, z] of the device wherever a lift ride began or ended (_landing)
         self.landed = None     # the one the last ride ended at, if it was not known before
+        self.stop = None       # the one the last ride ended at, until stairs are walked (_on_one_floor)
+        self.steps = collections.deque()   # (path m, x, y, z) of the last STAIRS_RUN_M walked
         self.arriving = None   # a Floor known from before, after a ride that ended at its level
         self.beside = []       # and those a ride ended within ARRIVE_M of, nearest first (_which_floor)
         self.refit = None      # that Floor and the scans since, until it is fitted a second time
@@ -1109,7 +1115,7 @@ class MapFrame:
         if self.late_step:
             # Still on its way to the floor the last ride ended at: from there.
             self.ride_z0, self.late_step = self.last["z"], 0.0
-        self.ride_z0 = self._landing(self.last["x"], self.last["y"], self.ride_z0)[2]
+        self.ride_z0 = self._landing(self.last["x"], self.last["y"], self.ride_z0, True)[2]
         self.landed = None
         self._in_a_car_at(self.ride_z0)
         rospy.logwarn("[map-frame] lift ride — restarting Point-LIO, holding the pose meanwhile")
@@ -1353,9 +1359,10 @@ class MapFrame:
         do not say, or it is not a ride that is carried over."""
         return (self.car.turned(since, stamp) or 0.0) if since is not None else 0.0
 
-    def _landing(self, x, y, z):
-        """The lift landing the device is at, a ride beginning or ending
-        here: [x, y, z] as it was when a ride last did, or as now if none did.
+    def _landing(self, x, y, z, boarding=False):
+        """The lift landing the device is at, a ride beginning (boarding) or
+        ending here: [x, y, z] as it was when a ride last did, or as now if
+        none did.
 
         A ride's height is the accelerometer's and good to 0.2 m in 30. The
         height between two rides is Point-LIO's, and that drifts: 160 m
@@ -1370,9 +1377,29 @@ class MapFrame:
         Near in plan is wide: the cars of one bank stop at the same heights,
         and what tells one landing from the next is the height. Storeys are
         2.8 m apart or more, so LANDING_SAME_M is the nearer one of two.
+
+        That is not far enough for a run. Out of a lift, 90 m out of doors
+        and back at 3.5 m/s, and into the car across the lobby from it, 5.6 m
+        away: Point-LIO had the height 2.4 m lower (1.9 m, the same recording
+        replayed; its map lay 4° off level by then). No landing was known
+        there, the ride up nine storeys came out 2.1 m under the floor the
+        walk began on and 1.4 m over the one below, where a ride had begun,
+        and that is where the floor was drawn: two storeys alike, one on the
+        other. But no stairs had been walked since the ride down (self.stop,
+        _on_one_floor), so the floor was the one that ride had ended on,
+        whatever the height had done: for a ride beginning there, the height
+        is that landing's. Within BANK_M of it, where it is one bank of
+        lifts; further off the ground may well lie lower.
         """
         near = [at for at in self.landings
                 if math.hypot(at[0] - x, at[1] - y) < LANDING_NEAR_M and abs(at[2] - z) < LANDING_SAME_M]
+        at = self.stop
+        if not near and boarding and at is not None and \
+                math.hypot(at[0] - x, at[1] - y) < BANK_M and abs(at[2] - z) < STOREY_M:
+            rospy.logwarn("[map-frame] no stairs walked since the last ride ended %.1f m from here: the same floor, "
+                          "and the height is taken from then, %+.2f m from where Point-LIO has it now",
+                          math.hypot(at[0] - x, at[1] - y), at[2] - z)
+            return at
         if not near:
             self.landings.append([x, y, z])
             return self.landings[-1]
@@ -1382,6 +1409,33 @@ class MapFrame:
                           "%+.2f m from where Point-LIO has it now", at[2] - z)
         return at
 
+    def _on_one_floor(self, x, y, z):
+        """A pose, map frame, between two rides: once the device has been on
+        stairs, where the last ride ended is no longer the floor it is on
+        (self.stop, _landing).
+
+        Stairs are height for path: on two recorded walks the height changed
+        by 3.0–3.3 m within 8 m walked on every flight, and by 0.5 m at most
+        anywhere else, indoors, out of doors at a run, and with Point-LIO's
+        height running off as above (0.4 m). A ramp of 1 in 8 is taken for
+        stairs too, and rightly: it leads to another storey as well.
+        """
+        if self.stop is None:
+            return
+        w = self.steps
+        if w and math.hypot(x - w[-1][1], y - w[-1][2]) < 0.25 and abs(z - w[-1][3]) < 0.25:
+            return   # standing: what the pose wanders by is no path
+        s = w[-1][0] + math.hypot(x - w[-1][1], y - w[-1][2]) if w else 0.0
+        w.append((s, x, y, z))
+        while w[0][0] < s - STAIRS_RUN_M:
+            w.popleft()
+        zs = [r[3] for r in w]
+        if max(zs) - min(zs) > STAIRS_M:
+            rospy.loginfo("[map-frame] %.1f m up or down within %.0f m walked: stairs — the floor is no longer "
+                          "the one the last ride ended on", max(zs) - min(zs), STAIRS_RUN_M)
+            self.stop = None
+            w.clear()
+
     def _ride_ended(self, dh):
         if self.ride_z0 is None:
             return
@@ -1389,6 +1443,8 @@ class MapFrame:
         known = len(self.landings)
         at = self._landing(here["x"], here["y"], self.ride_z0 + dh)
         self.landed = at if len(self.landings) > known else None   # where it is, is still to be fitted (_lay_on)
+        self.stop = at
+        self.steps.clear()
         z = at[2]
         self.ride_z0 = None
         near = self._floor_at(z, new=False)
@@ -1442,7 +1498,7 @@ class MapFrame:
             self.leaving["clouds"] = []
         if self.refit and self.refit.get("join"):
             self.refit = None
-        self.ride_z0 = self._landing(self.last["x"], self.last["y"], self.last["z"])[2]
+        self.ride_z0 = self._landing(self.last["x"], self.last["y"], self.last["z"], True)[2]
         self._in_a_car_at(self.ride_z0)
         self._ride_ended(dh)
         if self.arriving:
@@ -1594,6 +1650,7 @@ class MapFrame:
                          "shake": self.shake.now, "stamp": msg.header.stamp, "child": msg.child_frame_id}
             self.trail.append(self.last)
             if self.ride_z0 is None:
+                self._on_one_floor(x, y, z)
                 self.climb.pose(stamp, z)
             else:
                 self.climb.forget()   # in a moving car the pose's height is not the device's
@@ -1978,6 +2035,7 @@ class MapFrame:
         move = shift_frame(IDENTITY, yaw, here, (dx, dy, up[0] + up[1] * px + up[2] * py), up[1:])
         self.T = (q_mul(move[0], self.T[0]), move_point(move, *self.T[1]))
         self.q_hist.clear()   # those were in the frame as it was (_orientation_for_ride)
+        self.steps.clear()    # and so were these: the frame went up or down, not the device (_on_one_floor)
         if level and self.landed is not None:
             # The landing this ride ended at was put down where dead reckoning had the device.
             self.landed[:] = move_point(move, *self.landed)
@@ -1996,7 +2054,8 @@ class MapFrame:
         self.leaving = None
         self.floors, self.arriving, self.beside, self.refit = [], None, [], None
         self.inst += 1
-        self.landings, self.landed = [], None
+        self.landings, self.landed, self.stop = [], None, None
+        self.steps.clear()
         self.up, self.raw_off = None, None
         self.leaned = [0.0, 0.0, 0.0, 0.0]
         self.lost = False
