@@ -20,7 +20,9 @@ Which way is up comes from the accelerometer (Plumb): the new frame is tilted,
 about where it was tied, until gravity is straight down in it (_level). With
 MAP_KEEP_LEVEL=true the frame is also tilted on as Point-LIO's own map leans
 (_keep_level); in the field that did as much harm as good, so it is off unless
-asked for.
+asked for. With MAP_LEVEL_NEW=true a map begun on a wearer walking is levelled
+once as well (_begun); on the one such walk recorded that put the height no
+nearer, so it too is off unless asked for.
 When the lift stops at a floor that was mapped before, the new instance's frame
 is then fitted to that map by the walls and the ceiling (Floor, _back_on_floor).
 So it is when such a floor is walked back to, by the stairs, with a Point-LIO
@@ -77,6 +79,7 @@ SCAN_TOPIC = os.environ.get("DRIVER_CLOUD_TOPIC", "/livox/lidar")   # the lidar'
 LIO_NODE = os.environ.get("LIO_NODE", "/laserMapping")
 ACT = os.environ.get("ELEVATOR_GUARD", "watch") == "true"
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
+LEVEL_NEW = ACT and os.environ.get("MAP_LEVEL_NEW", "false") == "true"     # off: see _begun
 KEEP_MAP = ACT and os.environ.get("MAP_KEEP_ON_RESTART", "true") != "false"   # see _hold
 MAX_SPEED = float(os.environ.get("LIO_MAX_SPEED_MPS", "10"))   # as lio_watchdog.py: faster is Point-LIO lost
 MAX_RANGE = float(os.environ.get("LIO_MAX_RANGE_M", "5000"))   # as lio_watchdog.py: further from where its map began
@@ -130,6 +133,8 @@ EXIT_POSES = 80        # poses outside the car before the heading is taken again
 EXIT_MEAN = 20         # of which the last so many are averaged
 EXIT_GIVE_UP_S = 40.0  # after the ride: not out of the car that long by then, the heading stays
 LEVEL_MAX_DEG = 10.0   # a tilt beyond this is not believed of the accelerometer (_level)
+NEW_LEVEL_S = 10.0     # so long after a map is begun its frame is levelled by the accelerometer, once (_begun),
+NEW_LEVEL_DEG = 1.0    # if it lies this far off level: less is what the accelerometer reads wrong on a walker
 LEVEL_EVERY_S = 1.0    # how often the frame is tilted on (_keep_level),
 LEVEL_WINDOW_S = 16    # by what the accelerometer read over the last so many seconds,
 LEVEL_STEP_DEG = 0.2   # and by this much at most: Point-LIO's map leaned 0.03 °/s outdoors, 0.1 °/s fresh from a car
@@ -981,6 +986,8 @@ class MapFrame:
         self.landings = []     # [x, y, z] of the device wherever a lift ride began or ended (_landing)
         self.landed = None     # the one the last ride ended at, if it was not known before
         self.stop = None       # the one the last ride ended at, until stairs are walked (_on_one_floor)
+        self.fresh = None      # a map just begun, until it has been levelled (_begun): when, where, scans kept
+        self.fresh_due = LEVEL_NEW   # the next pose begins one
         self.steps = collections.deque()   # (path m, x, y, z) of the last STAIRS_RUN_M walked
         self.arriving = None   # a Floor known from before, after a ride that ended at its level
         self.beside = []       # and those a ride ended within ARRIVE_M of, nearest first (_which_floor)
@@ -1633,10 +1640,19 @@ class MapFrame:
                 self.up = Plumb(stamp)
             self.up.add_pose(stamp, p.x, p.y, p.z)
             self.raw_off = (stamp, q_mul(q, q_inv(self.gyro.at(stamp))))
+            if self.fresh_due:
+                # Scans are kept back only if the device is carried at a walk: lying still, the map is level.
+                self.fresh_due = False
+                self.fresh = {"t": stamp, "at": (p.x, p.y, p.z), "clouds": [] if self.shake.now > 0.5 else None}
+            if self.fresh and (self.ride_z0 is not None or self.leaving):
+                self.fresh = None   # another instance already: that one is levelled where it is tied on
             if self.ride_z0 is not None:
                 pass   # in a moving car: the frame stays as it is
             elif self.leaving:
                 held_back = self._leave_car(now, outside, stamp, (p.x, p.y, p.z), q)
+            elif self.fresh:
+                if stamp - self.fresh["t"] >= NEW_LEVEL_S:
+                    held_back = self._begun()
             elif KEEP_LEVEL and not self.refit and stamp - self.level_t >= LEVEL_EVERY_S:
                 self.level_t = stamp
                 self._keep_level()
@@ -1776,6 +1792,60 @@ class MapFrame:
         self.leaned[2:] = self.leaned[:2]
         rospy.loginfo("[map-frame] levelled by the accelerometer: the map lay %.1f° off (a level floor "
                       "rose %+.3f, %+.3f m/m in it)", up[2], -up[0], -up[1])
+
+    def _begun(self):
+        """A map was begun NEW_LEVEL_S ago: level its frame by the accelerometer
+        if it lies off level, about where it began. Returns the scans kept
+        back since as map points (n, 3), or None.
+
+        A Point-LIO started with the device lying still has its map level to
+        a degree or so. The board switched on in a wearer's hand out of
+        doors, he walking, it lay 2.0–2.7° off from the first second to the
+        lift 150 m on. (lio_imu.py keeps a "down" for a Point-LIO started in
+        mid-walk, but has none yet when it has itself only just started:
+        Down.sure.) An instance that comes up later is levelled once it has
+        settled (_leave_car, _joined); the one a map begins with is not. That
+        day it was one tied on 7 s before "asked to start again", which
+        dropped the levelling it had coming.
+
+        About where it began: that is the map's origin, and the tilt has been
+        there since. Not under NEW_LEVEL_DEG, which a still start is within
+        and the reading on a walker is good to. What was drawn before this is
+        drawn tilted, so on a wearer the scans are kept back until now
+        (on_cloud); the track of those seconds stays as it went out.
+
+        Off unless asked for (MAP_LEVEL_NEW=true). It does what it says: on
+        that walk replayed, 2.7° were taken out 10 s in. But the height at
+        the lift, 67 m from the start, was no nearer for it. Two Point-LIOs
+        had that walk, the one in the field and the one of the replay, their
+        maps leaning different ways:
+
+                                                 field    replay
+            as Point-LIO had it                  −1.2 m   −0.0 m
+            levelled here, once, 10 s in         −2.1 m   −1.8 m
+            the same by what was read 60 s in    −0.6 m   −0.4 m
+            along the plumb line, all the way    −0.7 m   −0.8 m
+            one lean fitted to all 90 s          −1.2 m   −1.1 m
+
+        What the ground really does there is not known; the last two rows are
+        the best there is, and they are 0.5 m apart. One reading of 8 s on a
+        walker is good to 0.4° or so, which is 0.5 m at that distance, and
+        what was read went on changing by 1.2° on the way, the same in both
+        maps: levelled by the first of it, both came out lowest of all. (An
+        offset fixed in the device would do that as it turns, and one of 0.4°
+        fits this walk, but none fits the other walks recorded: 0.2–0.7°,
+        every way round.)
+        """
+        fr, self.fresh = self.fresh, None
+        up = self._up_in_map()
+        if up is not None and up[2] >= NEW_LEVEL_DEG:
+            rospy.logwarn("[map-frame] the map was begun %.1f° off level, as Point-LIO is when started on a "
+                          "wearer walking — levelled about where it began", up[2])
+            self._level(fr["at"])
+        if not fr["clouds"]:
+            return None
+        xyz = thin(np.concatenate(fr["clouds"]))
+        return xyz @ np.asarray(q_matrix(self.T[0]), np.float32).T + np.asarray(self.T[1], np.float32)
 
     def _keep_level(self):
         """Point-LIO's map leans as it goes; tilt the frame on by as much, so
@@ -2055,6 +2125,7 @@ class MapFrame:
         self.floors, self.arriving, self.beside, self.refit = [], None, [], None
         self.inst += 1
         self.landings, self.landed, self.stop = [], None, None
+        self.fresh, self.fresh_due = None, LEVEL_NEW
         self.steps.clear()
         self.up, self.raw_off = None, None
         self.leaned = [0.0, 0.0, 0.0, 0.0]
@@ -2098,6 +2169,12 @@ class MapFrame:
                     lv["clouds"] = lv["clouds"][1 - JOIN_CLOUDS:] + [thin(cloud_xyz(msg))]
                 elif self.arriving or self.beside:
                     lv["clouds"] = lv["clouds"][1 - FLOOR_CLOUDS:] + [cloud_xyz(msg)]
+                return
+            if self.fresh_due:
+                return   # a scan ahead of the first pose of a map: whether it is to be kept back is not yet known
+            if self.fresh and self.fresh["clouds"] is not None:
+                # A map begun on a wearer: sent as one once its frame has been levelled (_begun).
+                self.fresh["clouds"] = self.fresh["clouds"][1 - JOIN_CLOUDS:] + [thin(cloud_xyz(msg))]
                 return
             T, msg.header.frame_id = self.T, self.frame
             z = self.last["z"] if self.last else None

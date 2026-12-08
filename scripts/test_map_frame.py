@@ -760,19 +760,20 @@ class Sent:
 
 
 @contextlib.contextmanager
-def a_node(keep=True):
+def a_node(keep=True, level_new=False):
     """A MapFrame as main() makes it, acting on what it sees, with no ROS behind it."""
-    was = (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP)
+    was = (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW)
     clock = map_frame.time = Clock()
     rospy.Publisher, rospy.Subscriber = (lambda *a, **k: Sent()), (lambda *a, **k: None)
-    map_frame.ACT, map_frame.KEEP_MAP = True, keep
+    map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW = True, keep, level_new
     try:
         m = MapFrame()
         m.kills = []
         m._kill_lio = lambda: m.kills.append(clock.t)
         yield m, Carried(m, clock)
     finally:
-        map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP = was
+        (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP,
+         map_frame.LEVEL_NEW) = was
 
 
 class Carried:
@@ -793,6 +794,7 @@ class Carried:
         self.vz = 0.0                    # m/s: up or down the stairs
         self.scans = False               # the lidar's own scans of `world` are fed as well (on_scan)
         self.gyro_off = 0.0              # rad/s the gyro reads about the vertical with the device at rest
+        self.lean = None                 # how the running instance's frame is tilted in the world, a quaternion
 
     def restart(self, yaw0=0.0):
         """A new instance: its frame starts where the device is, turned by yaw0."""
@@ -801,7 +803,8 @@ class Carried:
     def raw(self, pts):
         c, s = math.cos(-self.yaw0), math.sin(-self.yaw0)
         d = np.asarray(pts, np.float64) - self.origin
-        return np.stack([c * d[:, 0] - s * d[:, 1], s * d[:, 0] + c * d[:, 1], d[:, 2]], axis=1)
+        d = np.stack([c * d[:, 0] - s * d[:, 1], s * d[:, 0] + c * d[:, 1], d[:, 2]], axis=1)
+        return d if self.lean is None else d @ np.asarray(map_frame.q_matrix(self.lean))   # its inverse, by rows
 
     def go(self, seconds, v=(0.0, 0.0), lio=True, imu=True, turn=0.0, pose=None, rise=0.0):
         """Carry on for so long at v m/s, turning at `turn` rad/s, the way walked
@@ -851,6 +854,8 @@ class Carried:
                 p, o = msg.pose.pose.position, msg.pose.pose.orientation
                 p.x, p.y, p.z = float(x), float(y), float(z)
                 o.x, o.y, o.z, o.w = quat(self.roll(self.t - 0.05), 0.0, self.heading - self.yaw0)
+                if self.lean is not None:
+                    o.x, o.y, o.z, o.w = q_mul(q_inv(self.lean), (o.x, o.y, o.z, o.w))
                 self.seq += 1
                 self.m.on_odom(msg)
             said = len(self.m.pub_odom.msgs)
@@ -1328,6 +1333,71 @@ def test_asked_to_start_again_it_is_a_new_map():
         dev.go(1.0, v=(1.0, 0.0))
         raw = dev.raw([dev.at])[0]
         assert dev.shown()[0] != name and close(dev.shown()[1:4], raw, 1e-6) and m.bridge is None
+
+
+def test_a_map_begun_on_a_wearer_walking_is_levelled_once_and_its_scans_kept_until_then():
+    # The board switched on in the hand, out of doors, the wearer walking: Point-LIO took half a
+    # second of his strides for straight down, and its map lay 2.5° off for the 150 m to the lift.
+    rng = np.random.default_rng(31)
+    lean = q_turn((math.radians(2.0), math.radians(-1.5), 0.0))
+
+    def begun(walking, lean, asked=True):
+        with a_node(level_new=asked) as (m, dev):
+            dev.world, dev.lean, dev.at = room(rng, 60000), lean, (1.0, 1.0, 1.2)
+            v = (0.4, 0.05) if walking else (0.0, 0.0)
+            dev.go(1.0, v=v, lio=False)                  # the IMU is heard before Point-LIO is
+            dev.restart()
+            dev.go(9.5, v=v)
+            early = (asked and m.fresh is not None, len(m.pub_cloud.msgs), m.T == IDENTITY)
+            dev.go(1.0, v=v)
+            assert m.fresh is None
+            sent = len(m.pub_cloud.msgs)
+            dev.go(8.0, v=(0.4, 0.05))
+            return m, dev, early, sent
+
+    # In the map as Point-LIO has it a level floor climbs or sinks; levelled, it is at the height it began at.
+    m, dev, early, sent = begun(True, lean)
+    assert early == (True, 0, True) and sent >= 1, (early, sent)
+    assert abs(dev.raw([dev.at])[0][2]) > 0.15 and abs(dev.shown()[3]) < 0.04, (dev.raw([dev.at])[0], dev.shown())
+    assert close(move_point(m.T, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 5e-3)       # about where it began
+    # What was kept back is drawn level too, and all of it: the floor seen in the first seconds lies flat.
+    first = cloud_xyz(m.pub_cloud.msgs[0])
+    low = float(first[:, 2].min())                 # 1.2 m under the device; tilted, 0.3 m lower at the far end
+    assert len(first) > 5000 and -1.27 < low < -1.13, (len(first), low)
+    assert m.floors and len(m.floors[0].cells) > 300
+    # Begun level on a walker, or the device lying still: nothing is turned, and lying still nothing is kept back.
+    m, dev, early, sent = begun(True, None)
+    assert early == (True, 0, True) and sent >= 1 and close(m.T[0], IDENTITY[0], 3e-3), m.T
+    m, dev, early, sent = begun(False, None)
+    assert early[1] >= 90 and m.T == IDENTITY
+    # Lying still but its map off level all the same (the IMU away as Point-LIO started): levelled, nothing kept.
+    m, dev, early, sent = begun(False, lean)
+    assert early[1] >= 90 and abs(dev.shown()[3]) < 0.04, dev.shown()
+    # Not asked for (MAP_LEVEL_NEW), the map is as Point-LIO has it, and drawn from its first scan.
+    m, dev, early, sent = begun(True, lean, asked=False)
+    assert early[1] >= 90 and m.T == IDENTITY and abs(dev.shown()[3] - dev.raw([dev.at])[0][2]) < 1e-6
+    # A ride in those seconds, or a Point-LIO come up again: that one is levelled where it is tied on.
+    with a_node(level_new=True) as (m, dev):
+        dev.lean = lean
+        dev.go(1.0, v=(0.4, 0.05), lio=False)
+        dev.restart()
+        dev.go(5.0, v=(0.4, 0.05))
+        assert m.fresh and m.fresh["clouds"] is not None
+        dev.go(4.0, v=(0.4, 0.05), lio=False)
+        dev.restart()
+        dev.go(1.0, v=(0.4, 0.05))
+        assert m.leaving and m.fresh is None
+    # And a new map begins it again.
+    with a_node(level_new=True) as (m, dev):
+        dev.go(20.0)
+        assert m.fresh is None and not m.fresh_due
+        m.on_recalibrate(Bool(data=True))
+        assert m.fresh_due
+        dev.lean = lean
+        dev.restart()
+        dev.go(11.0, v=(0.4, 0.05))
+        dev.go(8.0, v=(0.4, 0.05))
+        assert abs(dev.shown()[3]) < 0.04 and abs(dev.raw([dev.at])[0][2]) > 0.15
 
 
 def in_the_lobby(m, dev, rng):
