@@ -24,7 +24,7 @@ def pushes(*segments):
 
 def run(acc, seconds, lio_follows=False, shake=0.03, bias=(0.0, 0.0, 0.0),
         pitch=lambda t: 0.3, walk=None, lio=True, reach=lambda t: 1.3, seed=1, log=None,
-        spin=lambda t: 0.0, shake_walk=1.5):
+        spin=lambda t: 0.0, shake_walk=1.5, det=None):
     """Hold the device `pitch` rad nose-up and move it vertically by `acc`.
 
     spin: rad/s the holder turns on the spot.
@@ -33,10 +33,11 @@ def run(acc, seconds, lio_follows=False, shake=0.03, bias=(0.0, 0.0, 0.0),
     walk: (t_from, t_to, m/s) horizontal walking, with a walker's shake
     (shake_walk m/s² of noise; the 1.5 is far rougher than the walks recorded).
     reach: how far the lidar sees sideways, m (a lift car: about 1.3).
+    det: the detector to feed, if not a new one.
     log: a file to write what the detector is fed, in map_frame's format.
     """
     rng = random.Random(seed)
-    det = RideDetector()
+    det = det or RideDetector()
     events = []
     v = h = x = 0.0
     dt = 1.0 / HZ
@@ -224,6 +225,69 @@ def test_walking_and_stopping_is_not_a_lift():
 def test_tilting_a_biased_accelerometer_is_not_a_lift():
     pitch = lambda t: 0.1 + 0.8 * min(max((t - 6) / 1.5, 0.0), 1.0)
     assert "start" not in kinds(run(pushes(), 25, pitch=pitch, bias=(0.15, 0.0, -0.1))[0])
+
+
+def strides(t0, t1, level, then):
+    """A run from t0 to t1, as the accelerometer has it: `level` m/s² off what
+    it reads at rest, heaving, and after it the pushes of `then`."""
+    def acc(t):
+        if t0 <= t < t1:
+            return level + 0.3 * math.sin(2 * math.pi * 0.15 * t)
+        return then(t - t1) if t >= t1 else 0.0
+    return acc
+
+
+def test_a_run_does_not_move_the_level_at_rest():
+    # Recorded: 40 s at 3.5 m/s read 0.2 to 0.6 m/s² under the level at rest
+    # (1.0 in a stride), strides running into one push of 8 s and more — "a
+    # step of the bias", and the middle of a stride became the level. In the
+    # lift 30 s later the car's start then read as a stop, its stop as a start
+    # the other way, and 25 m of height were lost. The level is what it was
+    # before the run.
+    acc = strides(6, 46, -0.8, pushes((4, 0), (2.5, 0.6), (10, 0), (2.5, -0.6)))
+    det = RideDetector()
+    run(acc, 46, walk=(6, 46, 3.3), shake_walk=2.0, reach=lambda t: 15.0, det=det)
+    assert abs(det._base) < 0.05, det._base
+    events, _ = run(acc, 72, walk=(6, 46, 3.3), shake_walk=2.0, reach=lambda t: 15.0 if t < 48 else 1.3)
+    rides = [e for e in events if e[0] != "reject"]
+    assert kinds(rides) == ["start", "stop"], events
+    assert abs(rides[0][1] - 50.0) < 0.5 and abs(rides[1][1] - 0.6 * 2.5 * 12.5) < 0.5, events
+
+
+def test_a_push_turned_down_where_there_is_no_car_is_not_a_ride_to_be_stopped():
+    # The device let down a little while waiting for the lift, in the lobby:
+    # turned down, the lidar sees a room. The lift that is then taken starts
+    # with a push the other way, which is no "stop of a ride not followed":
+    # the lidar went on seeing a room after that push,
+    wait = pushes((5, 0), (2, -0.5), (0.4, 2.5), (12.6, 0), (1.5, 0.8), (6, 0), (1.5, -0.8))
+    events, _ = run(wait, 36, reach=lambda t: 6.0 if t < 15 else 1.3)
+    assert kinds(events) == ["reject", "start", "stop"] and "wider than a lift car" in events[0][1], events
+    assert abs(events[2][1] - 9.0) < 0.4, events
+    # or, where it is all as narrow as a car, the device went further than one is wide.
+    events, _ = run(wait, 36, reach=lambda t: 2.6 if t < 8 else 1.3, walk=(8, 13, 0.8))
+    rides = [e for e in events if e[0] != "reject"]
+    assert kinds(rides) == ["start", "stop"] and abs(rides[1][1] - 9.0) < 0.4, events
+
+
+def test_the_level_at_rest_is_not_taken_from_a_walk():
+    # Switched on while walking: what is read then is a stride. The first
+    # second held still gives the level, in time for the lift 3 s later.
+    acc = strides(0, 8, -0.3, pushes((3, 0), (1.5, 0.8), (6, 0), (1.5, -0.8)))
+    events, _ = run(acc, 26, walk=(0, 8, 1.2), reach=lambda t: 6.0 if t < 9 else 1.3)
+    rides = [e for e in events if e[0] != "reject"]
+    assert kinds(rides) == ["start", "stop"] and abs(rides[1][1] - 9.0) < 0.4, events
+
+
+def test_the_level_at_rest_outlives_a_reset():
+    # A new map is asked for on the move: the detector starts again, the
+    # sensor is the same one.
+    det = RideDetector()
+    run(pushes(), 6, bias=(0.0, 0.0, -0.09), det=det)
+    level = det._base
+    det.reset()
+    acc = strides(0, 8, -0.3, pushes((3, 0), (1.5, 0.8), (6, 0), (1.5, -0.8)))
+    run(acc, 7, bias=(0.0, 0.0, -0.09), walk=(0, 8, 1.2), det=det)
+    assert abs(det._base - level) < 0.01, (det._base, level)
 
 
 def test_no_point_lio_no_verdict():

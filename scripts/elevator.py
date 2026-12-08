@@ -19,6 +19,13 @@ the lidar still sees a car and Point-LIO no change of height, the ride is
 reported then, as "late". Nor does moving about in the car end a ride that
 was seen to start: only leaving the car does.
 
+A push is measured from what the accelerometer reads at rest, and that level
+is only taken while the device is at rest: held still, or stood in a car. A
+walk shakes around it; a run reads 0.2 to 0.6 m/s² under it for as long as it
+lasts, which taken for the level made a car starting 30 s later look like one
+stopping. Nor is a push that was turned down the start of anything once the
+device has walked on, or stayed in a room: the next one is then judged afresh.
+
 No ROS and no numpy, so the logic can be tested anywhere.
 """
 
@@ -35,6 +42,11 @@ class RideDetector:
     TILT_TAU_S = 2.0     # how fast "up" follows the accelerometer
     BASE_TAU_S = 5.0     # how fast the at-rest level follows bias drift
     WARMUP_S = 3.0
+    QUIET_MAX = 0.5      # m/s² RMS in the smoothing window: held still, or stood in a lift
+                         # (0.05 to 0.25, 0.5 moving about in the car). A walk is 1,
+                         # a run over 3, and neither says what the level at rest is:
+                         # a run read 0.2 to 0.6 under it for as long as it lasted.
+    QUIET_S = 1.0        # that still for this long, for a level never yet seen at rest
     A_GATE = 0.08        # m/s²: below this the car is not accelerating
     END_HOLD_S = 0.2     # quiet time that ends a push
 
@@ -69,6 +81,8 @@ class RideDetector:
     def __init__(self, car_max_m=2.5):
         # How far the lidar may reach sideways inside a car (see add_scan).
         self.car_max_m = car_max_m
+        self._base = None    # the sensor's own, so it outlives reset()
+        self._guess = True   # it was never yet taken with the device at rest
         self._poses = collections.deque()
         self._scans = collections.deque()
         self.reset()
@@ -83,9 +97,10 @@ class RideDetector:
         self._win = collections.deque()
         self._sum = 0.0
         self._sumsq = 0.0
-        self._base = None
+        self._t_rough = None     # when the device was last not quiet
         self._in_push = False
-        self._unmatched = None   # (t, v) of a lift-like push that was turned down
+        self._unmatched = None   # a lift-like push that was turned down: when, its speed, where,
+                                 # and the scans in a row since that reached past a car
         self._shadow = None      # that push followed on, when only the hand was against it
 
     @property
@@ -95,9 +110,11 @@ class RideDetector:
     def add_pose(self, t, x, y, z):
         """Point-LIO's pose, on the IMU clock, in a frame that survives restarts."""
         self._poses.append((t, x, y, z))
-        sh = self._shadow
+        sh, un = self._shadow, self._unmatched
         if sh and sh["pose"] and math.dist(sh["pose"][1:3], (x, y)) > self.car_max_m:
             self._shadow = None   # further than a car is wide: it was not a ride
+        if un and un["xy"] and math.dist(un["xy"], (x, y)) > self.car_max_m:
+            self._unmatched = None
         while self._poses[0][0] < t - 30.0:
             self._poses.popleft()
 
@@ -107,6 +124,11 @@ class RideDetector:
         self._scans.append((t, reach))
         if reach > self.car_max_m:
             self._shadow = None
+        un = self._unmatched
+        if un:
+            un["open"] = un["open"] + 1 if reach > self.car_max_m else 0
+            if un["open"] >= self.OPEN_SCANS:
+                self._unmatched = None   # a room, and still a room: it was not a ride
         while self._scans[0][0] < t - 30.0:
             self._scans.popleft()
 
@@ -133,9 +155,17 @@ class RideDetector:
         self._t = t
 
         mean, var = self._smooth(t, self._vertical(dt, ax, ay, az, gx, gy, gz))
+        quiet = var <= self.QUIET_MAX ** 2 and t - self._t_first >= self.BOX_S   # a window's worth to tell by
+        if not quiet or self._t_rough is None:
+            self._t_rough = t
         if t - self._t_first < self.WARMUP_S:
-            self._base = mean
+            if self._guess:   # else the level from before reset() is the better one
+                self._base = mean
             return []
+        if self._guess and self.state != RIDE and t - self._t_rough >= self.QUIET_S:
+            # At rest: this is the level. (Switched on while on the move, what
+            # was taken for it until now was a stride.)
+            self._base, self._guess, self.state = mean, False, IDLE
         u = mean - self._base
 
         events = []
@@ -147,7 +177,7 @@ class RideDetector:
                 self._shadow = None
         if self.state == IDLE:
             if abs(u) <= self.A_GATE:
-                if not sh:   # as in a ride: the level it began with
+                if quiet and not sh:   # not sh: as in a ride, the level it began with
                     self._base += (mean - self._base) * dt / self.BASE_TAU_S
             else:
                 self.state = PUSH
@@ -194,7 +224,12 @@ class RideDetector:
                     self._t_fast, self._slowed = t, None
                     events.append(("start", self._t0 - self.BOX_S / 2))
             elif t - self._t0 > self.PUSH_MAX_S:
-                self._base = mean
+                # A step of the bias — if the device is at rest. On a run the
+                # strides make one push of many, and the middle of a stride was
+                # taken for the level: 0.9 m/s² off, then 0.22, and with that
+                # the ride after it was missed (its start read as a stop).
+                if quiet:
+                    self._base, self._guess = mean, False
                 self.state = IDLE
 
         elif self.state == RIDE:
@@ -272,15 +307,21 @@ class RideDetector:
                 or self._t_open - self._t0 < self.PUSH_MIN_S):
             return None, None
         # The car stopping pushes just like a car starting the other way.
-        # After a start that was turned down, that is what the next push is.
+        # After a start that was turned down, that is what the next push is —
+        # for as long as the device may still be in that car. Once it has gone
+        # further than a car is wide, or the lidar has kept seeing a room, there
+        # was no ride to stop: strides on a run are turned down as pushes one
+        # after the other, and the lift taken a minute later started with the
+        # push that undoes them.
         prev, self._unmatched = self._unmatched, None
         sh, self._shadow = self._shadow, None
-        if prev and t - prev[0] < self.RIDE_MAX_S and -2.0 < self.v / prev[1] < -0.5:
+        if prev and t - prev["t"] < self.RIDE_MAX_S and -2.0 < self.v / prev["v"] < -0.5:
             return None, (sh and self._rode_unseen(t, sh)) or "the stop of a ride that was not followed"
         lidar = self._lidar_disagrees(t)
         busy = None if lidar else self._wearer_busy()
         if busy or lidar:
-            self._unmatched = (t, self.v)
+            at = self._poses[-1] if self._poses else None
+            self._unmatched = {"t": t, "v": self.v, "xy": at and at[1:3], "open": 0}
             if not lidar:
                 self._shadow = {"t0": self._t0, "v": self._v_all, "h": self._h_all,
                                 "pose": self._pose_at(self._t0 - self.BOX_S / 2)}
