@@ -24,6 +24,12 @@
  * A doorway that lies across two tiles comes as two pieces, end to end; no
  * post is stood where they meet.
  *
+ * A tile's windows ("w": x1, y1, x2, y2, the height of the sill and the
+ * height of the head) are the other holes in a wall, those nobody walks
+ * through: the wall is drawn up to the sill and from the head up, and the
+ * hole between gets a frame as a doorway does, in another colour. A head no
+ * lower than the wall is high leaves the window open to the top.
+ *
  * A tile's floor ("g": strips of x1, y1, x2, y2 along the middle and the
  * width across) is what has a ceiling over it, as far as that was seen:
  * a plate at the floor's height under the walls, a little see-through, so
@@ -33,6 +39,7 @@
   const THICK = 0.12;                 // m, a slab's thickness
   const LIGHT = [0.45, 0.25, 0.86];   // where the shading comes from (no lights needed in the scene)
   const FRAME = [1.0, 0.58, 0.12];    // a door frame's colour
+  const GLAZED = [0.16, 0.62, 1.0];   // a window frame's
   const DEEP = 0.2;                   // m, a frame is this deep: it stands proud of the wall
   const POST = 0.09;                  // m, how wide a frame's posts are and how high its beam
   const SILL = 0.04;                  // m, how high the sill lies
@@ -62,9 +69,10 @@
     });
     this.color = opts.color || [1, 1, 1];
     this.frame = opts.frame || FRAME;
+    this.glazed = opts.glazed || GLAZED;
     this.plate = opts.plate || PLATE;
     this.floors = new Map();   // id → {z, z0, z1}
-    this.tiles = new Map();    // "f/x/y" → {f, segs, doors, ground, mesh, floor}
+    this.tiles = new Map();    // "f/x/y" → {f, segs, doors, wins, ground, mesh, floor}
     this.band = null;
   }
 
@@ -80,19 +88,20 @@
     let doors = false;
     for (const t of msg.tiles || []) {
       const key = t.f + "/" + t.x + "/" + t.y;
-      const tile = this.tiles.get(key) || { f: t.f, segs: [], doors: [], ground: [], mesh: null, floor: null };
-      doors = doors || tile.doors.length > 0 || (t.d || []).length > 0;
+      const tile = this.tiles.get(key) || { f: t.f, segs: [], doors: [], wins: [], ground: [], mesh: null, floor: null };
+      doors = doors || tile.doors.length > 0 || (t.d || []).length > 0 || tile.wins.length > 0 || (t.w || []).length > 0;
       tile.segs = t.s || [];
       tile.doors = t.d || [];
+      tile.wins = t.w || [];
       tile.ground = t.g || [];
       this.tiles.set(key, tile);
       said.add(tile);
     }
     // Stood again: the tiles named; a floor whose height became better known;
-    // and, when a doorway came or went, every tile with doorways, for where
-    // two pieces of one doorway meet depends on the tile next to it.
+    // and, when a doorway or a window came or went, every tile with any, for
+    // where two pieces of one meet depends on the tile next to it.
     for (const tile of this.tiles.values()) {
-      if (said.has(tile) || moved.has(tile.f) || (doors && tile.doors.length)) this._build(tile);
+      if (said.has(tile) || moved.has(tile.f) || (doors && (tile.doors.length || tile.wins.length))) this._build(tile);
     }
     this._show();
   };
@@ -121,6 +130,12 @@
   WallLayer.prototype.doorCount = function () {
     let n = 0;
     for (const tile of this.tiles.values()) n += tile.doors.length;
+    return n;
+  };
+
+  WallLayer.prototype.windowCount = function () {
+    let n = 0;
+    for (const tile of this.tiles.values()) n += tile.wins.length;
     return n;
   };
 
@@ -157,12 +172,12 @@
     }
   };
 
-  // Whether the doorway d goes on past its end (0 or 1) in another piece.
-  WallLayer.prototype._goesOn = function (f, d, end) {
+  // Whether the doorway d (or the window: of = "wins") goes on past its end (0 or 1) in another piece.
+  WallLayer.prototype._goesOn = function (f, d, end, of) {
     const x = d[end * 2], y = d[end * 2 + 1];
     for (const tile of this.tiles.values()) {
       if (tile.f !== f) continue;
-      for (const o of tile.doors) {
+      for (const o of tile[of || "doors"]) {
         if (o === d) continue;
         if (Math.hypot(o[0] - x, o[1] - y) < JOIN || Math.hypot(o[2] - x, o[3] - y) < JOIN) return true;
       }
@@ -176,10 +191,10 @@
     const fl = this.floors.get(tile.f);
     if (!fl) return;
     this._plate(tile, fl);
-    if (!(tile.segs.length || tile.doors.length)) return;
+    if (!(tile.segs.length || tile.doors.length || tile.wins.length)) return;
     const z1 = fl.z1, h = THICK / 2;
     const pos = [], col = [];
-    const wall = this.color, frame = this.frame;
+    const wall = this.color, frame = this.frame, glazed = this.glazed;
     const quad = (a, b, d, e, n, c) => {
       // Shaded by which way the face looks, so that a corner reads as one.
       const s = 0.62 + 0.38 * Math.abs(n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
@@ -226,6 +241,26 @@
       }
       if (!this._goesOn(tile.f, d, 1)) {
         box([d[2] - ux * post, d[3] - uy * post, d[2], d[3]], DEEP / 2, fl.z0, head - POST, frame, frame, false);
+      }
+    }
+    for (const w of tile.wins) {
+      // Under a window the wall is there up to the sill, over it from the
+      // head up; what is seen of either from above is the frame's colour.
+      const sill = Math.min(Math.max(w[4], fl.z0), z1);
+      const head = Math.min(Math.max(w[5], sill), z1);
+      box(w, h, fl.z0, sill, wall, glazed, false);
+      box(w, h, head, z1, wall, glazed, true);
+      const len = Math.hypot(w[2] - w[0], w[3] - w[1]);
+      if (!(len > 1e-3) || head - sill < 2 * POST) continue;
+      const ux = (w[2] - w[0]) / len, uy = (w[3] - w[1]) / len;
+      box(w, DEEP / 2, sill, sill + SILL, glazed, glazed, false);
+      if (head < z1) box(w, DEEP / 2, head - POST, head, glazed, glazed, true);
+      const post = Math.min(POST, len / 2);
+      if (!this._goesOn(tile.f, w, 0, "wins")) {
+        box([w[0], w[1], w[0] + ux * post, w[1] + uy * post], DEEP / 2, sill + SILL, head - POST, glazed, glazed, false);
+      }
+      if (!this._goesOn(tile.f, w, 1, "wins")) {
+        box([w[2] - ux * post, w[3] - uy * post, w[2], w[3]], DEEP / 2, sill + SILL, head - POST, glazed, glazed, false);
       }
     }
     if (!pos.length) return;

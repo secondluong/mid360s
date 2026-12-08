@@ -38,11 +38,16 @@
 # on the server side). It never tries to restart roscore — that's the
 # Docker entrypoint's job.
 
+import fcntl
 import json
 import os
 import queue
+import signal
+import socket
+import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 from collections import deque
@@ -149,6 +154,15 @@ OFFLINE_BUFFER_MAX_BYTES = int(env("RELAY_OFFLINE_BUFFER_MAX_BYTES", str(1536 * 
 OFFLINE_CLOUD_HZ = float(env("RELAY_OFFLINE_CLOUD_HZ", "1.0"))
 OFFLINE_CLOUD_MAX_POINTS = int(env("RELAY_OFFLINE_CLOUD_MAX_POINTS", "800"))
 OFFLINE_CATCHUP_BYTES_PER_SEC = int(env("RELAY_OFFLINE_CATCHUP_BYTES_PER_SEC", str(2 * 1024 * 1024)))
+
+# A send that returned has put its bytes in the kernel's buffer, and what is
+# there when the link dies never arrives: seconds of it, as the buffer has to
+# be full and a send to have waited 5 s before one fails. The poses sent of
+# late are kept (Sender._recent), so many bytes of traffic back, and those the
+# other end has not acknowledged are sent again on the next connection.
+RESEND_KEEP_BYTES = 8 * 1024 * 1024     # more than a socket's send buffer grows to
+RESEND_MARGIN_BYTES = 16 * 1024         # ... and so much more than was unacknowledged: twice does no harm
+RESEND_BLIND_S = 10.0                   # where the kernel does not say how much that was
 
 FIX_ROUTES_SCRIPT = env("FIX_ROUTES_SCRIPT", "/opt/myview-relay/scripts/fix-routes.sh")
 
@@ -291,6 +305,21 @@ class Sender:
         self._greet_pending = False
         self._catchup_tokens = float(OFFLINE_CATCHUP_BYTES_PER_SEC)
         self._catchup_last_t = time.time()
+        # The poses reach MyView in the order they were made, every one of
+        # them: it draws the path through them as they come, and leaves a
+        # piece out where two in turn are more than 2 m apart. So while any
+        # wait on disk, those made since wait behind them (_behind), and
+        # what is still queued when the connection goes is put there first
+        # (_poses_to_disk). _order is held while a pose is put in either.
+        self._order = threading.Lock()
+        self._behind = offline is not None and offline.pending()
+        # The poses sent on this connection of late, (bytes sent before it, when,
+        # text), and those of them a connection was lost with: sent again first.
+        self._recent: Deque[tuple] = deque()
+        self._sent_bytes = 0
+        self._resend: Deque[str] = deque()
+        self._unacked_then: Optional[int] = None
+        self._moved = False      # the uplink has moved: this connection goes nowhere (reconnect)
         self.thread = threading.Thread(target=self._run, name="relay-sender", daemon=True)
 
     @property
@@ -300,8 +329,34 @@ class Sender:
     def start(self):
         self.thread.start()
 
+    def reconnect(self):
+        """The uplink has moved (WiFi to 4G, or back): the socket opened on
+        the old one keeps its old source address, and what is sent on it
+        goes nowhere until it times out. It is dropped here and the sender
+        connects anew; what is made meanwhile waits in the offline buffer.
+
+        The relay used to be restarted for this. On a walk out of the
+        WiFi's reach and back it was, four times, and what Point-LIO made
+        while there was no relay (4, 6 and 11 s of it) was never sent: the
+        path on MyView had those pieces missing."""
+        self._moved = True
+        with self._ws_lock:
+            ws = self._ws
+        try:
+            if ws is not None and ws.sock is not None:
+                self._unacked_then = self._unacked(ws)
+                ws.sock.shutdown(socket.SHUT_RDWR)      # a send that waits on it gives up now
+        except Exception:
+            pass
+
     def stop(self):
         self._stop.set()
+        # For the relay started next: the same map goes on. (Those to send again
+        # are older than what is on disk and go behind it all the same: every
+        # pose is there, and MyView draws the two runs of them apart.)
+        with self._order:
+            self._poses_to_disk(locked=True, first=self._resend)
+            self._resend.clear()
         with self._ws_lock:
             if self._ws is not None:
                 try:
@@ -349,38 +404,80 @@ class Sender:
                 return False
 
     def post_text(self, payload: str):
-        is_pose = '"type":"pose"' in payload
-        # Offline: keep every pose; drop imu/status (high rate / low value).
+        if '"type":"pose"' in payload and self._offline is not None:
+            return self._post_pose(payload)
+        # Offline: drop imu/status (high rate / low value).
         if not self._connected and self._offline is not None:
-            if is_pose:
-                self._offline.append_pose_text(payload)
-                self._buffered += 1
             return True
         try:
             self._q.put_nowait(("txt", payload))
             return True
         except queue.Full:
-            # Don't drop pose / status — they're tiny. Block briefly
-            # waiting for the sender to drain.
+            # Don't drop status — it is tiny. Block briefly waiting for
+            # the sender to drain.
             try:
                 self._q.put(("txt", payload), timeout=0.05)
                 return True
             except queue.Full:
-                if is_pose and self._offline is not None:
-                    self._offline.append_pose_text(payload)
-                    self._buffered += 1
-                    return True
                 self._dropped += 1
                 return False
+
+    def _post_pose(self, payload: str):
+        """Every pose is kept, and they go out in the order they came in."""
+        with self._order:
+            if self._connected and not self._behind:
+                try:
+                    self._q.put_nowait(("txt", payload))
+                    return True
+                except queue.Full:
+                    pass
+                # The sender is not getting them out (the IMU alone fills the
+                # queue in a tenth of a second): this one waits on disk, behind
+                # the poses that are still queued.
+                self._poses_to_disk(locked=True)
+            self._offline.append_pose_text(payload)
+            self._buffered += 1
+            self._behind = True
+        return True
+
+    def _poses_to_disk(self, locked=False, first=()):
+        """The poses still queued go to the offline buffer, in their order
+        (after first, if there are such); the rest of the queue stays as it is."""
+        if self._offline is None:
+            return
+        if not locked:
+            with self._order:
+                return self._poses_to_disk(locked=True, first=first)
+        with self._q.mutex:
+            poses, rest = [], []
+            for item in self._q.queue:
+                (poses if item[0] == "txt" and '"type":"pose"' in item[1] else rest).append(item)
+            if poses:
+                self._q.queue.clear()
+                self._q.queue.extend(rest)
+                self._q.not_full.notify_all()
+        poses = list(first) + [payload for _, payload in poses]
+        if not poses:
+            return
+        try:
+            for payload in poses:
+                self._offline.append_pose_text(payload)
+                self._buffered += 1
+            self._behind = True
+        except Exception as e:
+            rospy.logwarn_throttle(5.0, f"[relay] offline buffer write failed: {e}")
 
     def _maybe_drain_for_backpressure(self):
         # When the queue saturates, nuke the oldest cloud frame so the
         # newest one can land. Mirrors the C++ bridge's drop-oldest
-        # policy — the latest frame is always the most useful.
-        try:
-            self._q.get_nowait()
-        except queue.Empty:
-            pass
+        # policy — the latest frame is always the most useful. A cloud,
+        # not whatever is oldest: that was a pose as often as not.
+        with self._q.mutex:
+            for item in self._q.queue:
+                if item[0] == "bin":
+                    self._q.queue.remove(item)
+                    self._q.not_full.notify()
+                    return
 
     def announce_session(self, session_id: str, reason: str, changed_at: float) -> None:
         """Tell the next connection which map this is. Nothing is dropped."""
@@ -410,6 +507,7 @@ class Sender:
         )
 
     def _buffer_failed_send(self, kind: str, payload) -> None:
+        """What a send failed on is kept, if it is kept at all. Called with _order held."""
         if self._offline is None:
             return
         try:
@@ -420,8 +518,12 @@ class Sender:
                 self._offline.force_append("bin", payload)
                 self._buffered += 1
             elif kind == "txt" and isinstance(payload, str) and '"type":"pose"' in payload:
-                self._offline.force_append("txt", payload)
-                self._buffered += 1
+                # Older than any that wait on disk (a send can wait 5 s before it
+                # fails, the poses made meanwhile going there): sent before them.
+                if not any(text is payload for text in self._resend):
+                    self._resend.append(payload)
+                    self._buffered += 1
+                self._behind = True
         except Exception as e:
             rospy.logwarn_throttle(5.0, f"[relay] offline buffer write failed: {e}")
 
@@ -430,6 +532,7 @@ class Sender:
     def _connect_once(self) -> bool:
         url = build_url()
         rospy.loginfo(f"[relay] connecting to {build_url(with_token=False)}")
+        self._moved = False                     # moved from here on, this one is on the old uplink too
         try:
             ws = websocket.create_connection(
                 url,
@@ -477,18 +580,69 @@ class Sender:
                 if '"type":"pose"' in payload:
                     self._sent_pose += 1
                     self._last_pose_at = time.time()
+                    self._recent.append((self._sent_bytes, self._last_pose_at, payload))
+            self._sent_bytes += len(payload)        # without the frames' headers: rather too few (_lost_poses)
+            while self._recent and self._sent_bytes - self._recent[0][0] > RESEND_KEEP_BYTES:
+                self._recent.popleft()
             return True
         except Exception as e:
-            self._last_error = f"发送失败：{e}"
-            rospy.logwarn(f"[relay] send failed: {e}; will reconnect")
-            fix_routes()
-            with self._ws_lock:
-                try: ws.close()
-                except Exception: pass
-                self._ws = None
-            self._connected = False
-            self._buffer_failed_send(kind, payload)
+            if self._moved:
+                self._last_error = "上行链路已切换，正在重连"
+                rospy.loginfo("[relay] the uplink has moved; connecting anew")
+            else:
+                self._last_error = f"发送失败：{e}"
+                rospy.logwarn(f"[relay] send failed: {e}; will reconnect")
+                fix_routes()
+            self._drop_connection(ws, kind, payload)
             return False
+
+    def _drop_connection(self, ws, kind=None, payload=None) -> None:
+        """The connection is gone (and a send of this failed on it): from
+        here on the poses go to disk, behind this one and those still queued."""
+        with self._order:
+            self._connected = False
+            lost = self._lost_poses(ws)
+            if lost:
+                self._resend.extendleft(reversed(lost))     # before any it was still to send again
+                self._behind = True
+                rospy.loginfo("[relay] %d poses had been sent that MyView may not have had; sent again", len(lost))
+            if kind is not None:
+                self._buffer_failed_send(kind, payload)
+            self._poses_to_disk(locked=True)
+        with self._ws_lock:
+            if self._ws is ws:
+                self._ws = None
+        try:
+            if ws is not None:
+                ws.shutdown()                   # no closing handshake: there is nobody to shake with
+        except Exception:
+            pass
+
+    @staticmethod
+    def _unacked(ws) -> Optional[int]:
+        """Bytes sent on this socket that the other end has not acknowledged, or None."""
+        try:
+            return struct.unpack("i", fcntl.ioctl(ws.sock.fileno(), termios.TIOCOUTQ, b"\0\0\0\0"))[0]
+        except Exception:
+            return None
+
+    def _lost_poses(self, ws) -> list:
+        """The poses sent on the connection now lost that the other end may
+        not have had, oldest first; what was sent on it is forgotten."""
+        unacked, self._unacked_then = self._unacked_then, None
+        if unacked is None and ws is not None:
+            unacked = self._unacked(ws)
+        if unacked is None:
+            since = time.time() - RESEND_BLIND_S
+            lost = [text for _, at, text in self._recent if at >= since]
+        else:
+            # A pose has not arrived if what was sent from it on is still there. The bytes
+            # counted are fewer than went out, so this is rather a pose too many.
+            reach = unacked + RESEND_MARGIN_BYTES if unacked > 0 else 0
+            lost = [text for before, _, text in self._recent if self._sent_bytes - before <= reach]
+        self._recent.clear()
+        self._sent_bytes = 0
+        return lost
 
     def _refill_catchup_tokens(self) -> None:
         now = time.time()
@@ -501,26 +655,42 @@ class Sender:
 
     def _try_catchup_one(self) -> bool:
         """Send one buffered record if tokens allow. True if work was done."""
-        if self._offline is None or not self._offline.pending():
+        if self._offline is None or not self._behind:
             return False
         self._refill_catchup_tokens()
-        if self._catchup_tokens < 256:
+        if self._cloud_buffering() and self._catchup_tokens < 256:
             return False
-        item = self._offline.pop_oldest()
-        if item is None:
-            return False
+        with self._order:
+            again = self._resend[0] if self._resend else None
+            item = ("txt", again) if again is not None else self._offline.pop_oldest()
+            if item is None:
+                self._behind = False            # caught up: the poses go by the queue again
+                return False
         kind, payload = item
-        nbytes = len(payload) if isinstance(payload, (bytes, bytearray)) else len(payload.encode("utf-8"))
         if not self._send_one(kind, payload):
             # _send_one already re-buffered on failure when possible.
             return True
-        self._catchup_tokens -= float(nbytes)
+        if again is not None:
+            with self._order:
+                if self._resend and self._resend[0] is again:
+                    self._resend.popleft()
+        if kind == "bin":
+            # The clouds are what is held to a rate; the poses are a few hundred
+            # bytes each, and held back the live ones would overtake them.
+            self._catchup_tokens -= float(len(payload))
         self._catchup_sent += 1
         return True
 
     def _run(self):
         backoff = 0.5
         while not self._stop.is_set():
+            if self._moved and self._connected:
+                # Nothing was being sent for the old socket to fail on.
+                rospy.loginfo("[relay] the uplink has moved; connecting anew")
+                self._last_error = "上行链路已切换，正在重连"
+                with self._ws_lock:
+                    ws = self._ws
+                self._drop_connection(ws)
             if not self._connected:
                 if not self._connect_once():
                     self._stop.wait(backoff)
@@ -994,6 +1164,9 @@ def main():
         # connect.
         sender.reset_session(sid, reason, changed_at)
     sender.start()
+    # entrypoint.sh's relay supervisor, when fix-routes has moved the uplink.
+    signal.signal(signal.SIGUSR1,
+                  lambda *_: threading.Thread(target=sender.reconnect, name="relay-reconnect", daemon=True).start())
 
     # Big queues on cloud so a brief WebSocket hiccup doesn't drop
     # frames the moment they arrive at the ROS bus.

@@ -37,6 +37,10 @@ FAR = float(os.environ.get("WALL_RANGE_M", str(walls.FAR)))
 REACH = os.environ.get("WALL_CEILING", "true").strip().lower() not in ("0", "false", "no", "off")
 # A doorway is given out as one (the wall goes on over it), not as a gap in the wall.
 DOORWAYS = os.environ.get("WALL_DOORWAYS", "true").strip().lower() not in ("0", "false", "no", "off")
+# An opening with a sill in it is given out as a window, not as a doorway (or a gap).
+WINDOWS = os.environ.get("WALL_WINDOWS", "true").strip().lower() not in ("0", "false", "no", "off")
+# A wall has to have floor by it (a ceiling was seen there), or the device has to have come by.
+FLOORED = os.environ.get("WALL_FLOORED", "true").strip().lower() not in ("0", "false", "no", "off")
 POSE_OFF_S = 0.25   # a scan with no pose this near its time is left out
 FIT_S = 0.25        # s of fitting walls at a time: the scans wait meanwhile, and only four of them are kept
 
@@ -55,7 +59,7 @@ def cloud_xyz(msg):
 class WallNode:
     def __init__(self):
         self.lock = threading.Lock()
-        self.map = walls.WallMap(carried=CARRIED, far=FAR, reach=REACH, doorways=DOORWAYS)
+        self.map = walls.WallMap(carried=CARRIED, far=FAR, reach=REACH, doorways=DOORWAYS, windows=WINDOWS, floored=FLOORED)
         self.frame = None
         self.poses = deque(maxlen=50)     # (stamp, x, y, z)
         self.walked = None                # the stamp of the last pose the map was given as path
@@ -81,7 +85,7 @@ class WallNode:
                 if self.frame is not None:
                     rospy.loginfo("[walls] new map %s — the walls start anew", frame)
                 self.frame = frame
-                self.map = walls.WallMap(carried=CARRIED, far=FAR, reach=REACH, doorways=DOORWAYS)
+                self.map = walls.WallMap(carried=CARRIED, far=FAR, reach=REACH, doorways=DOORWAYS, windows=WINDOWS, floored=FLOORED)
                 self.poses.clear()
                 self.walked = None
                 self.floors_said = None
@@ -135,6 +139,9 @@ def main():
     rospy.loginfo("[walls] %s + %s → %s (and %s/all)", CLOUD_TOPIC, ODOM_TOPIC, OUT, OUT)
     rospy.loginfo("[walls] what stops short of the ceiling seen over it is %s", "no wall" if REACH else "a wall too (WALL_CEILING=false)")
     rospy.loginfo("[walls] a doorway is %s", "a doorway, the wall over it drawn" if DOORWAYS else "a gap (WALL_DOORWAYS=false)")
+    rospy.loginfo("[walls] an opening with a sill is %s", "a window" if DOORWAYS and WINDOWS else "a doorway or a gap (WALL_WINDOWS=false)")
+    rospy.loginfo("[walls] a wall with no floor by it, that the device has not come by, is %s",
+                  "not given out" if FLOORED else "given out too (WALL_FLOORED=false)")
     rospy.spin()
 
 

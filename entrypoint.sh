@@ -549,25 +549,37 @@ stop_relay() {
   RELAY_PID=""
 }
 
-# The settings page writes myview.json and fix-routes writes route.json.
-# Either changing (or the relay dying) means reconnecting: a socket opened on
-# the old uplink keeps its old source address after the route moves.
+# The settings page writes myview.json and fix-routes writes route.json
+# (myview_settings.py signature: enabled|settings|via|iface). New settings
+# mean a new relay. A moved uplink only means connecting anew: a socket opened
+# on the old uplink keeps its old source address after the route moves. The
+# relay is told (USR1) and does that itself, keeping what it has to send:
+# restarted, what Point-LIO made while there was no relay was never sent, and
+# walking out of the WiFi's reach and back left the path on MyView with
+# pieces missing (4, 6 and 11 s of it in one walk).
 relay_supervisor() {
   trap 'stop_relay; exit 0' TERM INT
-  local sig="" new enabled
+  local sig="" new enabled conf="" new_conf
   echo "[relay-sup] watching MyView settings (every ${RELAY_SUPERVISOR_INTERVAL_S}s)"
   while true; do
     new="$(python3 "${SCRIPTS_DIR}/myview_settings.py" signature 2>/dev/null || echo "0|error")"
     enabled="${new%%|*}"
+    new_conf="${new%|*|*}"
     if [ "${new}" != "${sig}" ]; then
-      if [ -n "${sig}" ] && relay_alive; then
-        echo "[relay-sup] MyView settings or uplink changed — restarting relay"
-      fi
-      stop_relay
-      if [ "${enabled}" != "1" ] && [ -n "${sig}" ]; then
-        echo "[relay-sup] MyView push disabled"
+      if [ -n "${sig}" ] && [ "${new_conf}" = "${conf}" ] && [ "${enabled}" = "1" ] && relay_alive; then
+        echo "[relay-sup] uplink changed (${new#"${new_conf}"|}) — relay connects anew"
+        kill -USR1 "${RELAY_PID}" 2>/dev/null || true
+      else
+        if [ -n "${sig}" ] && relay_alive; then
+          echo "[relay-sup] MyView settings changed — restarting relay"
+        fi
+        stop_relay
+        if [ "${enabled}" != "1" ] && [ -n "${sig}" ]; then
+          echo "[relay-sup] MyView push disabled"
+        fi
       fi
       sig="${new}"
+      conf="${new_conf}"
     fi
     if [ "${enabled}" = "1" ] && ! relay_alive; then
       if [ -n "${RELAY_PID}" ]; then

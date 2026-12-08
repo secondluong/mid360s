@@ -204,6 +204,11 @@ class Hub:
                     ground = np.asarray(t["g"], dtype=np.float64).reshape(-1, 5)
                     ends = rb.points(np.c_[ground[:, :4].reshape(-1, 2), np.zeros(2 * len(ground))])[:, :2].astype(np.float64)
                     t["g"] = np.round(np.c_[ends.reshape(-1, 4), ground[:, 4]], 2).tolist()
+                if t.get("w"):
+                    # A window: its two ends, and the heights of its sill and of its head.
+                    wins = np.asarray(t["w"], dtype=np.float64).reshape(-1, 6)
+                    ends = rb.points(np.c_[wins[:, :4].reshape(-1, 2), np.zeros(2 * len(wins))])[:, :2].astype(np.float64)
+                    t["w"] = np.round(np.c_[ends.reshape(-1, 4), wins[:, 4:] - dz], 2).tolist()
                 moved.append(t)
             tiles = moved
         return walls.outgoing(self.session, self.walls.t, floors, tiles)
