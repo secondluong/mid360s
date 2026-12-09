@@ -10,11 +10,13 @@ import walls
 from walls import TILE, clip, one_wall, segments
 
 
-def WallMap(floored=False, **how):
+def WallMap(floored=False, walled=False, **how):
     """Most of the scenes here are walls with nothing over them, seen from
     where the device stands: they are given out for all that, but where
-    it is said otherwise (floored=True, as it is on the device)."""
-    return walls.WallMap(floored=floored, **how)
+    it is said otherwise (floored=True, as it is on the device). And where
+    there is a ceiling, it is as often one with no walls under it: floor is
+    laid there, but where it is said otherwise (walled=True, likewise)."""
+    return walls.WallMap(floored=floored, walled=walled, **how)
 
 
 def wall(rng, a, b, n, z0=-0.4, z1=1.6, noise=0.015):
@@ -854,6 +856,82 @@ class Floor(unittest.TestCase):
         self.assertEqual(wm.take(), [])
         wm.scan += walls.NEWS_SCANS
         self.assertEqual([(f, x, y) for f, x, y, *_ in wm.take()], [(0, 0, 0)])
+
+
+class Walled(unittest.TestCase):
+    """Floor is laid only where two walls are: under a ceiling with one wall
+    along it, or none, it is out of doors (an eave, a canopy, a tree)."""
+
+    def test_two_walls_are_two_that_face_a_place_from_different_sides(self):
+        two = lambda at, segs, **how: walls.two_walls(np.array(at, dtype=float), np.array(segs, dtype=float).reshape(-1, 4), **how).tolist()
+        north, south, west = (-5, 3, 5, 3), (-5, -1, 5, -1), (-5, -1, -5, 3)
+        self.assertEqual(two([(0, 0)], []), [False])
+        self.assertEqual(two([(0, 0), (0, 5)], [north]), [False, False])                 # one wall, from either side of it
+        # A corridor: between its walls. Not beside the two of them, and not out of its end.
+        self.assertEqual(two([(0, 0), (0, 5), (0, -3), (6, 0), (5.4, 0)], [north, south]), [True, False, False, False, True])
+        # A corner: where both walls face.
+        self.assertEqual(two([(-3, 0), (-3, -3), (-7, 0), (-3, 4)], [north, west]), [True, False, False, False])
+        # Pieces of one wall, a wall behind another, and one that runs nearly as it does: all on one side.
+        self.assertEqual(two([(0, 0)], [(-5, 3, -0.2, 3), (0.2, 3, 5, 3), (-5, 6, 5, 6), (-5, 5, 5, 8.6)]), [False])
+        # No further than its reach.
+        self.assertEqual(two([(0, 0)], [north, (-5, -11, 5, -11)]), [False])
+        self.assertEqual(two([(0, 0)], [north, (-5, -11, 5, -11)], reach=12.0), [True])
+        # Walls that run askew are walls: a corridor at 30°, and a wedge of 40°.
+        self.assertEqual(two([(3.83, 3.37), (4.83, 1.63)], [(0, 0, 8.66, 5), (-1, 1.73, 7.66, 6.73)]), [True, False])
+        self.assertEqual(two([(4, 1.4)], [(0, 0, 8, 0), (0, 0, 6.13, 5.14)]), [True])
+        # Whichever end a piece is told from.
+        self.assertEqual(two([(0, 0), (0, 5)], [north[2:] + north[:2], south]), [True, False])
+
+    @staticmethod
+    def eave(rng, y0=0.0):
+        return np.concatenate([wall(rng, (-3, 3.03), (3, 3.03), 1500), ceiling(rng, -3, y0, 3, 3)])
+
+    def test_under_a_ceiling_along_one_wall_there_is_no_floor_until_another_wall_is_seen(self):
+        rng = np.random.default_rng(81)
+        wm = WallMap(floored=True, walled=True)
+        t = scans(wm, lambda: self.eave(rng), device=(0.0, 0.0, 0.0), n=12)
+        wm.scan += walls.NEWS_SCANS
+        self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)            # the wall is given out: a ceiling was seen by it
+        self.assertEqual(len(floor_of(wm)), 0)
+        self.assertEqual(wm.take(most=50), [])
+        # The wall across its end, 2 m of it: a corner, and floor as far as both face it. No more of the ceiling was seen for that.
+        for i in range(12):
+            wm.add(t + 0.1 * i, (0.0, 0.0, 0.0), np.concatenate([self.eave(rng), wall(rng, (-3.03, 1.0), (-3.03, 3.0), 500)]))
+        self.assertEqual(sorted((x, y) for _, x, y, *_ in wm.take(most=50)), [(-1, 0), (0, 0)])
+        self.assertAlmostEqual(length(all_of(wm)), 8.0, delta=0.25)
+        covered, twice = squares(floor_of(wm))
+        self.assertFalse(twice)
+        self.assertEqual(covered, {(x, y) for x in np.arange(-3.0, 3.0, 0.5) for y in np.arange(0.5, 3.0, 0.5)})
+        # Seen through, it was no wall (a van that drove off): and the floor goes with it.
+        t += 1.2
+        for i in range(40):
+            wm.add(t + 0.1 * i, (0.0, 0.0, 0.0), np.concatenate([self.eave(rng), wall(rng, (-5.03, 0.0), (-5.03, 5.0), 1250)]))
+        got = wm.take(most=50)
+        self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)
+        self.assertEqual(len(floor_of(wm)), 0)
+        self.assertEqual([len(g) for _, x, y, _, _, g, _ in got if (x, y) in ((-1, 0), (0, 0))], [0, 0])    # and that is said
+
+    def test_between_two_walls_there_is_floor_as_far_as_each_is_near(self):
+        def hall(rng):
+            return np.concatenate([self.eave(rng, y0=-3.0), wall(rng, (-3, -3.03), (3, -3.03), 1500)])
+
+        rng = np.random.default_rng(82)
+        wm = WallMap(floored=True, walled=True)
+        scans(wm, lambda: hall(rng), device=(0.0, 0.0, 0.0), n=12)
+        self.assertAlmostEqual(length(all_of(wm)), 12.0, delta=0.3)
+        self.assertAlmostEqual(area(floor_of(wm)), 36.0, delta=0.01)           # all that has a ceiling
+        # With walls counted to 4 m: a metre either side of the middle is within that of both.
+        rng = np.random.default_rng(82)
+        wm = WallMap(floored=True, walled=True, between=4.0)
+        scans(wm, lambda: hall(rng), device=(0.0, 0.0, 0.0), n=12)
+        all_of(wm)
+        self.assertEqual(squares(floor_of(wm))[0], {(x, y) for x in np.arange(-3.0, 3.0, 0.5) for y in np.arange(-1.0, 1.0, 0.5)})
+        # And not asked for, as it was: where the ceiling is.
+        rng = np.random.default_rng(82)
+        wm = WallMap(floored=True, walled=False)
+        scans(wm, lambda: self.eave(rng), device=(0.0, 0.0, 0.0), n=12)
+        all_of(wm)
+        self.assertAlmostEqual(area(floor_of(wm)), 18.0, delta=0.01)
 
 
 class Between(unittest.TestCase):

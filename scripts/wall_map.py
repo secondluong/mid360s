@@ -41,6 +41,9 @@ DOORWAYS = os.environ.get("WALL_DOORWAYS", "true").strip().lower() not in ("0", 
 WINDOWS = os.environ.get("WALL_WINDOWS", "true").strip().lower() not in ("0", "false", "no", "off")
 # A wall has to have floor by it (a ceiling was seen there), or the device has to have come by.
 FLOORED = os.environ.get("WALL_FLOORED", "true").strip().lower() not in ("0", "false", "no", "off")
+# Floor is laid only where two walls are about it, each within WALL_FLOOR_WALLS_M: under an eave or a canopy there is none.
+WALLED = os.environ.get("WALL_FLOOR_WALLS", "true").strip().lower() not in ("0", "false", "no", "off")
+BETWEEN = float(os.environ.get("WALL_FLOOR_WALLS_M", str(walls.BETWEEN)))
 POSE_OFF_S = 0.25   # a scan with no pose this near its time is left out
 FIT_S = 0.25        # s of fitting walls at a time: the scans wait meanwhile, and only four of them are kept
 
@@ -56,10 +59,15 @@ def cloud_xyz(msg):
     return xyz[np.isfinite(xyz).all(axis=1)]
 
 
+def new_map():
+    return walls.WallMap(carried=CARRIED, far=FAR, reach=REACH, doorways=DOORWAYS, windows=WINDOWS, floored=FLOORED,
+                         walled=WALLED, between=BETWEEN)
+
+
 class WallNode:
     def __init__(self):
         self.lock = threading.Lock()
-        self.map = walls.WallMap(carried=CARRIED, far=FAR, reach=REACH, doorways=DOORWAYS, windows=WINDOWS, floored=FLOORED)
+        self.map = new_map()
         self.frame = None
         self.poses = deque(maxlen=50)     # (stamp, x, y, z)
         self.walked = None                # the stamp of the last pose the map was given as path
@@ -85,7 +93,7 @@ class WallNode:
                 if self.frame is not None:
                     rospy.loginfo("[walls] new map %s — the walls start anew", frame)
                 self.frame = frame
-                self.map = walls.WallMap(carried=CARRIED, far=FAR, reach=REACH, doorways=DOORWAYS, windows=WINDOWS, floored=FLOORED)
+                self.map = new_map()
                 self.poses.clear()
                 self.walked = None
                 self.floors_said = None
@@ -142,6 +150,8 @@ def main():
     rospy.loginfo("[walls] an opening with a sill is %s", "a window" if DOORWAYS and WINDOWS else "a doorway or a gap (WALL_WINDOWS=false)")
     rospy.loginfo("[walls] a wall with no floor by it, that the device has not come by, is %s",
                   "not given out" if FLOORED else "given out too (WALL_FLOORED=false)")
+    rospy.loginfo("[walls] floor is laid under a ceiling %s",
+                  "where two walls are about it, each within %.0f m" % BETWEEN if WALLED else "with walls or none (WALL_FLOOR_WALLS=false)")
     rospy.spin()
 
 

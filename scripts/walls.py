@@ -65,6 +65,14 @@ A few points of ceiling, far off or through a door, lay no floor: the
 squares they make, a few together with none about them, are left out
 (whole).
 
+And it is laid only where two walls are (two_walls, _faced): a square has to
+have two of the walls given out facing it from different sides, each within
+BETWEEN — the two walls of a corridor, the two of a corner. Under an eave
+along a house, under a canopy or a tree there is a ceiling of a kind and one
+wall or none: outdoors, and no floor of this map. The walls themselves are
+given out by the ceiling seen by them as before (_roofless), with or without
+floor drawn there.
+
 A wall with no floor by it is not given out (_roofless): it was seen far
 off, through a door or a window or out in the open, with no ceiling seen
 there, and stands by itself away from everything that is drawn. Floor
@@ -165,6 +173,10 @@ STEM = 0.2          # m, a column of plan: points overhead with points lower in 
 SPECK = 8           # squares of floor that touch (2 m2): fewer by themselves are not given out
 NEWS = 8            # squares of floor more in a tile, for it to be given out for that alone,
 NEWS_SCANS = 50     # or so many scans since the first of them
+BETWEEN = 10.0      # m from a square of floor to a wall that faces it, for that wall to be one of its two
+PAST = 0.5          # m beyond a wall's end that a square is still faced by it: walls stop a little short of a corner
+APART = 60.0        # degrees between the ways to two walls, for them to be two. Less, and they are on one side
+                    # of the square: pieces of one wall, or a wall behind another
 
 AWAY = 5.0          # m from where the device came onto a height it held, for that to be a floor: a landing is smaller
 CLIMB = 0.3         # m of height off a floor it then left: from there on the device was on the stairs
@@ -190,6 +202,7 @@ REACH = True        # with the ceiling seen over it, a wall has to reach up to i
 DOORWAYS = True     # doorways are looked for (WallMap(doorways=...)); without, they are gaps
 WINDOWS = True      # windows are told from doorways (WallMap(windows=...)); without, they are doorways or gaps
 FLOORED = True      # a wall has to have floor by it, or the device has to have come by (WallMap(floored=...))
+WALLED = True       # floor is laid only where two walls are about it (WallMap(walled=...))
 
 
 def _stands(bits):
@@ -572,6 +585,33 @@ def whole(cells, a, b, least=SPECK):
     return out
 
 
+def two_walls(at, segs, reach=BETWEEN, past=PAST, apart=APART):
+    """Which of the points at (n, 2) have two walls about them: (n,) of bool.
+    A piece of segs (k, 4) faces a point that lies level with it (or no more
+    than `past` beyond an end of it) and within `reach` of its line. Two
+    that face it from ways `apart` degrees from each other or more are two
+    walls: those of a corridor, of a corner. Pieces of one wall, or a wall
+    with another behind it, are on one side of the point and count once."""
+    at = np.asarray(at, dtype=np.float64).reshape(-1, 2)
+    segs = np.asarray(segs, dtype=np.float64).reshape(-1, 4)
+    r = segs[:, 2:] - segs[:, :2]
+    length = np.hypot(r[:, 0], r[:, 1])
+    segs, r, length = segs[length > 1e-6], r[length > 1e-6], length[length > 1e-6]
+    if not len(at) or not len(segs):
+        return np.zeros(len(at), dtype=bool)
+    d = r / length[:, None]
+    wx, wy = at[:, None, 0] - segs[None, :, 0], at[:, None, 1] - segs[None, :, 1]
+    along = wx * d[:, 0] + wy * d[:, 1]
+    off = wx * d[:, 1] - wy * d[:, 0]                      # to the right of the piece, as it runs
+    faces = (along >= -past) & (along <= length + past) & (np.abs(off) <= reach)
+    # The way from the point to the wall: across the piece, towards it.
+    to = np.arctan2(-d[:, 0], d[:, 1])[None, :] + np.where(off > 0.0, math.pi, 0.0)
+    # From one of them, how far round the others are: all within less than `apart`, and there is one side only.
+    one = to[np.arange(len(at)), faces.argmax(axis=1)]
+    round_ = np.where(faces, (to - one[:, None] + math.pi) % (2.0 * math.pi) - math.pi, 0.0)
+    return round_.max(axis=1) - round_.min(axis=1) >= math.radians(apart) - 1e-9
+
+
 class Ground:
     """The floor of a tile: which of its squares have a ceiling over them."""
     __slots__ = ("seen", "cells", "strips", "grown", "since", "held")
@@ -645,6 +685,8 @@ class Level:
         self.stale = set()       # tiles to fit again
         self.dress = set()       # tiles whose lines are as they were, but what is given out of them may not be (_dress)
         self.been = {}           # (tx, ty) → (PLATES, PLATES) of bool: the squares the device has come within WENT_BY of
+        self.faced = {}          # (tx, ty) → (PLATES, PLATES) of bool: the squares with two walls about them (_faced),
+        self.reface = set()      # and the tiles where that is to be worked out again: a wall within reach is another
         self.known = set()       # tiles in which more is known of what hangs: which cells stand is worked out again
         self.tops = np.zeros(int((TOP_TO - TOP_FROM) / TOP_STEP), dtype=np.int64)
         self.said = None         # what about() last gave
@@ -694,13 +736,16 @@ class Level:
 
 
 class WallMap:
-    def __init__(self, carried=CARRIED, far=FAR, reach=None, doorways=None, windows=None, floored=None):
+    def __init__(self, carried=CARRIED, far=FAR, reach=None, doorways=None, windows=None, floored=None,
+                 walled=None, between=None):
         self.carried = carried
         self.far = far
         self.reach = REACH if reach is None else reach
         self.doorways = DOORWAYS if doorways is None else doorways
         self.windows = self.doorways and (WINDOWS if windows is None else windows)   # an opening is looked for as a doorway is
         self.floored = FLOORED if floored is None else floored
+        self.walled = WALLED if walled is None else walled
+        self.between = BETWEEN if between is None else between   # m to each of the two walls
         self.open = OPEN - carried      # m above the device: a doorway's head hangs no lower
         self.bodies = min(STEPS, max(0, int((self.open - LOW) / BIN + 1e-6)))   # the steps of height a body is in,
         self.body = (1 << self.bodies) - 1                                       # a bit each
@@ -1016,9 +1061,10 @@ class WallMap:
                     lv.dress.add(key)
 
     def _floor_by(self, lv, key):
-        """The squares of a tile that are floor as it is given out, or have
-        such a square next to them, or that the device has come by: (PLATES,
-        PLATES) of bool."""
+        """The squares of a tile that have a ceiling over them (and are not
+        too few together: whole), or have such a square next to them, or
+        that the device has come by: (PLATES, PLATES) of bool. Whether floor
+        is laid there (_faced) is another matter: that goes by the walls."""
         n = PLATES
         about = np.zeros((3 * n, 3 * n), dtype=bool)
         for a in (-1, 0, 1):
@@ -1119,12 +1165,59 @@ class WallMap:
         g.grown += n
         lv.laid.add(key)
 
+    def _faced(self, lv, key):
+        """The squares of a tile with two walls about them (two_walls), of the
+        walls given out within reach of it, doorways and windows with them:
+        (PLATES, PLATES) of bool. It is kept until one of those walls is
+        another (_refaced); if it is then no longer what it was, the floor
+        here and next door is laid again."""
+        was = lv.faced.get(key)
+        if was is not None and key not in lv.reface:
+            return was
+        lv.reface.discard(key)
+        n = int(math.ceil(self.between / TILE))
+        segs = [np.zeros((0, 4))]
+        for a in range(-n, n + 1):
+            for b in range(-n, n + 1):
+                tile = lv.tiles.get((key[0] + a, key[1] + b))
+                if tile is not None:
+                    segs += [np.asarray(tile.walls, dtype=np.float64).reshape(-1, 4),
+                             np.asarray(tile.doors, dtype=np.float64).reshape(-1, 5)[:, :4],
+                             np.asarray(tile.wins, dtype=np.float64).reshape(-1, 6)[:, :4]]
+        mid = (np.arange(PLATES) + 0.5) * PLATE
+        at = np.stack(np.meshgrid(key[0] * TILE + mid, key[1] * TILE + mid, indexing="ij"), axis=-1)
+        now = two_walls(at, np.vstack(segs), self.between).reshape(PLATES, PLATES)
+        lv.faced[key] = now
+        if was is not None and (now != was).any():
+            for a in (-1, 0, 1):
+                for b in (-1, 0, 1):
+                    near = (key[0] + a, key[1] + b)
+                    g = lv.ground.get(near)
+                    if g is not None:
+                        self._more(lv, near, g, NEWS)
+        return now
+
+    def _refaced(self, lv, key):
+        """The walls given out of a tile are others than they were: which
+        squares have two walls is to be worked out again, as far as they
+        reach."""
+        if not self.walled:
+            return
+        n = int(math.ceil(self.between / TILE))
+        lv.reface.update(k for k in lv.faced if abs(k[0] - key[0]) <= n and abs(k[1] - key[1]) <= n)
+
     def _lay(self, lv, key):
         """The floor of a tile as it is given out, brought up to what was seen
-        of it: (k, 5) strips."""
+        of it and to the walls that are about it: (k, 5) strips."""
         g = lv.ground.get(key)
         if g is None:
             return np.zeros((0, 5))
+        if self.walled and lv.reface:
+            for a in (-1, 0, 1):
+                for b in (-1, 0, 1):
+                    near = (key[0] + a, key[1] + b)
+                    if near in lv.reface:
+                        self._faced(lv, near)      # other than it was, and this tile has grown
         if g.grown:
             # With the tiles about it: a few squares at its edge may be the edge of many.
             about = np.zeros((3 * PLATES, 3 * PLATES), dtype=bool)
@@ -1134,7 +1227,11 @@ class WallMap:
                     h = lv.ground.get(near)
                     if h is not None:
                         there, hole = h.cells.reshape(PLATES, PLATES), self._hole(lv, near)
-                        about[(a + 1) * PLATES:(a + 2) * PLATES, (b + 1) * PLATES:(b + 2) * PLATES] = there if hole is None else there & ~hole
+                        if hole is not None:
+                            there = there & ~hole
+                        if self.walled:
+                            there = there & self._faced(lv, near)
+                        about[(a + 1) * PLATES:(a + 2) * PLATES, (b + 1) * PLATES:(b + 2) * PLATES] = there
             cells = whole(about, PLATES, 2 * PLATES)
             g.held = bool((about[PLATES:2 * PLATES, PLATES:2 * PLATES] & ~cells).any())
             g.strips = strips(cells, key[0] * TILE, key[1] * TILE)
@@ -1563,6 +1660,7 @@ class WallMap:
         if same(stand, tile.walls, SAME) and same(doors, tile.doors, high) and same(wins, tile.wins, high + high[-1:]):
             return False
         tile.walls, tile.doors, tile.wins = stand, doors, wins
+        self._refaced(lv, (tx, ty))
         return True
 
     def _doorways(self, lv, segs, cells, box):
@@ -1700,8 +1798,9 @@ class WallMap:
         doorways, floor, windows)]. Then those whose lines are as they were,
         but not perhaps what is given out of them (_dress). Then, of the
         tiles that only have more floor than was given out (NEWS squares of
-        it, or for NEWS_SCANS scans), those with the most, if what is given
-        out of it is not what it was.
+        it, or for NEWS_SCANS scans), or other walls about their floor than
+        it was laid by (_faced), those with the most, if what is given out
+        of it is not what it was.
         within: seconds after which no further tile is begun (the rest wait
         for the next call): scans are not taken in meanwhile."""
         began = time.monotonic()
@@ -1733,6 +1832,9 @@ class WallMap:
                 if self._dress(lv, *key):
                     tile = lv.tiles[key]
                     out.append((lv.id, key[0], key[1], tile.walls, tile.doors, self._lay(lv, key), tile.wins))
+        for lv in self.levels:
+            for key in sorted(lv.reface):
+                self._faced(lv, key)              # where walls came or went, the floor may have to
         more = [(lv, k) for lv in self.levels if lv.real for k in lv.laid
                 if lv.ground[k].grown >= NEWS or self.scan - lv.ground[k].since >= NEWS_SCANS]
         more.sort(key=lambda e: -e[0].ground[e[1]].grown)
