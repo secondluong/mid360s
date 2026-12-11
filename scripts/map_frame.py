@@ -16,6 +16,12 @@ a few seconds after it (_orientation_for_ride, _leave_car): inside the car and
 in its doorway Point-LIO's own was off by several degrees. What the gyro itself
 runs off meanwhile is seen by the car's walls in the lidar's own scans, and
 taken out (CarWalls).
+With MAP_ALONG_WALLS=true the heading out of a lift is put right by the walls
+as well: a floor not drawn before is turned until its walls run the way those
+last drawn before the ride do (_along_walls), the floors of a
+building standing the same way round. Off unless asked for, and
+config/common.env asks for it: through a car that shows the lidar no walls
+(polished steel) the gyro alone left every floor 2–3° round from the last.
 Which way is up comes from the accelerometer (Plumb): the new frame is tilted,
 about where it was tied, until gravity is straight down in it (_level). A held
 pose that the accelerometer has more than LEVEL_MAX_DEG off the vertical is set
@@ -83,6 +89,7 @@ SCAN_TOPIC = os.environ.get("DRIVER_CLOUD_TOPIC", "/livox/lidar")   # the lidar'
 LIO_NODE = os.environ.get("LIO_NODE", "/laserMapping")
 ACT = os.environ.get("ELEVATOR_GUARD", "watch") == "true"
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
+ALONG_WALLS = ACT and os.environ.get("MAP_ALONG_WALLS", "false") == "true"   # off: see _along_walls
 LEVEL_NEW = ACT and os.environ.get("MAP_LEVEL_NEW", "false") == "true"     # off: see _begun
 KEEP_MAP = ACT and os.environ.get("MAP_KEEP_ON_RESTART", "true") != "false"   # see _hold
 MAX_SPEED = float(os.environ.get("LIO_MAX_SPEED_MPS", "10"))   # as lio_watchdog.py: faster is Point-LIO lost
@@ -179,6 +186,19 @@ TOP_MIN = 200          # ceiling cells seen both times, for the height to be tak
 TOP_SPREAD_M = 0.15    # and half of them within this of each other
 TOP_REACH_M = 2.0      # they must spread this far (std, both ways) for a slope to be taken from them
 TOP_SLOPE = 0.18       # the steepest slope believed, m/m (10°); a new instance has come out 5.4° tilted
+
+# Which way the walls run (wall_run, MapFrame._along_walls).
+RUN_BAND_M = 0.5       # points this far above and below the lidar: walls, however low the ceiling is over it
+RUN_FAR_M = 15.0       # and no further from it in plan
+RUN_BIN = 0.05         # m, the cells they are counted in
+RUN_LEAST = 600        # cells with a point in them, for anything to be said: Point-LIO sends on one point in 0.2 m
+RUN_CLOUDS = 50        # scans' worth one reading is made of (5 s): all of them out of a lift, every other one elsewhere
+RUN_SHARP = 2.5        # the walls bunch this many times better along their own axes than 45° from them,
+RUN_NEXT = 1.8         # and than along any others 10° or more from those, for a reading to be gone by
+RUN_STEP_M = 3.0       # readings are kept this far apart: where the wearer stands has no more say than where he walked
+RUN_LAST = 6           # the last so many such readings say how the walls drawn before run (_walls_run),
+RUN_SEEN = 3           # and there must be this many, for a floor to be turned to them
+RUN_MAX_DEG = 12.0     # further round than this is not the heading a ride was given having run off
 
 # Point-LIO frame → map frame: rotation (x, y, z, w), then translation.
 IDENTITY = ((0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0))
@@ -297,6 +317,21 @@ def livox_xyz(buff):
     return sec + nsec * 1e-9, np.stack([pts["x"], pts["y"], pts["z"]], axis=1)
 
 
+def bunched(xy, angles, cell, far):
+    """How well the points xy (n, 2), none further than `far` from (0, 0),
+    bunch along axes turned by each of angles (rad): walls that run along
+    the axes fall into few cells of `cell` m, each way."""
+    c, s = np.cos(angles), np.sin(angles)
+    x, y = xy[:, :1], xy[:, 1:]
+    w = np.concatenate([x * c + y * s, y * c - x * s], axis=1)   # (n, 2k)
+    span = int(2 * far / cell) + 4
+    idx = np.floor(w / cell).astype(np.int64) + span // 2 + np.arange(w.shape[1]) * span
+    h = np.bincount(idx.ravel(), minlength=w.shape[1] * span).reshape(w.shape[1], span).astype(np.float64)
+    h = h[:, 1:] + h[:, :-1]   # a wall on the edge between two cells is in both
+    score = (h * h).sum(axis=1)
+    return score[:len(angles)] + score[len(angles):]
+
+
 class CarWalls:
     """How fast the heading carried by the gyro runs off, by the walls of a
     lift car.
@@ -360,15 +395,7 @@ class CarWalls:
 
     def bunched(self, xy, angles):
         """How well the points xy (n, 2) bunch along axes turned by each of angles."""
-        c, s = np.cos(angles), np.sin(angles)
-        x, y = xy[:, :1], xy[:, 1:]
-        w = np.concatenate([x * c + y * s, y * c - x * s], axis=1)   # (n, 2k)
-        span = int(2 * self.far / self.BIN) + 4
-        idx = np.floor(w / self.BIN).astype(np.int64) + span // 2 + np.arange(w.shape[1]) * span
-        h = np.bincount(idx.ravel(), minlength=w.shape[1] * span).reshape(w.shape[1], span).astype(np.float64)
-        h = h[:, 1:] + h[:, :-1]   # a wall on the edge between two cells is in both
-        score = (h * h).sum(axis=1)
-        return score[:len(angles)] + score[len(angles):]
+        return bunched(xy, angles, self.BIN, self.far)
 
     def add_scan(self, t, xyz, gyro_q):
         """A scan of the lidar (n, 3), its own frame, and the gyro's
@@ -874,6 +901,53 @@ def may_fit(cells, xy, pivot, reach_m):
     return float(near[new[:, 0], new[:, 1]].mean()) if len(new) else 0.0
 
 
+def at_lidar_height(xyz, z):
+    """x, y of the points xyz (n, 3) within RUN_BAND_M of height z, the
+    lidar's own: walls. Not wall_cells' band: carried on top of a breathing
+    set the lidar is 0.7–0.95 m under a corridor's ceiling, and that is in
+    it."""
+    return xyz[np.abs(xyz[:, 2] - z) < RUN_BAND_M, :2].astype(np.float64)
+
+
+def wall_run(xy, at):
+    """Which way the walls run in points xy (n, 2) about a device at (x, y):
+    (rad in [0, π/2); how many times better they bunch along axes turned so
+    than along axes 45° from those; and than along the best of the axes 10°
+    or more from them), or None with too little about to say.
+
+    Walls are straight and at right angles to one another, mostly, so along
+    their own two axes the points fall into few cells (bunched, as CarWalls
+    has it for a lift car) and along no others. Which of the two axes is
+    which is not said, nor wanted: a heading that has run off by a few
+    degrees is told by either.
+
+    Of the clouds Point-LIO sends on, a point in 0.2 m, 5 s walked along a
+    corridor fill 900–2000 cells within RUN_BAND_M of the lidar's height
+    and a hall 2000–4000, and the walls in them bunch 3–15 times better
+    along their own axes than 45° off; standing in a room, in a lift car
+    or on the stairs it is 1.4–2.1 times, which is not gone by (RUN_SHARP).
+    Along 60 m of one corridor and 100 m of another the readings kept
+    within 0.3° of one another, one in ten of them 0.7° out, and where
+    Point-LIO's map bent they went with it. A reading takes 10–45 ms on an
+    RK3588.
+    """
+    xy = np.asarray(xy, np.float64) - np.asarray(at, np.float64)[:2]
+    xy = xy[np.hypot(xy[:, 0], xy[:, 1]) < RUN_FAR_M]
+    k = np.floor(xy / RUN_BIN).astype(np.int64) + (1 << 20)
+    _, first = np.unique((k[:, 0] << 21) | k[:, 1], return_index=True)   # a wall counts by its length, not by how near it is
+    xy = xy[first]
+    if len(xy) < RUN_LEAST:
+        return None
+    coarse = np.radians(np.arange(0.0, 90.0, 1.0))
+    s = bunched(xy, coarse, RUN_BIN, RUN_FAR_M)
+    fine = coarse[int(s.argmax())] + np.radians(np.arange(-1.0, 1.01, 0.1))
+    f = bunched(xy, fine, RUN_BIN, RUN_FAR_M)
+    th = float(fine[int(f.argmax())])
+    others = np.abs((np.degrees(coarse - th) + 45.0) % 90.0 - 45.0) >= 10.0
+    return (th % (math.pi / 2), float(f.max() / bunched(xy, np.array([th + math.pi / 4]), RUN_BIN, RUN_FAR_M)[0]),
+            float(f.max() / s[others].max()))
+
+
 def thin(xyz, cell=CELL):
     """One point of xyz (n, 3) in each cell."""
     k = np.floor(xyz / cell).astype(np.int64) + (1 << 20)
@@ -997,6 +1071,9 @@ class MapFrame:
         self.arriving = None   # a Floor known from before, after a ride that ended at its level
         self.beside = []       # and those a ride ended within ARRIVE_M of, nearest first (_which_floor)
         self.refit = None      # that Floor and the scans since, until it is fitted a second time
+        self.walls = []        # the walls in the last scans sent on, x and y, until a reading is made of them
+        self.runs = []         # which way the walls ran in the map at each reading so far, rad (_walls_seen)
+        self.run_at = None     # where the last of them was made (x, y, z)
         self.clouds = 0
         self.lost = False      # Point-LIO did not come back; next pose starts a new map
         self.raw_seq = None
@@ -1668,6 +1745,7 @@ class MapFrame:
                 self.leaving = {"q": b["q"], "q_t": b["q_t"], "poses": 0, "mono": None, "off": [], "clouds": [],
                                 "tied": (p.x, p.y, p.z), "car": b["ride"]}
                 self.inst += 1
+                self.walls = []   # those were the old instance's
                 self.up = Plumb(stamp)
                 if b["ride"]:
                     rospy.loginfo("[map-frame] Point-LIO is back after %.1fs — same map continues",
@@ -1795,6 +1873,9 @@ class MapFrame:
             if floors and lv["clouds"]:
                 self._back_on_floor(floors, np.concatenate(lv["clouds"][-FLOOR_CLOUDS:]), raw_xyz)
             self.arriving, self.beside = None, []
+            if ALONG_WALLS and self.refit is None and self._walls_run() is not None:
+                # No floor drawn before to lay the frame on: turned to the way the walls run (_along_walls).
+                self.refit = {"clouds": [], "along": move_point(self.T, *raw_xyz)}
         elif now - lv["mono"] > EXIT_GIVE_UP_S:
             self.leaving = None
             self.arriving, self.beside = None, []
@@ -1990,7 +2071,7 @@ class MapFrame:
         for floor in floors:
             floor.tried = self.inst   # here and in _fit_again, and no more (_drawn_before)
         floor, found = self._which_floor(floors, xyz, here, FLOOR_SHIFT_M)
-        self.refit = {"floor": floor, "clouds": []}
+        self.refit = {"floor": floor, "clouds": [], "pivot": here}
         if self._lay_on(floor, xyz, here, None, FLOOR_SHIFT_M, False, found=found) is None:
             self.refit["floors"] = floors   # which of them it is, is still to be seen (_fit_again)
 
@@ -2076,8 +2157,13 @@ class MapFrame:
             # None of them the first time, by what was in view beside the lift: as wide again, by all seen since.
             floor, found = self._which_floor(rf["floors"], xyz, here, REFIT_SHIFT_M)
             T = self._lay_on(floor, xyz, here, None, REFIT_SHIFT_M, True, found=found)
+            if T is None and ALONG_WALLS:
+                # None of them, or not where it was drawn: turned as on a floor not drawn before.
+                T = self._along_walls(rf["pivot"], xyz, here)
         elif rf.get("walked"):
             T = self._walked_back(rf, xyz, here)
+        elif "along" in rf:
+            T = self._along_walls(rf["along"], xyz, here)
         else:
             T = self._lay_on(rf["floor"], xyz, here, (REFIT_TURN_DEG, REFIT_WIDE_DEG, 0.25), REFIT_SHIFT_M, True)
         if "before" in rf:
@@ -2087,7 +2173,118 @@ class MapFrame:
         xyz = thin(xyz)
         if rf.get("walked"):
             self._drawn_again(rf, T, xyz, here[2])
+        elif "along" in rf:
+            self._floor_at(here[2]).add(xyz, here[2], self.inst)   # a floor not drawn before: what is by its lift
         return xyz_cloud(header, xyz)
+
+    def _walls_seen(self, xyz, z):
+        """A scan sent on as it came, map frame, the device at height z and
+        not in a car: every RUN_CLOUDS / 2 of them (every other scan is
+        looked at, so 5 s), which way the walls in them run is read
+        (wall_run) and, clear enough, kept (self.runs). Not within RUN_STEP_M
+        of the last one kept."""
+        self.walls.append(at_lidar_height(xyz, z))
+        if len(self.walls) < RUN_CLOUDS // 2:
+            return
+        heap, self.walls = self.walls, []
+        here = (self.last["x"], self.last["y"], z)
+        if self.run_at is not None and math.dist(here, self.run_at) < RUN_STEP_M:
+            return
+        got = wall_run(np.concatenate(heap), here)
+        if got is not None and got[1] >= RUN_SHARP and got[2] >= RUN_NEXT:
+            self.runs = self.runs[1 - RUN_LAST:] + [got[0]]
+            self.run_at = here
+
+    def _walls_run(self):
+        """Which way the walls last drawn run in the map, rad in [0, π/2): the
+        median of the last RUN_LAST readings (_walls_seen), or None with
+        fewer than RUN_SEEN of them."""
+        runs = self.runs[-RUN_LAST:]
+        if len(runs) < RUN_SEEN:
+            return None
+        return (runs[0] + float(np.median([(r - runs[0] + math.pi / 4) % (math.pi / 2) - math.pi / 4
+                                           for r in runs]))) % (math.pi / 2)
+
+    def _along_walls(self, pivot, xyz, here):
+        """Out of a lift on a floor not drawn before: turn the frame so that
+        this floor's walls run the way the walls last drawn before the ride
+        do, about pivot (map frame), where the heading was taken again. xyz:
+        the scans held since, map frame; here: where the device is. Returns
+        the move, or None.
+
+        The floors of a building stand on one another, their walls the same
+        way round, and the heading a ride is given does not keep that: it is
+        the gyro's from the last pose before the car to 8 s out of it, and
+        what the gyro runs off meanwhile is put right only as far as the
+        car's walls show it (CarWalls). On a walk of 410 m (down by one lift
+        in three legs, along the floor to another, down, back along the
+        ground floor to the first, up, and two floors of stairs to where it
+        began) they showed nothing: a car lined with polished steel sent back
+        3200 of a scan's 20000 points, most of them off its ceiling 0.7 m
+        over the lidar. The walls of the four floors, which run one way in
+        the building, ran 2.6°, 4.9° and 7.7° round from the first floor's
+        in the map, every ride another 2–3° the same way, and back on the
+        first floor 8.1°: the device was shown 3.3 m from where it lay, and
+        its walls were looked for 2.5 m and 6° round (REFIT_SHIFT_M), five
+        times for nothing and the sixth to a fit that was not the one (80%,
+        1.2 m and 2° short).
+
+        Which way the walls run is read from the scans as they are drawn
+        (_walls_seen), and the last RUN_LAST readings before the ride say how
+        this floor's should (_walls_run): the 20 m or more walked up to the
+        lift. Not all there have been: a Point-LIO's map bends in its first
+        minute, on two walks by 1.7° and 2.8° between the room it was begun
+        in and the corridor outside, and with half of the readings made
+        before the bend the floor below was turned 1.4° from the corridor
+        the lift stands in. This floor's are read from the first RUN_CLOUDS
+        scans after the heading was taken, held back as they are for a floor
+        mapped before (on_cloud, _fit_again), so that nothing is drawn
+        twice. Not from those before it: there Point-LIO's own heading is
+        still settling.
+
+        It is not always done settling by then, and that is left as it is.
+        One recorded floor was replayed five times: 20 s after the heading
+        was taken, as the wearer turned out of the lift lobby into the
+        corridor, the new Point-LIO's map bent, and the 55 m of corridor lay
+        1.2° from the lobby, twice one way and three times the other. The
+        lobby is what is turned here, so the corridor is that far out. Going
+        by the next readings as well was tried and taken out: in two of
+        those replays two readings in a row, 1.3° and 1.7° off, had the
+        frame turned by as much, and within the second Point-LIO's map bent
+        2.3° the other way, the corridor now 2.4° out.
+
+        About where the heading was taken, as that was turned (_leave_car):
+        the place there is dead reckoning's, and stays. Not further than
+        RUN_MAX_DEG: a floor mapped before has been found 7° round after
+        one ride, and more is another building, or a wing built askew. Where a
+        floor drawn before is there to lay the frame on, that is done
+        instead (_back_on_floor), and the walls say more than which way
+        they run; where none of those at this height fits, this is done after
+        all (_fit_again).
+        """
+        want = self._walls_run()
+        got = wall_run(at_lidar_height(xyz, here[2]), here[:2])
+        self.raw_mono = time.monotonic()   # that Point-LIO was not heard meanwhile is this node's doing (tick)
+        if want is None or got is None or got[1] < RUN_SHARP or got[2] < RUN_NEXT:
+            rospy.loginfo("[map-frame] which way the walls run on this floor is not clear enough to turn the map "
+                          "by (%s) — heading left as the ride gave it",
+                          "too little seen" if got is None else "no walls drawn before to go by" if want is None
+                          else "%.1f and %.1f times better than any other way" % got[1:])
+            return None
+        angle = (want - got[0] + math.pi / 4) % (math.pi / 2) - math.pi / 4
+        if abs(angle) > math.radians(RUN_MAX_DEG):
+            rospy.logwarn("[map-frame] the walls of this floor run %+.1f° from those drawn before, which is not "
+                          "believed of the heading a ride was given — left as it is", -math.degrees(angle))
+            return None
+        move = shift_frame(IDENTITY, angle, pivot, (0.0, 0.0, 0.0))
+        self.T = (q_mul(move[0], self.T[0]), move_point(move, *self.T[1]))
+        self.q_hist.clear()   # those were in the frame as it was (_orientation_for_ride)
+        self.steps.clear()
+        self.walls = []
+        rospy.logwarn("[map-frame] the walls of this floor ran %+.1f° from those last drawn before the ride — "
+                      "the map is turned to them, about where the heading was taken out of the car",
+                      -math.degrees(angle))
+        return move
 
     def _drawn_before(self, z):
         """The floors within ARRIVE_M of height z that an earlier Point-LIO
@@ -2190,6 +2387,7 @@ class MapFrame:
         self.T = (q_mul(move[0], self.T[0]), move_point(move, *self.T[1]))
         self.q_hist.clear()   # those were in the frame as it was (_orientation_for_ride)
         self.steps.clear()    # and so were these: the frame went up or down, not the device (_on_one_floor)
+        self.walls = []   # and these (_walls_seen); the walls drawn before say more than which way they run
         if level and self.landed is not None:
             # The landing this ride ended at was put down where dead reckoning had the device.
             self.landed[:] = move_point(move, *self.landed)
@@ -2207,6 +2405,7 @@ class MapFrame:
         self.bridge = None
         self.leaving = None
         self.floors, self.arriving, self.beside, self.refit = [], None, [], None
+        self.walls, self.runs, self.run_at = [], [], None
         self.inst += 1
         self.landings, self.landed, self.stop = [], None, None
         self.fresh, self.fresh_due = None, LEVEL_NEW
@@ -2277,7 +2476,7 @@ class MapFrame:
                 if not self.refit:
                     return
                 self.refit["clouds"].append(xyz)
-                if len(self.refit["clouds"]) < REFIT_CLOUDS:
+                if len(self.refit["clouds"]) < (RUN_CLOUDS if "along" in self.refit else REFIT_CLOUDS):
                     return
                 msg = self._fit_again(msg.header)
             self.pub_cloud.publish(msg)
@@ -2287,6 +2486,8 @@ class MapFrame:
             xyz = cloud_xyz(msg)
             with self.lock:
                 self._floor_at(z).add(xyz, z, self.inst)
+                if ALONG_WALLS and (reach or 0.0) > CAR_MAX_M:
+                    self._walls_seen(xyz, z)
 
     # ── Held pose while Point-LIO restarts ───────────────────────────
 

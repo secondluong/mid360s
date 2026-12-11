@@ -21,7 +21,8 @@ os.environ.pop("ELEVATOR_LOG_DIR", None)   # .env's: the tests' rides are not th
 import map_frame
 from map_frame import (ARRIVE_M, BRIDGE_MAX_S, CarWalls, Climb, EXIT_POSES, WALKED_SEEN, WALKED_TRIES, livox_xyz, FLOOR_FIT, FLOOR_SHIFT_M, JOIN_SHIFT_M, FLOOR_WIDE_DEG, IDENTITY, LEVEL_STEP_DEG, LEVEL_WINDOW_S, STUCK_S, Floor,
                        Gyro, MapFrame, Plumb, cloud_xyz, find_floor, heading_off, move_cloud, move_point, q_inv, q_mul,
-                       may_fit, q_turn, shift_frame, tie_frames, tie_heading, turn_frame, turn_of, wall_cells, xyz_cloud)
+                       may_fit, q_turn, shift_frame, tie_frames, tie_heading, turn_frame, turn_of, wall_cells, xyz_cloud,
+                       RUN_CLOUDS, RUN_LAST, RUN_MAX_DEG, RUN_NEXT, RUN_SEEN, RUN_SHARP, RUN_STEP_M, at_lidar_height, thin, wall_run)
 
 
 def quat(roll, pitch, yaw):
@@ -245,6 +246,7 @@ def bare_node(z):
     m.z_out, m.late_step, m.leaving = None, 0.0, None
     m.up, m.leaned, m.refit, m.level_t = None, [0.0, 0.0, 0.0, 0.0], None, 0.0
     m.q_hist, m.car, m.inst = collections.deque(), CarWalls(), 0
+    m.walls, m.runs, m.run_at, m.raw_mono = [], [], None, 0.0
     m.last = {"x": 3.0, "y": 4.0, "z": z}
     return m
 
@@ -760,14 +762,15 @@ class Sent:
 
 
 @contextlib.contextmanager
-def a_node(keep=True, level_new=False, keep_level=False):
+def a_node(keep=True, level_new=False, keep_level=False, along_walls=False):
     """A MapFrame as main() makes it, acting on what it sees, with no ROS behind it.
     Whatever the board's own config/common.env says of these switches."""
     was = (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW,
-           map_frame.KEEP_LEVEL)
+           map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS)
     clock = map_frame.time = Clock()
     rospy.Publisher, rospy.Subscriber = (lambda *a, **k: Sent()), (lambda *a, **k: None)
     map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL = True, keep, level_new, keep_level
+    map_frame.ALONG_WALLS = along_walls
     try:
         m = MapFrame()
         m.kills = []
@@ -775,7 +778,7 @@ def a_node(keep=True, level_new=False, keep_level=False):
         yield m, Carried(m, clock)
     finally:
         (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP,
-         map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL) = was
+         map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS) = was
 
 
 class Carried:
@@ -1724,6 +1727,207 @@ def test_the_map_is_kept_level_while_scans_are_held_back_to_be_fitted():
         assert math.dist(dev.shown()[1:4], dev.off()) < 0.2, (dev.off(), dev.shown())
         assert abs(yaw_of(dev.shown()[4]) - dev.heading) < math.radians(0.6)
         assert m.gen == 0 and m.joins == 0 and not m.kills
+
+
+# ── Which way the walls run ──────────────────────────────────────────
+
+
+def turned(xyz, deg, about=(4.0, 3.0)):
+    """Points xyz (n, 3) turned by deg about the vertical through `about`."""
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    d = np.asarray(xyz, np.float64) - (about[0], about[1], 0.0)
+    return np.stack([c * d[:, 0] - s * d[:, 1], s * d[:, 0] + c * d[:, 1], d[:, 2]], axis=1) + (about[0], about[1], 0.0)
+
+
+def as_sent(rng, world, scans=RUN_CLOUDS // 2):
+    """`world` as so many scans of it come from Point-LIO: a point in 0.2 m each, a centimetre out."""
+    return np.concatenate([thin(world[rng.random(len(world)) < 0.5] + rng.normal(0.0, 0.01, (1, 3)), 0.2)
+                           for _ in range(scans)])
+
+
+def off_by(got, deg):
+    """Degrees between a reading and deg, walls being walls either way round."""
+    return (math.degrees(got[0]) - deg + 45.0) % 90.0 - 45.0
+
+
+def test_which_way_the_walls_run_is_read_off_the_points_at_the_lidars_height():
+    rng = np.random.default_rng(21)
+    lobby = room(rng, 40000)
+    for deg in (0.0, 0.4, 3.0, 27.4, 44.8, 61.0, 89.7):
+        got = wall_run(at_lidar_height(as_sent(rng, turned(lobby, deg)), 1.2), (4.0, 3.0))
+        assert got is not None and 0.0 <= got[0] < math.pi / 2, (deg, got)
+        assert abs(off_by(got, deg)) < 0.15 and got[1] >= RUN_SHARP and got[2] >= RUN_NEXT, (deg, got)
+    # Carried on top of a breathing set, the ceiling 0.8 m over the lidar: not among the walls.
+    sent = as_sent(rng, turned(lobby, 12.0))
+    high = at_lidar_height(sent, 2.0)
+    assert len(high) == ((sent[:, 2] > 1.5) & (sent[:, 2] < 2.5)).sum() and (np.abs(sent[:, 2] - 2.8) < 0.05).sum() > 1000
+    assert len(wall_cells(sent, 2.0)) > 1.5 * len(wall_cells(sent[sent[:, 2] < 2.7], 2.0))   # as it is among a floor's
+    got = wall_run(high, (4.0, 3.0))
+    assert abs(off_by(got, 12.0)) < 0.15 and got[1] >= RUN_SHARP and got[2] >= RUN_NEXT, got
+    # Too little in view says nothing.
+    assert wall_run(at_lidar_height(sent[rng.random(len(sent)) < 0.01], 1.2), (4.0, 3.0)) is None
+    assert wall_run(at_lidar_height(sent, 1.2), (60.0, 3.0)) is None                  # none of it within reach
+    # Nor is anything made of what has no walls to it: shelves and people all over a hall, a round one,
+    r, a = 10.0 * np.sqrt(rng.random(30000)), rng.random(30000) * 2 * math.pi
+    for heap in (np.stack([r * np.cos(a), r * np.sin(a)], axis=1), np.stack([10 * np.cos(a), 10 * np.sin(a)], axis=1)):
+        got = wall_run(heap + rng.normal(0.0, 0.01, heap.shape), (0.0, 0.0))
+        assert got is not None and got[1] < RUN_SHARP, got
+    # or of two wings built 30° askew, both in view: which of them is not for this to say.
+    got = wall_run(at_lidar_height(np.concatenate([sent, turned(sent, 30.0)]), 1.2), (4.0, 3.0))
+    assert got is not None and got[2] < RUN_NEXT, got
+
+
+def test_the_walls_are_read_as_the_scans_come_and_where_the_wearer_stands_once():
+    rng = np.random.default_rng(22)
+    lobby = turned(room(rng, 40000), 20.0)
+    m = bare_node(1.2)
+    m.last.update(x=4.0, y=3.0)
+    assert m._walls_run() is None
+    for i in range(RUN_CLOUDS // 2):
+        assert not m.runs
+        m._walls_seen(as_sent(rng, lobby, 1), 1.2)
+    assert len(m.runs) == 1 and abs(math.degrees(m.runs[0]) - 20.0) < 0.2 and not m.walls
+    # Stood there a minute: no more is made of it than of anywhere walked by.
+    for i in range(6 * RUN_CLOUDS):
+        m._walls_seen(as_sent(rng, lobby, 1), 1.2)
+    assert len(m.runs) == 1
+    for step in (1, 2, 3):
+        m.last["x"] = 4.0 + step * (RUN_STEP_M + 0.5) * math.cos(math.radians(20.0))
+        m.last["y"] = 3.0 + step * (RUN_STEP_M + 0.5) * math.sin(math.radians(20.0))
+        for i in range(RUN_CLOUDS // 2):
+            m._walls_seen(as_sent(rng, lobby, 1), 1.2)
+        assert len(m.runs) == 1 + step
+    assert len(m.runs) >= RUN_SEEN and abs(math.degrees(m._walls_run()) - 20.0) < 0.2
+    # What is not clear is not kept,
+    for i in range(RUN_CLOUDS // 2):
+        m._walls_seen(rng.uniform(-8.0, 8.0, (4000, 3)) * (1, 1, 0.05) + (4.0, 3.0, 1.2), 1.2)
+    assert len(m.runs) == 4 and not m.walls
+    # and one reading out, or a few, is not what the rest are taken for. Walls a degree either
+    # side of the frame's own axes are the same walls.
+    m.runs = [math.radians(a) for a in (0.2, 89.8, 0.0, 6.0, 0.3, 89.9, 84.0, 0.1)]
+    assert abs((math.degrees(m._walls_run()) + 45.0) % 90.0 - 45.0) < 0.2, math.degrees(m._walls_run())
+    # The last of them, where the wearer walked up to the lift: what a Point-LIO drew in its
+    # first minute has been 3° round from the rest of the floor, and is not what the next is turned to.
+    m.runs = [math.radians(a) for a in [70.2] * 9 + [69.0, 68.3] + [67.6, 67.5, 68.2, 67.2, 67.4, 67.5][-RUN_LAST:]]
+    assert abs(math.degrees(m._walls_run()) - 67.5) < 0.11, math.degrees(m._walls_run())
+    m.last["x"] += 2 * RUN_STEP_M
+    for i in range(RUN_CLOUDS // 2):
+        m._walls_seen(as_sent(rng, lobby, 1), 1.2)
+    assert len(m.runs) == RUN_LAST and abs(math.degrees(m.runs[-1]) - 20.0) < 0.2   # no more are kept than are used
+
+
+def test_a_floor_out_of_a_lift_is_turned_to_the_walls_drawn_before_about_where_the_heading_was_taken():
+    rng = np.random.default_rng(23)
+    lobby = room(rng, 40000)
+    before = [math.radians(a) for a in (0.2, 89.8, 0.0, 0.3, 89.9)]
+
+    def out_of_a_lift(world, runs=before):
+        m = bare_node(-7.8)
+        m.runs = list(runs)
+        m.refit = {"clouds": [], "along": (4.0, 3.0, -7.8)}
+        sent = (as_sent(rng, world, RUN_CLOUDS) - (0.0, 0.0, 9.0)).astype(np.float32)
+        return m, sent, held(m, sent, (6.0, 3.5, -7.8))
+
+    for deg in (4.0, -2.5, 9.0):
+        m, sent, out = out_of_a_lift(turned(lobby, deg))
+        assert m.refit is None and abs(math.degrees(turn_of(m.T[0])[2]) + deg) < 0.3, (deg, m.T)
+        assert close(move_point(m.T, 4.0, 3.0, -7.8), (4.0, 3.0, -7.8), 1e-6)
+        # What was held goes out as the floor above stands, once, and is this floor's from here on.
+        got = wall_run(at_lidar_height(out, -7.8), (6.0, 3.5))
+        assert abs(off_by(got, 0.0)) < 0.4 and len(out) == len(thin(out)) < len(sent) / 2, (got, len(out), len(sent))
+        assert len(m.floors) == 1 and abs(m.floors[0].level + 7.8) < 1e-6 and len(m.floors[0].cells) > 300
+        assert not m.q_hist and not m.walls
+    # Nothing clear drawn before to go by, or nothing clear here: left as the ride gave it, and drawn so.
+    heap = rng.uniform(-8.0, 8.0, (40000, 3)) * (1, 1, 0.15) + (4.0, 3.0, 1.2)
+    for world, runs in ((turned(lobby, 4.0), before[:RUN_SEEN - 1]), (heap, before),
+                        (np.concatenate([lobby, turned(lobby, 30.0)]), before), (lobby[:400], before)):
+        m, sent, out = out_of_a_lift(world, runs)
+        assert m.refit is None and m.T == IDENTITY and len(m.floors) == 1 and m.floors[0].cells
+        assert len(out) == len(thin(sent))
+    # Further round than a ride leaves the heading: another wing, not this one drawn wrong.
+    for deg in (RUN_MAX_DEG + 2.0, -30.0, 44.0):
+        m, sent, out = out_of_a_lift(turned(lobby, deg))
+        assert m.T == IDENTITY and m.refit is None and len(out) == len(thin(sent))
+
+
+def test_a_lift_stopping_where_no_floor_drawn_before_fits_still_turns_the_map_to_the_way_their_walls_ran():
+    """At the height of a floor drawn before, by another lift of it: its
+    walls are looked for twice (_back_on_floor, _fit_again) and not found."""
+    rng = np.random.default_rng(24)
+    for along in (True, False):
+        m = bare_node(1.2)
+        for _ in range(60):
+            walked(m, room(rng, 6000).astype(np.float32), 1.2)
+        top, m.inst = m.floors[0], 1
+        m.runs = [math.radians(a) for a in (0.2, 89.8, 0.0, 0.3, 89.9)]
+        # The other end of the floor, 40 m off, 3° round as the ride left the heading.
+        here = (44.0, 3.0, 1.2)
+        wing = (turned(room(rng, 40000)[:, [1, 0, 2]] * (1.3, 0.7, 1.0), 3.0) + (40.0, 0.0, 0.0)).astype(np.float32)
+        was, map_frame.ALONG_WALLS = map_frame.ALONG_WALLS, along
+        try:
+            m._back_on_floor([top], as_sent(rng, wing, 40).astype(np.float32), here)
+            assert m.T == IDENTITY and m.refit["floors"] == [top] and close(m.refit["pivot"], here)
+            out = held(m, as_sent(rng, wing, 100), (46.0, 3.5, 1.2))
+        finally:
+            map_frame.ALONG_WALLS = was
+        assert m.refit is None and len(out) > 1000
+        if along:
+            assert abs(math.degrees(turn_of(m.T[0])[2]) + 3.0) < 0.3 and close(move_point(m.T, *here), here, 1e-6)
+            assert abs(off_by(wall_run(at_lidar_height(out, 1.2), (46.0, 3.5)), 0.0)) < 0.4
+        else:
+            assert m.T == IDENTITY
+
+
+def test_out_of_a_lift_on_a_floor_not_drawn_before_the_node_turns_the_map_to_the_walls_it_drew():
+    """As test_the_heading_through_a_ride_is_put_right_by_the_car_walls, the
+    car's walls not seen: the gyro has run off 3° by the time the heading is
+    taken out of the car, and the floor below, built like the one above, is
+    drawn 3° round. With MAP_ALONG_WALLS its first 5 s are held, and say so."""
+    for along in (True, False):
+        with a_node(along_walls=along) as (m, dev):
+            rng = np.random.default_rng(9)
+            lobby = dev.world = room(rng, 60000)
+            dev.at = (1.5, 2.6, 1.2)
+            dev.restart()
+            dev.first = dev.origin
+            dev.go(20.0)
+            dev.go(15.0, v=(0.8, 0.0))                  # through the lobby and down the corridor to the lift
+            assert (len(m.runs) >= RUN_SEEN and abs(off_by((m._walls_run(),), 0.0)) < 0.2) if along else not m.runs
+            dev.world, dev.gyro_off = a_car(rng, dev.at), math.radians(0.1)
+            dev.go(6.0, turn=0.5)
+            seen = list(m.runs)
+            m._ride_started(dev.t)
+            dev.go(4.0, lio=False)
+            dev.restart(yaw0=1.0)
+            dev.go(18.0)
+            m._ride_ended(-9.0)
+            dev.go(2.0)
+            assert m.runs == seen                       # a car's four walls are not the building's
+            dev.world, dev.gyro_off = lobby, 0.0
+            sent = len(m.pub_cloud.msgs)
+            dev.go(8.5, v=(-0.3, 0.05))
+            off = lambda: math.degrees((yaw_of(dev.shown()[4]) - dev.heading + math.pi) % (2 * math.pi) - math.pi)
+            assert m.leaving is None and 2.6 < off() < 3.4, off()
+            if not along:
+                assert m.refit is None and len(m.pub_cloud.msgs) > sent
+                continue
+            # The heading taken, as the gyro had it: the scans are held, 5 s of them.
+            assert m.refit and "along" in m.refit and len(m.pub_cloud.msgs) == sent
+            dev.go(3.0, v=(-0.3, 0.05))
+            assert m.refit and len(m.pub_cloud.msgs) == sent
+            dev.go(2.5, v=(-0.3, 0.05))
+            assert m.refit is None and abs(off()) < 0.4, off()
+            assert math.dist(dev.shown()[1:3], dev.off()[:2]) < 0.3, (dev.shown(), dev.off())
+            assert m.gen == 0 and m.joins == 0 and len(m.kills) == 1
+            # They went out as one, the way the floor above was drawn, and the rest as they come.
+            first = cloud_xyz(m.pub_cloud.msgs[sent])
+            z = dev.shown()[3]
+            got = wall_run(at_lidar_height(first, z), dev.shown()[1:3])
+            assert abs(z + 9.0) < 0.1 and abs(off_by(got, 0.0)) < 0.4, (z, got)
+            assert len(m.floors) == 2 and len(m.floors[1].cells) > 300 and abs(m.floors[1].level - z) < 0.1
+            sent = len(m.pub_cloud.msgs)
+            dev.go(2.0, v=(-0.3, 0.05))
+            assert len(m.pub_cloud.msgs) >= sent + 19 and abs(off()) < 0.4
 
 
 def test_the_ride_log_is_kept_while_the_settings_page_says_so():
