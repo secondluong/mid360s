@@ -1705,7 +1705,8 @@ class MapFrame:
             elif self.fresh:
                 if stamp - self.fresh["t"] >= NEW_LEVEL_S:
                     held_back = self._begun()
-            elif KEEP_LEVEL and not self.refit and stamp - self.level_t >= LEVEL_EVERY_S:
+            elif KEEP_LEVEL and stamp - self.level_t >= LEVEL_EVERY_S:
+                # While scans are held back to be fitted too (self.refit): see _keep_level.
                 self.level_t = stamp
                 self._keep_level()
             x, y, z = move_point(self.T, p.x, p.y, p.z)
@@ -1943,6 +1944,21 @@ class MapFrame:
         Point-LIO is not the same twice: replayed without this it leaned 2°
         there, that corridor's ceiling came out within 0.6 m, and the end
         0.49 m low. So config/common.env turns it on.
+
+        The same floors walked with it on: the corridors' ceilings within
+        0.15–0.2 m, and back in the room the walk began in 0.08 m high.
+
+        Also while scans are held back to be fitted to a floor drawn before
+        (self.refit), 10 s or more out of every lift: a Point-LIO fresh from
+        the car leans fastest just then. On that walk the frame was left as
+        it was for the 16 s it took to fit the floor the walk began on,
+        Point-LIO leaned from 1.2° to 2.4° in them, and the height sank
+        0.37 m in the 20 m walked from the car. Replayed, 0.19 m in 10 s; with
+        the frame tilted on through them 0.07 m, and the floor fitted as
+        before (80 % and 91 % of the walls for 80 % and 92 %). The scans held
+        are each in the frame as it was when they came, as those sent
+        straight on are. What is read is 16 s' worth, so a lean that young is
+        followed part of the way only.
         """
         up = self._up_in_map(LEVEL_WINDOW_S, 0.8 * LEVEL_WINDOW_S)
         if up is None or up[2] > LEVEL_MAX_DEG:

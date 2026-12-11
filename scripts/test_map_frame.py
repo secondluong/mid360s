@@ -796,17 +796,21 @@ class Carried:
         self.vz = 0.0                    # m/s: up or down the stairs
         self.scans = False               # the lidar's own scans of `world` are fed as well (on_scan)
         self.gyro_off = 0.0              # rad/s the gyro reads about the vertical with the device at rest
-        self.lean = None                 # how the running instance's frame is tilted in the world, a quaternion
+        self.lean = None                 # how the running instance's frame is tilted in the world, a quaternion,
+        self.bent_at = None              # about this place in the world (x, y, z); its origin if none
 
     def restart(self, yaw0=0.0):
         """A new instance: its frame starts where the device is, turned by yaw0."""
         self.seq, self.origin, self.yaw0 = 0, self.at, yaw0
 
-    def raw(self, pts):
+    def raw(self, pts, leaning=True):
         c, s = math.cos(-self.yaw0), math.sin(-self.yaw0)
         d = np.asarray(pts, np.float64) - self.origin
         d = np.stack([c * d[:, 0] - s * d[:, 1], s * d[:, 0] + c * d[:, 1], d[:, 2]], axis=1)
-        return d if self.lean is None else d @ np.asarray(map_frame.q_matrix(self.lean))   # its inverse, by rows
+        if self.lean is None or not leaning:
+            return d
+        about = 0.0 if self.bent_at is None else self.raw([self.bent_at], leaning=False)[0]
+        return (d - about) @ np.asarray(map_frame.q_matrix(self.lean)) + about   # its inverse, by rows
 
     def go(self, seconds, v=(0.0, 0.0), lio=True, imu=True, turn=0.0, pose=None, rise=0.0):
         """Carry on for so long at v m/s, turning at `turn` rad/s, the way walked
@@ -1685,6 +1689,41 @@ def test_walking_back_to_a_floor_puts_the_map_back_on_it_as_the_scans_come():
         sent = len(m.pub_cloud.msgs)
         dev.go(2.0, v=(0.2, 0.1))
         assert len(m.pub_cloud.msgs) >= sent + 19 and m.refit is None
+
+
+def test_the_map_is_kept_level_while_scans_are_held_back_to_be_fitted():
+    """Out of a lift on a floor drawn before, the scans are held for 10 s or
+    more and then fitted; a Point-LIO fresh from the car leans fastest just
+    then, and with the frame left as it was meanwhile the height sank 0.37 m
+    in the 20 m walked from the car."""
+    with a_node(keep_level=True) as (m, dev):
+        rng = np.random.default_rng(15)
+        dev.world = room(rng, 60000)
+        dev.at = (1.5, 2.6, 1.2)
+        dev.restart()
+        dev.first = dev.origin
+        dev.go(20.0)
+        dev.go(19.0, v=(0.5, 0.0))
+        top = m.floors[0]
+        assert len(m.floors) == 1 and top.seen >= WALKED_SEEN and m.refit is None and tilt_of(m.T[0]) < 0.05
+        # As in test_walking_back_to_a_floor…: another Point-LIO, its map 2° round and half a metre out.
+        m.inst = 2
+        dev.yaw0, dev.origin = math.radians(2.0), (dev.origin[0] + 0.4, dev.origin[1] - 0.3, dev.origin[2])
+        sent = len(m.pub_cloud.msgs)
+        # On down the corridor at the same pace, and from here its map leans on by 0.15° every second.
+        dev.bent_at = dev.at
+        for k in range(18):
+            dev.lean = quat(0.0, math.radians(-0.075 * (k + 1)), 0.0)
+            dev.go(0.5, v=(0.5, 0.0))
+        assert m.refit and len(m.pub_cloud.msgs) == sent
+        # Tilted on meanwhile, as far as the reading of 16 s has got: 0.3° of the 1.35°.
+        assert 0.2 < tilt_of(m.T[0]) < 0.6, tilt_of(m.T[0])
+        dev.go(2.5, v=(0.5, 0.0))
+        # And what was held is fitted as it would have been.
+        assert m.refit is None and len(m.pub_cloud.msgs) > sent and top.inst == 2 and top.tried == 2
+        assert math.dist(dev.shown()[1:4], dev.off()) < 0.2, (dev.off(), dev.shown())
+        assert abs(yaw_of(dev.shown()[4]) - dev.heading) < math.radians(0.6)
+        assert m.gen == 0 and m.joins == 0 and not m.kills
 
 
 def test_the_ride_log_is_kept_while_the_settings_page_says_so():
