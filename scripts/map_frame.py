@@ -17,10 +17,14 @@ in its doorway Point-LIO's own was off by several degrees. What the gyro itself
 runs off meanwhile is seen by the car's walls in the lidar's own scans, and
 taken out (CarWalls).
 Which way is up comes from the accelerometer (Plumb): the new frame is tilted,
-about where it was tied, until gravity is straight down in it (_level). With
+about where it was tied, until gravity is straight down in it (_level). A held
+pose that the accelerometer has more than LEVEL_MAX_DEG off the vertical is set
+upright before the new instance is tied to it (_held_up). With
 MAP_KEEP_LEVEL=true the frame is also tilted on as Point-LIO's own map leans
-(_keep_level); in the field that did as much harm as good, so it is off unless
-asked for. With MAP_LEVEL_NEW=true a map begun on a wearer walking is levelled
+(_keep_level): off unless asked for, and config/common.env asks for it, since
+along the corridors of a building that lean cost 1.5 m of height on one floor
+(out of doors, where Point-LIO's map closed by itself, it has cost 0.45 m in
+200 m). With MAP_LEVEL_NEW=true a map begun on a wearer walking is levelled
 once as well (_begun); on the one such walk recorded that put the height no
 nearer, so it too is off unless asked for.
 When the lift stops at a floor that was mapped before, the new instance's frame
@@ -133,6 +137,7 @@ EXIT_POSES = 80        # poses outside the car before the heading is taken again
 EXIT_MEAN = 20         # of which the last so many are averaged
 EXIT_GIVE_UP_S = 40.0  # after the ride: not out of the car that long by then, the heading stays
 LEVEL_MAX_DEG = 10.0   # a tilt beyond this is not believed of the accelerometer (_level)
+HELD_UP_S = 3.0        # held this long, a pose's own tilt is read off the accelerometer, and one beyond LEVEL_MAX_DEG taken out (_held_up)
 NEW_LEVEL_S = 10.0     # so long after a map is begun its frame is levelled by the accelerometer, once (_begun),
 NEW_LEVEL_DEG = 1.0    # if it lies this far off level: less is what the accelerometer reads wrong on a walker
 LEVEL_EVERY_S = 1.0    # how often the frame is tilted on (_keep_level),
@@ -1053,10 +1058,18 @@ class MapFrame:
                 # The latest pose, turned on by the gyro to this sample.
                 self.up.add(t, q_mul(self.raw_off[1], self.gyro.q), a.x * k, a.y * k, a.z * k)
             b = self.bridge
-            ref = b["q"] if b and not b["ride"] else self.last["off"] if self.last and not b else None
+            ref = b["q"] if b else self.last["off"] if self.last else None
             if ref is not None:
                 # Which way the device is turned now: the last pose's, carried on by the gyro.
-                self.climb.add(t, move_point((q_mul(ref, self.gyro.q), (0.0, 0.0, 0.0)), a.x * k, a.y * k, a.z * k)[2])
+                x, y, z = move_point((q_mul(ref, self.gyro.q), (0.0, 0.0, 0.0)), a.x * k, a.y * k, a.z * k)
+                if not (b and b["ride"]):
+                    self.climb.add(t, z)
+                if b:
+                    # And which way is up, as the held pose has it (_held_up).
+                    up = b["up"]
+                    if not up[5]:
+                        up[0] = t
+                    up[1], up[2], up[3], up[4], up[5] = t, up[2] + x, up[3] + y, up[4] + z, up[5] + 1
             if self.log:
                 self.log.row("i", t, a.x * k, a.y * k, a.z * k, w.x, w.y, w.z)
             for kind, val in self.det.add_imu(t, a.x * k, a.y * k, a.z * k, w.x, w.y, w.z):
@@ -1134,7 +1147,7 @@ class MapFrame:
             "q": q, "q_t": since,
             "stamp": last["stamp"], "child": last["child"], "mono": time.monotonic(),
             "seq": self.raw_seq, "fresh": False, "old_seen": 0.0, "retried": False,
-            "ride": True, "silent": False,
+            "ride": True, "silent": False, "up": [0.0, 0.0, 0.0, 0.0, 0.0, 0],
         }
         self.bridge["killed"] = self.bridge["mono"]
         self.leaving = None
@@ -1186,6 +1199,7 @@ class MapFrame:
             "v": v, "q0": last["q"], "shake": shake, "walked_to": last["mono"],
             # Up or down by the accelerometer (_climb), if it is to be gone by: not from a pose gone back to.
             "z0": last["z"], "climb": last is self.last and self.climb.sure(), "climbing": False,
+            "up": [0.0, 0.0, 0.0, 0.0, 0.0, 0],   # the accelerometer as the held pose turns it: first and last t, sums, samples
         }
         self.fast_t = None
         rospy.logwarn("[map-frame] %s — the pose is carried on%s until Point-LIO is back, the map is kept", why,
@@ -1193,6 +1207,39 @@ class MapFrame:
         if kill:
             self._restart_for(self.bridge, now)
         return self.bridge
+
+    def _held_up(self, b):
+        """How the held pose stands to the vertical, by the accelerometer for
+        as long as it has been held: (the turn that sets it upright, degrees
+        it is off), or None if that was too short to say or the gyro was away.
+
+        The new instance is tied to the held pose with all of its rotation
+        (tie_frames), and the held pose is Point-LIO's. One that ran away at
+        8 m/s was held where it had been "before it left", by then already
+        going 2.8 m/s (the wearer walked 1.1–1.4 m/s over the same floor half
+        an hour later): its own up was off as well, and the new instance was
+        tied 16° over. That walk was not recorded. Beyond LEVEL_MAX_DEG the
+        levelling that follows does not believe what it reads, so the map
+        stayed so, through three lift rides (16.3°, 16.6°, 17.2° read and
+        left), every landing taken for stairs and no floor fitting its own
+        walls again.
+
+        The held orientation turns the accelerometer into the map all the
+        while. With no poses there is no change of speed to take off, so this
+        is good to what the wearer speeds up or slows down by meanwhile: 1 m/s
+        in HELD_UP_S is 2°. Not near enough to level by as a rule (the held
+        tilt is 0.4–0.9° out, _hold), and enough to know 16° from that.
+        """
+        t0, t1, x, y, z, n = b["up"]
+        if t1 - t0 < HELD_UP_S or n < 50 * (t1 - t0) or z < 0.5 * G * n:
+            return None
+        if (self.gyro.lost_t or 0.0) > b["stamp"].to_sec():
+            return None
+        flat = math.hypot(x, y)
+        off = math.atan2(flat, z)
+        if flat < 1e-9 * n:
+            return (0.0, 0.0, 0.0, 1.0), 0.0
+        return q_turn((y / flat * off, -x / flat * off, 0.0)), math.degrees(off)
 
     def _walk_on(self, b, now):
         """Move the held pose as far as the wearer has presumably walked since it was last moved."""
@@ -1605,6 +1652,11 @@ class MapFrame:
                 self._walk_on(b, now)
                 self._climb(b, now)
                 held = (b["x"], b["y"], b["z"])
+                upright = self._held_up(b)
+                if upright and upright[1] > LEVEL_MAX_DEG:
+                    rospy.logwarn("[map-frame] the held pose stood %.1f° off the vertical by the accelerometer — "
+                                  "set upright before Point-LIO is tied to it", upright[1])
+                    b["q"] = q_mul(upright[0], b["q"])
                 hold_q = q_mul(b["q"], self.gyro.at(stamp))
                 ahead = self._car_turned(b["q_t"], stamp)
                 if ahead:
@@ -1876,7 +1928,21 @@ class MapFrame:
         0.1° of the reading. Not an offset of the accelerometer that could be
         taken out: fitted on the level floor walked before, it had the other
         sign. So this helps when Point-LIO's map does not close and hurts when
-        it does, and it is not on by default.
+        it does.
+
+        Indoors over four floors (two lifts, one flight of stairs, 480 m) it
+        did not close: each Point-LIO leaned 2–4° along the first corridor it
+        mapped, by the accelerometer standing still as much as by the
+        ceilings, which came out as planes sloping that much. One level
+        corridor of 55 m lost 1.5 m, and the walk was 1.9 m low back on the
+        floor it began on. The same recording replayed with this: the
+        corridors' ceilings within 0.1–0.2 m along each floor instead of
+        0.4–1.7 m, and 0.39 m low at the end, of which most is the first
+        ride's own (37.07 m for what was 36.69 m the walk before). With a
+        Point-LIO that leaned as much as the one in the field (3.2–4.5°), and
+        Point-LIO is not the same twice: replayed without this it leaned 2°
+        there, that corridor's ceiling came out within 0.6 m, and the end
+        0.49 m low. So config/common.env turns it on.
         """
         up = self._up_in_map(LEVEL_WINDOW_S, 0.8 * LEVEL_WINDOW_S)
         if up is None or up[2] > LEVEL_MAX_DEG:

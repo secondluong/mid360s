@@ -760,12 +760,14 @@ class Sent:
 
 
 @contextlib.contextmanager
-def a_node(keep=True, level_new=False):
-    """A MapFrame as main() makes it, acting on what it sees, with no ROS behind it."""
-    was = (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW)
+def a_node(keep=True, level_new=False, keep_level=False):
+    """A MapFrame as main() makes it, acting on what it sees, with no ROS behind it.
+    Whatever the board's own config/common.env says of these switches."""
+    was = (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW,
+           map_frame.KEEP_LEVEL)
     clock = map_frame.time = Clock()
     rospy.Publisher, rospy.Subscriber = (lambda *a, **k: Sent()), (lambda *a, **k: None)
-    map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW = True, keep, level_new
+    map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL = True, keep, level_new, keep_level
     try:
         m = MapFrame()
         m.kills = []
@@ -773,7 +775,7 @@ def a_node(keep=True, level_new=False):
         yield m, Carried(m, clock)
     finally:
         (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP,
-         map_frame.LEVEL_NEW) = was
+         map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL) = was
 
 
 class Carried:
@@ -1040,6 +1042,68 @@ def test_a_new_instance_is_tied_level_on_a_wearer_whose_trunk_sways():
             # And the pose given out leans as the trunk does, not by what the tie got wrong.
             tilt = map_frame.move_point((dev.shown()[4], (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0)
             assert abs(math.degrees(math.asin(-tilt[1])) - math.degrees(dev.roll(dev.t - 0.05))) < 0.5, tilt
+
+
+def tilt_of(q):
+    """Degrees between what q makes of straight up and straight up."""
+    x, y, z = move_point((q, (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0)
+    return math.degrees(math.atan2(math.hypot(x, y), z))
+
+
+def test_a_held_pose_that_point_lio_left_tipped_over_is_set_upright_before_the_tie():
+    """In the field Point-LIO's pose ran away at 8 m/s; the pose held was one
+    from when it was already going, 16° over, the new instance was tied to it
+    as it stood, and 16° is more than the levelling afterwards believes."""
+    for over, silent, upright in ((16.0, 5.0, True), (16.0, 2.5, False), (5.0, 5.0, False)):
+        with a_node() as (m, dev):
+            dev.go(20.0)
+            dev.go(10.0, v=(1.0, 0.0))
+            # Point-LIO tips over, the wearer walking on level as before; then it is gone.
+            dev.lean = quat(math.radians(over), 0.0, 0.0)
+            dev.go(2.0, v=(1.0, 0.0))
+            assert abs(tilt_of(dev.shown()[4]) - over) < 0.1
+            dev.go(silent, v=(1.0, 0.0), lio=False)
+            assert m.bridge and abs(tilt_of(dev.shown()[4]) - over) < 0.1
+            dev.lean = None
+            dev.restart(yaw0=2.0)
+            dev.go(0.5, v=(1.0, 0.0))
+            assert m.bridge is None and m.joins == 1
+            if upright:
+                # Held long enough for the accelerometer to say, and beyond what the levelling would believe.
+                assert tilt_of(m.T[0]) < 0.5 and tilt_of(dev.shown()[4]) < 0.5, (over, silent, tilt_of(m.T[0]))
+                assert abs(yaw_of(dev.shown()[4]) - dev.heading) < 0.01
+            else:
+                # Too short to say, or little enough for the levelling: tied as it stood.
+                assert abs(tilt_of(m.T[0]) - over) < 0.5, (over, silent, tilt_of(m.T[0]))
+            if over < 10.0:
+                dev.go(12.0, v=(1.0, 0.0))
+                assert m.leaving is None and tilt_of(m.T[0]) < 0.5, tilt_of(m.T[0])
+    # In a lift car as anywhere: a map left tipped over does not get through the next ride.
+    with a_node() as (m, dev):
+        dev.go(20.0)
+        dev.go(10.0, v=(1.0, 0.0))
+        dev.lean = quat(0.0, math.radians(16.0), 0.0)
+        dev.go(3.0)
+        m._ride_started(dev.t)
+        assert m.bridge and m.bridge["ride"] and len(m.kills) == 1
+        dev.go(4.5, lio=False)
+        dev.lean = None
+        dev.restart(yaw0=-0.7)
+        dev.go(0.5)
+        assert m.bridge is None and tilt_of(m.T[0]) < 0.5, tilt_of(m.T[0])
+
+
+def test_the_node_keeps_the_map_level_as_it_goes_when_asked_to():
+    """MAP_KEEP_LEVEL: Point-LIO's own frame leans 2°, and a level floor walked along sinks 3.5 cm a metre in it."""
+    ends = {}
+    for keep_level in (False, True):
+        with a_node(keep_level=keep_level) as (m, dev):
+            dev.go(20.0)
+            dev.lean = quat(0.0, math.radians(-2.0), 0.0)
+            dev.go(60.0, v=(1.0, 0.0))
+            ends[keep_level] = (dev.shown()[3] - 1.2, tilt_of(m.T[0]))
+    assert abs(ends[False][0]) > 1.8 and ends[False][1] < 1e-6, ends
+    assert abs(ends[True][0]) < 0.5 and abs(ends[True][1] - 2.0) < 0.3, ends
 
 
 def stairs(c, seconds, rise, t, z, v, poses=True, rest=9.84):
