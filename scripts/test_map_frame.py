@@ -280,6 +280,48 @@ def test_a_ride_seen_only_when_over_moves_the_height_and_the_floor():
     assert abs(m.last["z"] + 6.3) < 1e-9
 
 
+def test_a_floor_s_level_is_the_height_it_was_walked_at_not_the_one_the_device_lay_at():
+    rng = np.random.default_rng(21)
+    cloud = room(rng, 2000).astype(np.float32)
+    floor = Floor(0.0)
+    for _ in range(600):                               # switched on and left lying: two minutes of scans, one place
+        floor.add(cloud, 0.0, 0, (3.0 + rng.normal(0, 0.01), 4.0 + rng.normal(0, 0.01)))
+    assert floor.level == 0.0 and floor.seen == 600 and floor.paces == 1
+    for i in range(1, 61):                             # picked up and carried off, a scan every 0.25 m
+        floor.add(cloud, 0.9, 0, (3.0 + 0.25 * i, 4.0))
+    assert floor.seen == 660 and floor.paces == 61 and 0.88 < floor.level < 0.9, floor.level
+    for _ in range(600):                               # standing at the lift, and set down there
+        floor.add(cloud, 0.3, 0, (18.0, 4.0))
+    assert 0.87 < floor.level < 0.9, floor.level
+    # Where the device was is not always known (scans held back and fitted later): those count.
+    floor.add(cloud, 0.9, 0)
+    assert floor.paces == 62
+
+
+def test_a_ride_seen_only_when_over_ends_at_the_height_its_floor_was_walked_at():
+    # The field: an hour lying on the floor of a room, 100 m about that storey at 0.9 m,
+    # down the stairs, and back up by a lift that was boarded walking: seen only when over,
+    # 0.3 m too far by the accelerometer, and to a storey no ride had ended on before.
+    rng = np.random.default_rng(22)
+    cloud = room(rng, 2000).astype(np.float32)
+    m = bare_node(0.0)
+
+    def scan(x, y, z, shift=0.0):
+        m.last.update(x=x, y=y, z=z)
+        m._floor_at(z).add(cloud + (0, 0, shift), z, m.inst, (x, y))   # as on_cloud has it
+
+    for _ in range(600):
+        scan(3.0, 4.0, 0.0)
+    for i in range(1, 61):
+        scan(3.0 + 0.25 * i, 4.0, 0.9)
+    top = m.floors[0]
+    for i in range(1, 41):
+        scan(18.0 - 0.25 * i, 4.0, -6.5, -7.4)             # the storey two down, reached by the stairs
+    assert len(m.floors) == 2 and top.lift_z is None
+    m._rode_unseen(7.7)
+    assert m._floor_at(m.last["z"]) is top and abs(m.last["z"] - 0.9) < 0.05, m.last["z"]
+
+
 def test_a_floor_reached_by_the_stairs_is_the_floor_a_lift_comes_back_to():
     # What went wrong in the field: down two floors by the stairs, two more
     # by lift, and up four by lift. Counted in rides that is two floors above

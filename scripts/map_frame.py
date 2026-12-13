@@ -161,6 +161,8 @@ FLOOR_TURN_DEG = 5.0   # and turned,
 FLOOR_WIDE_DEG = 16.0  # or this far when that is not enough (find_floor): 12° out after stairs and three rides
 FLOOR_FIT = 0.6        # share of the new wall cells that must land on old ones
 FLOOR_SAME_M = 1.2     # the device this close to the height a floor was walked at is on that floor
+STOOD_M = 0.25         # a scan taken less far than this from the last one counted says nothing more of that
+                       # height: the device stood, or lay (Floor.add)
 ARRIVE_M = 2.5         # a lift's stop this close to it may be at that floor too, if its walls say so (_which_floor):
                        # less than a storey, and the height walked out of doors has come back 1.8 m out
 LANDING_NEAR_M = 5.0   # a ride beginning or ending this near, in plan, where one did before,
@@ -768,18 +770,35 @@ class Floor:
     """
 
     def __init__(self, level):
-        self.level = level     # the device's height in the map while on it, m (the mean)
-        self.lift_z = None     # and when it last stood in a lift car here
+        self.level = level     # the device's height in the map while it was walked on, m (the mean; add)
+        self.paces = 0         # over this many scans, each taken a step on from the last,
+        self.at = None         # the last of them here: (x, y)
+        self.lift_z = None     # and its height when it last stood in a lift car here
         self.seen = 0
         self.inst = None       # the Point-LIO instance that last drew on it (MapFrame.inst),
         self.tried = None      # and the one whose frame was last laid on it, or was to be and would not fit
         self.cells = set()     # where its walls are
         self.top = {}          # cell → ceiling height
 
-    def add(self, xyz, z, inst=None):
+    def add(self, xyz, z, inst=None, at=None):
+        """A scan (map frame) taken on this floor with the device at height z,
+        at (x, y) where that is known.
+
+        The level is the height the device was walked at, so a scan taken
+        where the last one counted was is not counted again. Counted scan by
+        scan, it was the height the device lay at: switched on an hour before
+        the walk on the floor of a room, then carried 100 m about that storey
+        0.9 m higher, the storey's level was 0.1 m. A lift ride back to it,
+        seen only when over, put the trajectory there (_rode_unseen), 0.77 m
+        under the wearer's back for the next 12 m.
+        """
         self.seen += 1
         self.inst = inst
-        self.level += (z - self.level) / self.seen
+        if at is None or self.at is None or math.hypot(at[0] - self.at[0], at[1] - self.at[1]) >= STOOD_M:
+            self.paces += 1
+            self.level += (z - self.level) / self.paces
+            if at is not None:
+                self.at = (at[0], at[1])
         self.cells.update(wall_cells(xyz, z).tolist())
         top = self.top
         for k, h in zip(*map(np.ndarray.tolist, top_cells(xyz, z))):
@@ -1810,7 +1829,7 @@ class MapFrame:
             msg.header.frame_id = self.frame
             if held_back is not None:
                 # What was seen since the restart, now that the frame is where it stays.
-                self._floor_at(self.last["z"]).add(held_back, self.last["z"], self.inst)
+                self._floor_at(self.last["z"]).add(held_back, self.last["z"], self.inst, (x, y))
                 self.clouds += 1
                 held_back = xyz_cloud(Header(stamp=msg.header.stamp, frame_id=self.frame), held_back)
         p.x, p.y, p.z = x, y, z
@@ -2174,7 +2193,8 @@ class MapFrame:
         if rf.get("walked"):
             self._drawn_again(rf, T, xyz, here[2])
         elif "along" in rf:
-            self._floor_at(here[2]).add(xyz, here[2], self.inst)   # a floor not drawn before: what is by its lift
+            # A floor not drawn before: what is by its lift.
+            self._floor_at(here[2]).add(xyz, here[2], self.inst, here[:2])
         return xyz_cloud(header, xyz)
 
     def _walls_seen(self, xyz, z):
@@ -2461,6 +2481,7 @@ class MapFrame:
                 return
             T, msg.header.frame_id = self.T, self.frame
             z = self.last["z"] if self.last else None
+            at = (self.last["x"], self.last["y"]) if self.last else None
             self.clouds += 1
             remember = ACT and z is not None and self.clouds % 2 == 0
             if ACT and z is not None and not self.refit and self._drawn_before(z):
@@ -2485,7 +2506,7 @@ class MapFrame:
         if remember:
             xyz = cloud_xyz(msg)
             with self.lock:
-                self._floor_at(z).add(xyz, z, self.inst)
+                self._floor_at(z).add(xyz, z, self.inst, at)
                 if ALONG_WALLS and (reach or 0.0) > CAR_MAX_M:
                     self._walls_seen(xyz, z)
 
