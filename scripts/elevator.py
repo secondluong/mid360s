@@ -78,9 +78,15 @@ class RideDetector:
     OPEN_SCANS = 10      # this many scans in a row reaching past the car
     IMU_GAP_S = 0.2
 
-    def __init__(self, car_max_m=2.5):
+    def __init__(self, car_max_m=3.5):
         # How far the lidar may reach sideways inside a car (see add_scan).
+        # Not the size of the car: behind a wall that mirrors, the lidar sees
+        # the wall across from it once more. A car 1.5 m by 1.56 m, one wall a
+        # mirror, read 2.3 to 2.57 m, and at 2.5 m two rides of four were
+        # turned down for it. Rooms and corridors read 4 m and more; with no
+        # limit at all the strides of a run are followed into the next lift.
         self.car_max_m = car_max_m
+        self.car_reach = None   # how far the lidar reached through the last push that it let pass
         self._base = None    # the sensor's own, so it outlives reset()
         self._guess = True   # it was never yet taken with the device at rest
         self._poses = collections.deque()
@@ -120,7 +126,8 @@ class RideDetector:
 
     def add_scan(self, t, reach):
         """How far the lidar sees sideways, m: the 80th percentile of the
-        horizontal range in one scan. About 1.5 in a lift car, more in a room."""
+        horizontal range in one scan. 1.1 to 1.7 in a lift car, up to 2.6 in
+        one with a wall that mirrors, 4 and more in a room."""
         self._scans.append((t, reach))
         if reach > self.car_max_m:
             self._shadow = None
@@ -364,6 +371,7 @@ class RideDetector:
             return "no scans"
         if max(reach) > self.car_max_m:
             return "lidar reaches %.1f m — wider than a lift car" % max(reach)
+        self.car_reach = max(reach)
         return None
 
     def _rode_unseen(self, t, sh):

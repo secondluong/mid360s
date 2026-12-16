@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Put a recorded walk or ride (ELEVATOR_LOG_DIR) through the lift detector again.
 
-    python3 scripts/replay_ride.py data/elevator-log/ride-*.csv [--car-max 2.5]
+    python3 scripts/replay_ride.py data/elevator-log/ride-*.csv [--car-max 3.5]
 
 Prints what the detector decides now next to what it decided when recorded.
 """
@@ -11,7 +11,7 @@ import argparse
 from elevator import RideDetector
 
 
-def replay(path, car_max_m=2.5):
+def replay(path, car_max_m=3.5):
     """Returns (seconds recorded, events now, events then); an event is (t, kind, value)."""
     det = RideDetector(car_max_m=car_max_m)
     now, then, t = [], [], 0.0
@@ -37,7 +37,7 @@ def replay(path, car_max_m=2.5):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("files", nargs="+")
-    ap.add_argument("--car-max", type=float, default=2.5, help="ELEVATOR_CAR_MAX_M")
+    ap.add_argument("--car-max", type=float, default=3.5, help="ELEVATOR_CAR_MAX_M")
     args = ap.parse_args()
     for path in args.files:
         seconds, now, then = replay(path, args.car_max)

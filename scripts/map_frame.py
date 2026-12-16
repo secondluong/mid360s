@@ -94,7 +94,10 @@ LEVEL_NEW = ACT and os.environ.get("MAP_LEVEL_NEW", "false") == "true"     # off
 KEEP_MAP = ACT and os.environ.get("MAP_KEEP_ON_RESTART", "true") != "false"   # see _hold
 MAX_SPEED = float(os.environ.get("LIO_MAX_SPEED_MPS", "10"))   # as lio_watchdog.py: faster is Point-LIO lost
 MAX_RANGE = float(os.environ.get("LIO_MAX_RANGE_M", "5000"))   # as lio_watchdog.py: further from where its map began
-CAR_MAX_M = float(os.environ.get("ELEVATOR_CAR_MAX_M", "2.5"))
+CAR_MAX_M = float(os.environ.get("ELEVATOR_CAR_MAX_M", "3.5"))   # the most a lift car may reach: RideDetector.__init__
+CAR_OUT_M = 2.5        # where the lidar reaches further than this the device is out of the car (cars reach 1.1 to
+                       # 1.7 m, the lobbies before them 2.5 m and more) — unless it rode in a car that itself reached
+CAR_OVER = 1.15        # more, behind a wall that mirrors: then this many times what that car reached (MapFrame.out_m)
 LOG_DIR = os.environ.get("ELEVATOR_LOG_DIR", "")
 # The settings page's "测试数据记录" (entrypoint.sh): the file holds 1 while the
 # test data are to be recorded, and what the detector is fed is then kept in
@@ -352,7 +355,7 @@ class CarWalls:
     to turn there the gyro has run off. Which way they run is where the
     points, laid flat, bunch most along two axes at right angles (bunched),
     so it is known to a quarter turn, which is enough: it is followed from
-    one scan to the next. Only in a small place (CAR_MAX_M, as everywhere),
+    one scan to the next. Only in a small place (CAR_OUT_M, as everywhere),
     and only by what is within that of the lidar and near its own height.
 
     On that walk the walls turned -1.3° in the gyro's frame through the first
@@ -380,7 +383,7 @@ class CarWalls:
     MAX_RATE = math.radians(0.3)  # the gyro running off faster than this (per second),
     MAX_STEP = math.radians(1.0)  # and this much more, is not believed of it
 
-    def __init__(self, far=CAR_MAX_M):
+    def __init__(self, far=CAR_OUT_M):
         self.far = far
         self.up = None       # the accelerometer over the last second or so: which way is up in the lidar
         self.ref = None      # the gyro's own axis the walls' direction is counted from
@@ -1063,6 +1066,8 @@ class RideLog:
 
 
 class MapFrame:
+    out_m = CAR_OUT_M   # the lidar reaching further than this, the device is not in a lift car (_car_seen)
+
     def __init__(self):
         self.lock = threading.Lock()
         self.det = RideDetector(car_max_m=CAR_MAX_M)
@@ -1072,7 +1077,7 @@ class MapFrame:
         self.watch_z = None    # watch mode: Point-LIO's height when a ride began
         self.raw_xy = None     # Point-LIO's own position, for scan_reach
         self.reach = None      # of the last scan
-        self.q_hist = collections.deque()   # (t, orientation with the gyro's turn taken off, outside a car)
+        self.q_hist = collections.deque()   # (t, orientation with the gyro's turn taken off, how far the lidar reached)
         self.boot = int(time.time())
         self.gen = 0
         self.T = IDENTITY
@@ -1200,7 +1205,7 @@ class MapFrame:
         with self.lock:
             # Where there may be a car about: in a ride or just out of one, or by Point-LIO's last scan.
             if not (self.bridge or self.ride_z0 is not None or self.leaving
-                    or (self.reach is not None and self.reach <= CAR_MAX_M + 1.0)):
+                    or (self.reach is not None and self.reach <= self.out_m + 1.0)):
                 return
         try:
             stamp, xyz = livox_xyz(msg._buff)
@@ -1224,9 +1229,31 @@ class MapFrame:
         else:
             rospy.logwarn("[map-frame] watch: lift ride dropped (%s)", val)
 
+    def _car_seen(self):
+        """A ride is known to have begun in the place the device is in: what
+        the lidar reaches there is a car, however wide it reads.
+
+        One did read wide: 1.5 m by 1.56 m with a wall that mirrors, behind
+        which the lidar saw the wall across from it again, 2.2 to 2.57 m where
+        other cars reach 1.1 to 1.7 m. Whether the device is out of a car
+        (the heading taken before it and again after it, the gyro learnt, the
+        walls of a floor read) went by 2.5 m, and in that car it would have
+        been in and out of it standing still. The other way, taking every
+        place under the 3.5 m a car may reach for one, the lobbies of two
+        recorded walks kept the device "in the car" 5 to 8 s longer after
+        four of their rides, with no clouds given out the while. So it goes by
+        the car that was ridden in, for as long as this map lasts.
+        """
+        reach = getattr(self.det, "car_reach", None)
+        if reach and CAR_OVER * reach > self.out_m:
+            self.out_m = CAR_OVER * reach
+            rospy.loginfo("[map-frame] this lift car reaches %.1f m — out of it where the lidar reaches over %.1f m",
+                          reach, self.out_m)
+
     def _ride_started(self, t0):
         if self.last is None or self.bridge:
             return
+        self._car_seen()
         self.ride_z0 = next((z for t, z in reversed(self.z_hist) if t <= t0), self.last["z"])
         if self.late_step:
             # Still on its way to the floor the last ride ended at: from there.
@@ -1490,7 +1517,7 @@ class MapFrame:
                 since = t0   # a Point-LIO still settling (_hold): the heading it was tied with
         else:
             before = [h for h in self.q_hist if h[0] <= t0] or list(self.q_hist)
-            outside = [h for h in before if h[2] and h[0] >= t0 - BEFORE_CAR_S]
+            outside = [h for h in before if h[2] > self.out_m and h[0] >= t0 - BEFORE_CAR_S]
             if not (outside or before):
                 return now, last["stamp"].to_sec()
             t, q, _ = (outside or before)[-1]
@@ -1640,6 +1667,7 @@ class MapFrame:
         """
         if self.last is None or self.bridge or self.ride_z0 is not None:
             return
+        self._car_seen()
         rospy.logwarn("[map-frame] a lift ride seen only now that it is over: %+.2f m — "
                       "height moved, Point-LIO left running", dh)
         if self.leaving and not self.leaving["car"]:
@@ -1782,7 +1810,7 @@ class MapFrame:
             elif restarted or self.lost:
                 self._new_map("Point-LIO restarted")
 
-            outside = (self.reach or 0.0) > CAR_MAX_M
+            outside = (self.reach or 0.0) > self.out_m
             if outside:
                 self.gyro.learn(stamp, q)   # in a lift car Point-LIO's heading is not to be learnt from
             if self.up is None:
@@ -1809,7 +1837,7 @@ class MapFrame:
             x, y, z = move_point(self.T, p.x, p.y, p.z)
             q = q_mul(self.T[0], q)
             off = q_mul(q, q_inv(self.gyro.at(stamp)))   # now, while the gyro's sample of then is still kept
-            self.q_hist.append((stamp, off, outside))
+            self.q_hist.append((stamp, off, self.reach or 0.0))
             while self.q_hist[0][0] < stamp - BEFORE_CAR_S - 10.0:
                 self.q_hist.popleft()
             self.last = {"x": x, "y": y, "z": z, "q": q, "off": off, "mono": now, "speed": self.raw_speed,
@@ -2438,6 +2466,7 @@ class MapFrame:
         self.z_hist.clear()
         self.det.reset()
         self.q_hist.clear()
+        self.out_m = CAR_OUT_M
         rospy.logwarn("[map-frame] %s — new map %s", why, self.frame)
 
     def _remember_z(self, z):
@@ -2507,7 +2536,7 @@ class MapFrame:
             xyz = cloud_xyz(msg)
             with self.lock:
                 self._floor_at(z).add(xyz, z, self.inst, at)
-                if ALONG_WALLS and (reach or 0.0) > CAR_MAX_M:
+                if ALONG_WALLS and (reach or 0.0) > self.out_m:
                     self._walls_seen(xyz, z)
 
     # ── Held pose while Point-LIO restarts ───────────────────────────

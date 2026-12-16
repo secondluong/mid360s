@@ -131,6 +131,26 @@ def test_the_same_push_in_a_room_is_not_a_lift():
     assert rejected(run(LIFT_UP, 20, reach=lambda t: 4.2)[0], "wider than a lift car")
 
 
+def test_a_car_with_a_wall_that_mirrors_is_still_a_car():
+    # Recorded: a car 1.5 m by 1.56 m, one wall a mirror, and behind it the
+    # lidar saw the wall across once more: 2.4 to 2.57 m going down, 2.2 to
+    # 2.55 m coming up, where other cars read 1.1 to 1.7 m. With 2.5 m for the
+    # widest car the two rides down, a stop with the doors open between them,
+    # were turned down, each a push "wider than a lift car" and then "the stop
+    # of a ride that was not followed"; the floor below was drawn on the one
+    # left, and the rides back up put that one 15.8 m over itself.
+    rng = random.Random(5)
+    car = [2.4 + 0.17 * rng.random() for _ in range(400)]
+    reach = lambda t: 6.6 if 16 < t < 24 else car[int(t * 10)]   # the doors open at the stop
+    down = pushes((5, 0), (4, -0.37), (1.5, 0), (4, 0.37), (11, 0), (4, -0.37), (1.5, 0), (4, 0.37))
+    events, h = run(down, 40, reach=reach)
+    assert kinds(events) == ["start", "stop", "start", "stop"], events
+    assert abs(events[1][1] - h / 2) < 0.3 and abs(events[1][1] + events[3][1] - h) < 0.4, (events, h)
+    # The same car as wide as it was allowed to be before:
+    events, _ = run(down, 40, reach=reach, det=RideDetector(car_max_m=2.5))
+    assert kinds(events) == ["reject"] * 4, events
+
+
 def test_a_short_jerk_is_not_a_lift():
     assert run(pushes((5, 0), (0.5, 2.0), (3, 0), (0.5, -2.0)), 15)[0] == []
 
@@ -165,7 +185,7 @@ def test_a_ride_the_hand_was_too_busy_for_is_caught_when_it_stops():
     events, _ = run(LIFT_UP, 20, pitch=pitch, lio_follows=True)
     assert kinds(events) == ["reject", "reject"]
     # nor when we walked further than a car is wide before the second push.
-    events, _ = run(LIFT_UP, 20, pitch=pitch, walk=(7, 12, 0.6))
+    events, _ = run(LIFT_UP, 20, pitch=pitch, walk=(7, 12, 0.8))
     assert "late" not in kinds(events)
     # And the ride after it is followed as usual.
     twice = pushes((5, 0), (1.5, 0.8), (6, 0), (1.5, -0.8), (8, 0), (1.5, -0.8), (6, 0), (1.5, 0.8))
@@ -264,7 +284,7 @@ def test_a_push_turned_down_where_there_is_no_car_is_not_a_ride_to_be_stopped():
     assert kinds(events) == ["reject", "start", "stop"] and "wider than a lift car" in events[0][1], events
     assert abs(events[2][1] - 9.0) < 0.4, events
     # or, where it is all as narrow as a car, the device went further than one is wide.
-    events, _ = run(wait, 36, reach=lambda t: 2.6 if t < 8 else 1.3, walk=(8, 13, 0.8))
+    events, _ = run(wait, 36, reach=lambda t: 3.6 if t < 8 else 1.3, walk=(8, 13, 0.8))
     rides = [e for e in events if e[0] != "reject"]
     assert kinds(rides) == ["start", "stop"] and abs(rides[1][1] - 9.0) < 0.4, events
 
@@ -297,7 +317,7 @@ def test_no_point_lio_no_verdict():
 def test_ride_without_a_stop_ends_when_we_walk_off():
     events, _ = run(pushes((5, 0), (1.5, 0.8)), 30, walk=(12, 20, 1.0))
     assert kinds(events) == ["start", "abort"]
-    assert events[1][2] < 12 + 2.5 / 1.0 + 1.0
+    assert events[1][2] < 12 + 3.5 / 1.0 + 1.0
 
 
 def test_ride_without_a_stop_ends_when_the_space_opens_up():

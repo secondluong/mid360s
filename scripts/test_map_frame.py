@@ -19,7 +19,8 @@ from std_msgs.msg import Bool, Header
 
 os.environ.pop("ELEVATOR_LOG_DIR", None)   # .env's: the tests' rides are not the board's
 import map_frame
-from map_frame import (ARRIVE_M, BRIDGE_MAX_S, CarWalls, Climb, EXIT_POSES, WALKED_SEEN, WALKED_TRIES, livox_xyz, FLOOR_FIT, FLOOR_SHIFT_M, JOIN_SHIFT_M, FLOOR_WIDE_DEG, IDENTITY, LEVEL_STEP_DEG, LEVEL_WINDOW_S, STUCK_S, Floor,
+from elevator import RideDetector
+from map_frame import (ARRIVE_M, BRIDGE_MAX_S, CAR_OUT_M, CAR_OVER, CarWalls, Climb, EXIT_POSES, WALKED_SEEN, WALKED_TRIES, livox_xyz, FLOOR_FIT, FLOOR_SHIFT_M, JOIN_SHIFT_M, FLOOR_WIDE_DEG, IDENTITY, LEVEL_STEP_DEG, LEVEL_WINDOW_S, STUCK_S, Floor,
                        Gyro, MapFrame, Plumb, cloud_xyz, find_floor, heading_off, move_cloud, move_point, q_inv, q_mul,
                        may_fit, q_turn, shift_frame, tie_frames, tie_heading, turn_frame, turn_of, wall_cells, xyz_cloud,
                        RUN_CLOUDS, RUN_LAST, RUN_MAX_DEG, RUN_NEXT, RUN_SEEN, RUN_SHARP, RUN_STEP_M, at_lidar_height, thin, wall_run)
@@ -245,7 +246,7 @@ def bare_node(z):
     m.landings, m.landed, m.stop, m.steps = [], None, None, collections.deque()
     m.z_out, m.late_step, m.leaving = None, 0.0, None
     m.up, m.leaned, m.refit, m.level_t = None, [0.0, 0.0, 0.0, 0.0], None, 0.0
-    m.q_hist, m.car, m.inst = collections.deque(), CarWalls(), 0
+    m.q_hist, m.car, m.inst, m.det = collections.deque(), CarWalls(), 0, RideDetector()
     m.walls, m.runs, m.run_at, m.raw_mono = [], [], None, 0.0
     m.last = {"x": 3.0, "y": 4.0, "z": z}
     return m
@@ -404,6 +405,37 @@ def test_the_node_counts_a_ride_from_the_landing_it_begins_at():
     m.z_hist = [(8.0, 0.3)]
     m._ride_started(9.0)
     assert m.landed is None and abs(m.ride_z0 - 0.22) < 1e-9
+
+
+def test_out_of_a_lift_car_goes_by_how_far_the_car_ridden_in_reached():
+    # The field: a car 1.5 m by 1.56 m with a wall that mirrors reached 2.2 to 2.57 m, where the others
+    # reach 1.1 to 1.7 m and 2.5 m told a car from the lobby before it. Standing in that one the device
+    # was in a car and out of it by turns.
+    m = bare_node(0.4)
+    m.last.update(q=(0.0, 0.0, 0.0, 1.0), off=quat(0.0, 0.0, 0.05), stamp=rospy.Time(20.0), child="body")
+    m.z_hist, m.gyro, m.raw_seq, m._kill_lio = [(20.0, 0.4)], Gyro(), 7, (lambda: None)
+    # Walked up to it with 6 m about, in through the door 4 s before it starts, Point-LIO turning 3° there.
+    for i in range(200):
+        t = i / 10.0
+        m.q_hist.append((t, quat(0.0, 0.0, 0.05 if t >= 16.0 else 0.0), 2.45 + 0.012 * (i % 11) if t >= 16.0 else 6.0))
+    assert m.out_m == CAR_OUT_M == 2.5 and sum(h[2] > m.out_m for h in m.q_hist if h[0] >= 16.0) > 10
+    m.det.car_reach = 2.57
+    m._ride_started(20.0)
+    assert abs(m.out_m - CAR_OVER * 2.57) < 1e-9
+    # The heading carried through the ride is that of the last pose before the door, not of one in the car.
+    assert abs(m.bridge["q_t"] - 15.9) < 1e-9 and close(m.bridge["q"], (0.0, 0.0, 0.0, 1.0)), m.bridge
+    # A car as most are changes nothing; a ride seen only when over tells as much as one seen to start;
+    late = bare_node(0.4)
+    late.det.car_reach = 1.5
+    late._car_seen()
+    assert late.out_m == 2.5
+    late.z_hist, late.det.car_reach = [(5.0, 0.4)], 3.0
+    late._rode_unseen(7.9)
+    assert abs(late.out_m - CAR_OVER * 3.0) < 1e-9
+    # and a new map, which may be of another building, begins with cars as they mostly are.
+    m.gen, m.boot, m.trail, m.z_hist = 0, 1, collections.deque(), collections.deque()
+    m._new_map("asked")
+    assert m.out_m == 2.5
 
 
 def test_a_landing_is_one_storey_and_one_lift():
