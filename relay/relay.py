@@ -42,6 +42,7 @@ import fcntl
 import json
 import os
 import queue
+import shutil
 import signal
 import socket
 import struct
@@ -95,6 +96,9 @@ def env_bool(name: str, default: bool = False) -> bool:
 SETTINGS      = myview_settings.load()
 SERVER_URL    = (myview_settings.server_url(SETTINGS)
                  or env("MYVIEW_SERVER_URL", "ws://host.docker.internal:3000")).rstrip("/")
+# The settings page's 推送路由. "both": the WiFi scheme's server over WiFi and
+# the public one over 4G at once, a sender each (ways()).
+PUSH_MODE     = SETTINGS.get("via", "auto")
 BRIDGE_TOKEN  = SETTINGS.get("token") or ""
 DEVICE_ID     = SETTINGS.get("deviceId") or env("MYVIEW_DEVICE_ID", "lidar-mid360-01")
 
@@ -183,11 +187,55 @@ def fix_routes() -> None:
         rospy.logwarn(f"[relay] fix-routes failed: {e}")
 
 
-def build_url(with_token: bool = True) -> str:
+def build_url(with_token: bool = True, server: Optional[str] = None) -> str:
     qs = f"role=producer&deviceId={quote_plus(DEVICE_ID)}"
     if BRIDGE_TOKEN:
         qs += f"&token={quote_plus(BRIDGE_TOKEN) if with_token else '***'}"
-    return f"{SERVER_URL}/ws/lidar?{qs}"
+    return f"{(server or SERVER_URL).rstrip('/')}/ws/lidar?{qs}"
+
+
+# ── Which server, by which uplink ────────────────────────────────────
+#
+# The settings page has two servers: the WiFi scheme's, on the LAN of the
+# hotspot the board's WiFi joins, and the public one, reached by 4G
+# (myview_settings.targets). fix-routes sends each out by its uplink with a
+# /32 and says in route.json which of them are carrying the push just now.
+
+class Way:
+    """Where a sender connects to. leg "wifi" / "4g": that uplink's server,
+    always (两路同时推送 has a sender for each). leg None: the server of
+    whichever uplink fix-routes has picked, which in 自动 is another server
+    when the WiFi scheme has one of its own and the push moves to 4G."""
+
+    def __init__(self, urls: dict, leg: Optional[str] = None, read_route=None):
+        self.urls = {k: v for k, v in urls.items() if v}
+        self.leg = leg
+        self._read = read_route or (lambda: myview_settings.read_json(myview_settings.ROUTE))
+        # With neither uplink up there is still somewhere to try: the last, and
+        # before there was one, the server of the uplink asked for.
+        first = ("4g", "wifi") if PUSH_MODE == "4g" else ("wifi", "4g")
+        self._last = leg or next((l for l in first if l in self.urls), None)
+
+    def __call__(self) -> tuple:
+        """(server URL, what a connection made now rides on, the uplink's name)."""
+        legs = self._read().get("legs") or {}
+        leg = self.leg
+        if leg is None:
+            active = [l for l in myview_settings.LEGS if (legs.get(l) or {}).get("active") and l in self.urls]
+            if active:
+                self._last = active[0]
+            leg = self._last
+        at = legs.get(leg) or {}
+        rides = f"{at.get('iface', '')}@{at.get('addr', '')}" if at.get("active") else ""
+        return self.urls.get(leg) or SERVER_URL, rides, leg
+
+
+def ways() -> list:
+    """(name, Way) of each sender there is to be: one, or in 两路同时推送 two."""
+    urls = {leg: myview_settings.server_url(SETTINGS, leg) for leg in myview_settings.LEGS}
+    if PUSH_MODE == "both" and all(urls.values()):
+        return [(leg, Way(urls, leg)) for leg in myview_settings.LEGS]
+    return [("", Way(urls))]
 
 
 # ── Map session ──────────────────────────────────────────────────────
@@ -278,7 +326,12 @@ class PoseGate:
 # drain it from a single sender thread that owns the socket.
 
 class Sender:
-    def __init__(self, offline: Optional[OfflineRingBuffer] = None):
+    def __init__(self, offline: Optional[OfflineRingBuffer] = None, way=None, name: str = ""):
+        # name: "wifi" / "4g" where there is a sender for each uplink, "" for the one there mostly is.
+        self.name = name
+        self._tag = f"[relay/{name}]" if name else "[relay]"
+        self._way = way or (lambda: (SERVER_URL, "", name or None))
+        self._server, self._rides, self._leg = self._way()      # of the connection there is, or was last
         self._q: "queue.Queue[tuple]" = queue.Queue(maxsize=MAX_QUEUED_FRAMES * 4)
         self._stop = threading.Event()
         self._ws_lock = threading.Lock()
@@ -320,7 +373,7 @@ class Sender:
         self._resend: Deque[str] = deque()
         self._unacked_then: Optional[int] = None
         self._moved = False      # the uplink has moved: this connection goes nowhere (reconnect)
-        self.thread = threading.Thread(target=self._run, name="relay-sender", daemon=True)
+        self.thread = threading.Thread(target=self._run, name=f"relay-sender{'-' + name if name else ''}", daemon=True)
 
     @property
     def connected(self) -> bool:
@@ -348,6 +401,16 @@ class Sender:
                 ws.sock.shutdown(socket.SHUT_RDWR)      # a send that waits on it gives up now
         except Exception:
             pass
+
+    def moved(self):
+        """fix-routes has chosen anew (entrypoint.sh's relay supervisor says
+        so with USR1). The connection is made anew if it is not to the server,
+        or not by the uplink and address, that this sender's push now goes by:
+        of two senders, the one whose uplink stayed keeps its connection."""
+        server, rides, _ = self._way()
+        if self._connected and (server, rides) == (self._server, self._rides):
+            return
+        self.reconnect()
 
     def stop(self):
         self._stop.set()
@@ -502,8 +565,8 @@ class Sender:
                 rospy.logwarn(f"[relay] offline buffer clear failed: {e}")
         self.announce_session(session_id, reason, changed_at)
         rospy.loginfo(
-            "[relay] map session -> %s (%s); dropped %d queued frames",
-            session_id, reason, drained,
+            "%s map session -> %s (%s); dropped %d queued frames",
+            self._tag, session_id, reason, drained,
         )
 
     def _buffer_failed_send(self, kind: str, payload) -> None:
@@ -530,8 +593,9 @@ class Sender:
     # ── private ──
 
     def _connect_once(self) -> bool:
-        url = build_url()
-        rospy.loginfo(f"[relay] connecting to {build_url(with_token=False)}")
+        self._server, self._rides, self._leg = self._way()
+        url = build_url(server=self._server)
+        rospy.loginfo(f"{self._tag} connecting to {build_url(with_token=False, server=self._server)}")
         self._moved = False                     # moved from here on, this one is on the old uplink too
         try:
             ws = websocket.create_connection(
@@ -551,14 +615,14 @@ class Sender:
             self._greet_pending = True
             pending = self._offline.pending() if self._offline else False
             rospy.loginfo(
-                "[relay] connected%s",
+                "%s connected%s", self._tag,
                 " — will catch up offline buffer" if pending else "",
             )
             return True
         except Exception as e:
             self._connected = False
             self._last_error = f"连接失败：{e}"
-            rospy.logwarn(f"[relay] connect failed: {e}")
+            rospy.logwarn(f"{self._tag} connect failed: {e}")
             fix_routes()
             return False
 
@@ -588,10 +652,10 @@ class Sender:
         except Exception as e:
             if self._moved:
                 self._last_error = "上行链路已切换，正在重连"
-                rospy.loginfo("[relay] the uplink has moved; connecting anew")
+                rospy.loginfo(f"{self._tag} the uplink has moved; connecting anew")
             else:
                 self._last_error = f"发送失败：{e}"
-                rospy.logwarn(f"[relay] send failed: {e}; will reconnect")
+                rospy.logwarn(f"{self._tag} send failed: {e}; will reconnect")
                 fix_routes()
             self._drop_connection(ws, kind, payload)
             return False
@@ -605,7 +669,7 @@ class Sender:
             if lost:
                 self._resend.extendleft(reversed(lost))     # before any it was still to send again
                 self._behind = True
-                rospy.loginfo("[relay] %d poses had been sent that MyView may not have had; sent again", len(lost))
+                rospy.loginfo("%s %d poses had been sent that MyView may not have had; sent again", self._tag, len(lost))
             if kind is not None:
                 self._buffer_failed_send(kind, payload)
             self._poses_to_disk(locked=True)
@@ -686,7 +750,7 @@ class Sender:
         while not self._stop.is_set():
             if self._moved and self._connected:
                 # Nothing was being sent for the old socket to fail on.
-                rospy.loginfo("[relay] the uplink has moved; connecting anew")
+                rospy.loginfo(f"{self._tag} the uplink has moved; connecting anew")
                 self._last_error = "上行链路已切换，正在重连"
                 with self._ws_lock:
                     ws = self._ws
@@ -736,14 +800,16 @@ class Sender:
                 pass
             self._maybe_log_stats()
 
-        rospy.loginfo("[relay] sender thread exiting")
+        rospy.loginfo(f"{self._tag} sender thread exiting")
 
     def status_snapshot(self) -> dict:
         return {
+            # The uplink this is the push of ("wifi" / "4g"), as far as is known.
+            "leg": self._leg,
             "connected": self._connected,
             "connectedAt": self._connected_at or None,
             "lastError": self._last_error,
-            "url": build_url(with_token=False),
+            "url": build_url(with_token=False, server=self._server),
             "cloudFramesSent": self._sent_cloud,
             "cloudBytesSent": self._sent_cloud_bytes,
             "posesSent": self._sent_pose,
@@ -770,15 +836,73 @@ class Sender:
             offline_bytes = st.bytes_on_disk
             offline_pending = self._offline.pending()
         rospy.loginfo(
-            "[relay] stats  sent_cloud=%d sent_text=%d dropped=%d (+%d) "
+            "%s stats  sent_cloud=%d sent_text=%d dropped=%d (+%d) "
             "buffered=%d catchup=%d offline_bytes=%d pending=%s "
             "cloud_age=%s pose_age=%s",
-            self._sent_cloud, self._sent_text, self._dropped, new_drops,
+            self._tag, self._sent_cloud, self._sent_text, self._dropped, new_drops,
             self._buffered, self._catchup_sent, offline_bytes,
             "yes" if offline_pending else "no",
             f"{cloud_age:.1f}s" if cloud_age is not None else "—",
             f"{pose_age:.1f}s"  if pose_age  is not None else "—",
         )
+
+
+class Senders:
+    """The senders there are, spoken to as the one there mostly is. In
+    两路同时推送 there are two, one to each server, and what the device makes
+    goes to both: each keeps its own queue and its own poses for the time its
+    link is down, so a dead WiFi holds nothing back from 4G, nor the other
+    way about."""
+
+    def __init__(self, senders):
+        self.all = list(senders)
+
+    @property
+    def connected(self) -> bool:
+        return any(s.connected for s in self.all)
+
+    @property
+    def greeting(self):
+        return self.all[0].greeting
+
+    @greeting.setter
+    def greeting(self, fn):
+        for s in self.all:
+            s.greeting = fn
+
+    def start(self):
+        for s in self.all:
+            s.start()
+
+    def stop(self):
+        for s in self.all:
+            s.stop()
+
+    def moved(self):
+        for s in self.all:
+            s.moved()
+
+    def post_binary(self, payload: bytes, kind: str = "cloud"):
+        return all([s.post_binary(payload, kind) for s in self.all])
+
+    def post_text(self, payload: str):
+        return all([s.post_text(payload) for s in self.all])
+
+    def announce_session(self, session_id: str, reason: str, changed_at: float) -> None:
+        for s in self.all:
+            s.announce_session(session_id, reason, changed_at)
+
+    def reset_session(self, session_id: str, reason: str, changed_at: float) -> None:
+        for s in self.all:
+            s.reset_session(session_id, reason, changed_at)
+
+    def status_snapshot(self) -> dict:
+        """The first sender's that is connected (the first's, if none is), and
+        under "legs" each one's: the settings page shows the two apart."""
+        each = [s.status_snapshot() for s in self.all]
+        st = dict(next((e for e in each if e["connected"]), each[0]))
+        st["legs"] = each
+        return st
 
 
 # ── ROS callbacks ────────────────────────────────────────────────────
@@ -1098,7 +1222,10 @@ class StatusHeartbeat:
 def main():
     rospy.init_node("myview_relay", anonymous=False, disable_signals=False)
     rospy.loginfo("[relay] starting")
-    rospy.loginfo("  MYVIEW_SERVER_URL = %s", SERVER_URL)
+    push = ways()
+    for name, way in push:
+        rospy.loginfo("  MYVIEW_SERVER_URL = %s%s", way()[0], f" ({name})" if name else "")
+    rospy.loginfo("  push route        = %s", PUSH_MODE)
     rospy.loginfo("  MYVIEW_DEVICE_ID  = %s", DEVICE_ID)
     rospy.loginfo("  cloud topic       = %s", CLOUD_TOPIC)
     rospy.loginfo("  imu topic         = %s", IMU_TOPIC)
@@ -1131,26 +1258,36 @@ def main():
     rospy.loginfo("  map session       = %s%s", session.current(),
                   " (the one this stack already had)" if session.resumed else "")
 
-    offline = None
-    if OFFLINE_BUFFER_ENABLE:
+    # What waits for the WiFi scheme's server while 4G carries the public
+    # one's is kept apart from it, under the same roof.
+    lan_dir = os.path.join(OFFLINE_BUFFER_DIR, "lan")
+
+    def offline_for(name: str) -> Optional[OfflineRingBuffer]:
+        if not OFFLINE_BUFFER_ENABLE:
+            return None
+        root = lan_dir if name == "wifi" else OFFLINE_BUFFER_DIR
         try:
             offline = OfflineRingBuffer(
-                root_dir=OFFLINE_BUFFER_DIR,
+                root_dir=root,
                 max_bytes=OFFLINE_BUFFER_MAX_BYTES,
                 cloud_hz=OFFLINE_CLOUD_HZ,
                 cloud_max_points=OFFLINE_CLOUD_MAX_POINTS,
             )
             st = offline.stats()
             rospy.loginfo(
-                "[relay] offline buffer ready  bytes=%d pending=%s",
-                st.bytes_on_disk,
+                "[relay] offline buffer ready%s  bytes=%d pending=%s",
+                f" ({name})" if name else "", st.bytes_on_disk,
                 "yes" if offline.pending() else "no",
             )
+            return offline
         except Exception as e:
             rospy.logwarn("[relay] offline buffer disabled — init failed: %s", e)
-            offline = None
+            return None
 
-    sender = Sender(offline=offline)
+    if len(push) == 1:
+        # No second sender now: what one left there waits for nobody.
+        shutil.rmtree(lan_dir, ignore_errors=True)
+    sender = Senders(Sender(offline=offline_for(name), way=way, name=name) for name, way in push)
     relay = Relay(sender, session)
     sid, reason, changed_at = session.snapshot()
     if session.resumed:
@@ -1166,7 +1303,7 @@ def main():
     sender.start()
     # entrypoint.sh's relay supervisor, when fix-routes has moved the uplink.
     signal.signal(signal.SIGUSR1,
-                  lambda *_: threading.Thread(target=sender.reconnect, name="relay-reconnect", daemon=True).start())
+                  lambda *_: threading.Thread(target=sender.moved, name="relay-reconnect", daemon=True).start())
 
     # Big queues on cloud so a brief WebSocket hiccup doesn't drop
     # frames the moment they arrive at the ROS bus.

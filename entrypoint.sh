@@ -225,7 +225,7 @@ source "/opt/ros/${ROS_DISTRO}/setup.bash"
 source "${CATKIN_WS}/devel/setup.bash"
 
 myview_host() {
-  local MYVIEW_HOST="" MYVIEW_PORT="" MYVIEW_ENABLED="" MYVIEW_SERVER_URL="" LIDAR_IP=""
+  local MYVIEW_HOST="" MYVIEW_PORT="" MYVIEW_ENABLED="" MYVIEW_SERVER_URL="" MYVIEW_PUSH="" LIDAR_IP=""
   eval "$(python3 "${SCRIPTS_DIR}/myview_settings.py" shell 2>/dev/null || true)"
   echo "${MYVIEW_HOST}"
 }
@@ -532,9 +532,10 @@ relay_alive() {
 
 start_relay() {
   relay_alive && return 0
-  local MYVIEW_HOST="" MYVIEW_PORT="" MYVIEW_ENABLED="" MYVIEW_SERVER_URL="" LIDAR_IP=""
+  local MYVIEW_HOST="" MYVIEW_PORT="" MYVIEW_ENABLED="" MYVIEW_SERVER_URL="" MYVIEW_PUSH="" LIDAR_IP=""
   eval "$(python3 "${SCRIPTS_DIR}/myview_settings.py" shell 2>/dev/null || true)"
-  echo "[relay-sup] starting relay → MyView ${MYVIEW_SERVER_URL}"
+  # Each uplink's server: "wifi>ws://192.168.1.100:3000 4g>ws://1.2.3.4:3000".
+  echo "[relay-sup] starting relay → MyView ${MYVIEW_PUSH:-${MYVIEW_SERVER_URL}}"
   (cd "${RELAY_DIR}" && exec taskset -c "${AUX_CPUS}" python3 relay.py) &
   RELAY_PID=$!
 }
@@ -554,10 +555,14 @@ stop_relay() {
 }
 
 # The settings page writes myview.json and fix-routes writes route.json
-# (myview_settings.py signature: enabled|settings|via|iface). New settings
-# mean a new relay. A moved uplink only means connecting anew: a socket opened
-# on the old uplink keeps its old source address after the route moves. The
-# relay is told (USR1) and does that itself, keeping what it has to send:
+# (myview_settings.py signature: enabled|settings|via|iface@address of each
+# uplink pushed by). New settings mean a new relay; the hotspot's name and
+# password are not among them, the host's wifi_hotspot.py joins it and what
+# comes of that shows here as an uplink that moved. A moved uplink only means
+# connecting anew: a socket opened on the old uplink, or from the address the
+# WiFi had on another hotspot, keeps its old source address after the route
+# moves. The relay is told (USR1) and does that itself, for the sender whose
+# uplink it was (of two, in 两路同时推送), keeping what it has to send:
 # restarted, what Point-LIO made while there was no relay was never sent, and
 # walking out of the WiFi's reach and back left the path on MyView with
 # pieces missing (4, 6 and 11 s of it in one walk).

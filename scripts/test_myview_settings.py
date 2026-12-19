@@ -155,6 +155,273 @@ def test_clearing_the_test_data_leaves_what_is_being_written_and_what_was_put_as
             _back(was)
 
 
+# ── the two schemes: the public server by 4G, the hotspot's by WiFi ──
+
+BOTH = dict(BASE, host="115.28.146.55", lanHost="192.168.1.100", wifiSsid="van", wifiPsk="12345678", via="both")
+
+
+def test_each_uplink_has_its_server():
+    s, errors = ms.merge({"host": "115.28.146.55", "port": "3000", "lanHost": "192.168.1.100:3100",
+                          "wifiSsid": " 指挥车 ", "wifiPsk": "pass word!"}, BASE)
+    assert not errors, errors
+    assert (s["lanHost"], s["lanPort"], s["wifiSsid"], s["wifiPsk"]) == ("192.168.1.100", 3100, "指挥车", "pass word!")
+    assert ms.targets(s) == {"wifi": ("192.168.1.100", 3100), "4g": ("115.28.146.55", 3000)}
+    assert ms.server_url(s, "wifi") == "ws://192.168.1.100:3100" and ms.server_url(s) == "ws://115.28.146.55:3000"
+    # Settings saved before there were two: WiFi goes to the one server there is, as it did.
+    old, errors = ms.merge({"enabled": True, "host": "115.28.146.55", "port": 3000, "via": "auto"}, ms.env_defaults())
+    assert not errors and ms.targets(old) == {"wifi": ("115.28.146.55", 3000), "4g": ("115.28.146.55", 3000)}
+    # Only the hotspot's server: nothing for 4G to push to.
+    lan, errors = ms.merge({"host": "", "lanHost": "192.168.1.100"}, BASE)
+    assert not errors and ms.targets(lan) == {"wifi": ("192.168.1.100", 3000), "4g": None} and ms.pushing(lan)
+    assert ms.server_url(lan) == "ws://192.168.1.100:3000"
+
+
+def test_both_at_once_takes_two_servers():
+    s, errors = ms.merge({"via": "both"}, BOTH)
+    assert not errors and ms.targets(s) == {"wifi": ("192.168.1.100", 3000), "4g": ("115.28.146.55", 3000)}
+    for update, field in (({"lanHost": ""}, "lanHost"), ({"host": ""}, "host"), ({"lanHost": "115.28.146.55"}, "lanHost")):
+        _, errors = ms.merge(update, BOTH)
+        assert field in errors, (update, errors)
+    # Not pushing, it is only what was typed so far.
+    assert not ms.merge({"lanHost": "", "enabled": False}, BOTH)[1]
+    for update, field in (({"via": "4g", "host": ""}, "host"), ({"via": "auto", "host": "", "lanHost": ""}, "host"),
+                          ({"via": "wifi+4g"}, "via"), ({"lanHost": "300.1.1.1"}, "lanHost"), ({"lanPort": "0"}, "lanPort")):
+        _, errors = ms.merge(update, BOTH)
+        assert field in errors, (update, errors)
+    # The hotspot's LAN may be the lidar's own 192.168.1.x: the two addresses taken there are not a server's.
+    lidar = ms.load_lidar()
+    for taken in (lidar["lidarIp"], lidar["pcIp"]):
+        assert "lanHost" in ms.merge({"lanHost": taken}, BOTH)[1]
+
+
+def test_the_hotspot_s_password_is_kept_when_none_is_typed():
+    s, errors = ms.merge({"wifiSsid": "van", "wifiPsk": ""}, BOTH)        # as the page sends it, nothing typed
+    assert not errors and s["wifiPsk"] == "12345678"
+    s, errors = ms.merge({"wifiSsid": "van", "wifiPsk": "another-one"}, BOTH)
+    assert not errors and s["wifiPsk"] == "another-one"
+    s, errors = ms.merge({"wifiSsid": "truck", "wifiPsk": ""}, BOTH)      # another hotspot and no password: it has none
+    assert not errors and (s["wifiSsid"], s["wifiPsk"]) == ("truck", "")
+    s, errors = ms.merge({"wifiSsid": ""}, BOTH)
+    assert not errors and (s["wifiSsid"], s["wifiPsk"]) == ("", "")
+    for update, field in (({"wifiPsk": "short"}, "wifiPsk"), ({"wifiPsk": "x" * 64}, "wifiPsk"),
+                          ({"wifiPsk": "密码密码密码密码"}, "wifiPsk"), ({"wifiSsid": "热" * 11}, "wifiSsid")):
+        s, errors = ms.merge(update, BOTH)
+        assert field in errors and (s["wifiSsid"], s["wifiPsk"]) == ("van", "12345678"), (update, errors)
+    assert not ms.merge({"wifiPsk": "a" * 64}, BOTH)[1]                   # the key itself, 64 hex digits
+    # The page is told there is one, not what it is.
+    v = ms.public_view(BOTH)
+    assert "wifiPsk" not in v and v["hasWifiPsk"] is True and "12345678" not in str(v)
+    assert v["urls"] == {"wifi": "ws://192.168.1.100:3000", "4g": "ws://115.28.146.55:3000"}
+
+
+def test_the_relay_is_not_started_anew_for_another_hotspot():
+    with tempfile.TemporaryDirectory() as d:
+        was = _a_board(d)
+        try:
+            saved, _ = ms.merge({}, BOTH)
+            other, _ = ms.merge({"wifiSsid": "truck", "wifiPsk": "abcdefgh"}, saved)
+            assert ms.signature(other) == ms.signature(saved)
+            assert ms.signature(ms.merge({"lanPort": 3100}, saved)[0]) != ms.signature(saved)
+            assert ms.signature(ms.merge({"via": "auto"}, saved)[0]) != ms.signature(saved)
+            # It connects anew when the WiFi has another address, as it has on another hotspot.
+            ms.write_json(ms.ROUTE, {"via": "wifi", "iface": "wlan0", "stamp": "wlan0@172.20.10.5"})
+            a = ms.signature(saved)
+            ms.write_json(ms.ROUTE, {"via": "wifi", "iface": "wlan0", "stamp": "wlan0@192.168.1.23"})
+            b = ms.signature(saved)
+            assert a != b and a.rsplit("|", 2)[0] == b.rsplit("|", 2)[0]
+        finally:
+            _back(was)
+
+
+class _Net:
+    """The board's two uplinks and what is reached over each, in place of ip(8) and the sockets."""
+
+    WIFI = {"iface": "wlan0", "addr": "192.168.1.23", "prefix": 24}
+    WAN = {"iface": "wwan0", "addr": "100.91.127.208", "prefix": 27}
+
+    def __init__(self, wifi=True, wan=True, reach=("192.168.1.100",), internet=True):
+        self.wifi, self.wan, self.reach, self.internet = wifi, wan, set(reach), internet
+        self.routes = {}          # the /32s of the main table: ip -> (dev, via)
+        self.was = {}
+
+    def __enter__(self):
+        for name in ("uplinks", "gateway", "_ip", "probe", "has_internet", "ensure_source_table", "drop_source_table"):
+            self.was[name] = getattr(ms, name)
+        ms.uplinks = lambda: {k: dict(v) for k, v in (("wifi", self.WIFI), ("wan", self.WAN)) if getattr(self, k)}
+        ms.gateway = lambda dev, table, cache: {"wlan0": "192.168.1.1", "wwan0": "100.91.127.209"}[dev]
+        ms.ensure_source_table = ms.drop_source_table = lambda *a: None
+        ms.probe = lambda src, host, port, timeout=3.0: (
+            (True, "", 3) if src == self.WIFI["addr"] and host in self.reach else (False, "连接超时", 3000))
+        ms.has_internet = lambda src: self.internet and src == self.WAN["addr"]
+        ms._ip = self._ip
+        return self
+
+    def __exit__(self, *_):
+        for name, fn in self.was.items():
+            setattr(ms, name, fn)
+
+    def _ip(self, *args):
+        if args[:2] == ("route", "replace"):
+            self.routes[args[2].split("/")[0]] = (args[args.index("dev") + 1], args[args.index("via") + 1] if "via" in args else None)
+        elif args[:2] == ("route", "del"):
+            self.routes.pop(args[2].split("/")[0], None)
+        return 0, ""
+
+    def route(self, **settings):
+        if settings:
+            new, errors = ms.save(settings)
+            assert not errors, errors
+        return ms.select_route(force=True)
+
+
+def test_both_at_once_sends_each_server_out_by_its_uplink():
+    with tempfile.TemporaryDirectory() as d:
+        was = _a_board(d)
+        try:
+            with _Net() as net:
+                r = net.route(**BOTH)
+                assert (r["via"], r["iface"], r["stamp"]) == ("both", "wlan0+wwan0", "wlan0@192.168.1.23+wwan0@100.91.127.208"), r
+                # On the hotspot's LAN, straight out of the WiFi; the public one by 4G's router.
+                assert net.routes == {"192.168.1.100": ("wlan0", None), "115.28.146.55": ("wwan0", "100.91.127.209")}
+                assert r["legs"]["wifi"] == {"host": "192.168.1.100", "port": 3000, "ip": "192.168.1.100",
+                                             "active": True, "iface": "wlan0", "addr": "192.168.1.23"}
+                assert r["legs"]["4g"]["active"] and r["legs"]["4g"]["iface"] == "wwan0"
+                assert ms.signature(ms.load()).endswith("|both|wlan0@192.168.1.23+wwan0@100.91.127.208")
+
+                # Out of the hotspot's reach: 4G goes on as it was, and the WiFi's server is sent nowhere else.
+                net.wifi = False
+                r = net.route()
+                assert (r["via"], r["iface"]) == ("4g", "wwan0") and not r["legs"]["wifi"]["active"], r
+                assert net.routes == {"115.28.146.55": ("wwan0", "100.91.127.209")}
+                assert "WiFi 未连接" in r["reason"] and "4G 推公网服务器" in r["reason"], r["reason"]
+                # Back, and no 4G: the same the other way about.
+                net.wifi, net.wan = True, False
+                r = net.route()
+                assert (r["via"], r["iface"]) == ("wifi", "wlan0") and net.routes == {"192.168.1.100": ("wlan0", None)}
+                net.wifi = False
+                r = net.route()
+                assert r["via"] == "none" and net.routes == {} and r["stamp"] == ""
+        finally:
+            _back(was)
+
+
+def test_auto_goes_from_the_hotspot_s_server_to_the_public_one_and_back():
+    with tempfile.TemporaryDirectory() as d:
+        was = _a_board(d)
+        try:
+            with _Net() as net:
+                r = net.route(**dict(BOTH, via="auto"))
+                assert (r["via"], r["host"], r["ip"]) == ("wifi", "192.168.1.100", "192.168.1.100"), r
+                assert net.routes == {"192.168.1.100": ("wlan0", None)}
+                net.reach.clear()                   # walked out of the hotspot's reach, the WiFi still up
+                r = net.route()
+                assert r["via"] == "wifi" and "再确认一次" in r["reason"]        # once is not yet out of reach
+                r = net.route()
+                assert (r["via"], r["host"]) == ("4g", "115.28.146.55"), r
+                assert net.routes == {"115.28.146.55": ("wwan0", "100.91.127.209")}
+                assert r["legs"]["4g"]["active"] and not r["legs"]["wifi"]["active"]
+                net.reach.add("192.168.1.100")
+                assert net.route()["via"] == "4g"
+                r = net.route()
+                assert r["via"] == "wifi" and net.routes == {"192.168.1.100": ("wlan0", None)}
+
+                # Only the public server, as the board was before: over WiFi while that reaches it, by the hotspot's router.
+                net.reach = {"115.28.146.55"}
+                r = net.route(lanHost="")
+                assert (r["via"], r["host"]) == ("wifi", "115.28.146.55") and net.routes == {"115.28.146.55": ("wlan0", "192.168.1.1")}
+                net.wifi = False
+                r = net.route()
+                assert r["via"] == "4g" and net.routes == {"115.28.146.55": ("wwan0", "100.91.127.209")}
+
+                # Only the hotspot's server: 4G has nowhere to push to.
+                r = net.route(host="", lanHost="192.168.1.100")
+                assert r["via"] == "none" and net.routes == {} and "都不可用" in r["reason"], r
+                # Pushing nothing: nothing is sent anywhere by a route of ours.
+                net.wifi = True
+                net.reach = {"192.168.1.100"}
+                assert net.route()["via"] == "wifi" and net.routes
+                r = net.route(enabled=False)
+                assert r["via"] == "none" and not r["enabled"] and net.routes == {}
+        finally:
+            _back(was)
+
+
+def test_the_router_is_that_of_the_hotspot_the_wifi_is_on_now():
+    """In the container there is no nmcli and, the WiFi not being the way to
+    the internet, no default route to read the router from."""
+    with tempfile.TemporaryDirectory() as d:
+        was = _a_board(d)
+        names = ("_ip", "_run", "_nameservers")
+        kept = {n: getattr(ms, n) for n in names}
+        answers = {"192.168.43.1"}                   # what is on the WiFi's link
+        pinged = []
+
+        def ip(*args):
+            if "addr" in args:
+                return 0, "3: wlan0    inet 192.168.43.7/24 brd 192.168.43.255 scope global dynamic wlan0\n"
+            return 0, ""                             # no default route, no neighbours
+
+        def run(args, timeout=5.0):
+            if args[0] == "ping":
+                pinged.append(args[-1])
+                return (0 if args[-1] in answers else 1), ""
+            return 127, ""                           # nmcli: not in the container
+
+        ms._ip, ms._run, ms._nameservers = ip, run, lambda: ["172.20.10.1"]
+        try:
+            # The router of the hotspot it was on before is not this one's, and is not even tried.
+            assert ms.gateway("wlan0", "101", {"wlan0": "172.20.10.1"}) == "192.168.43.1" and pinged == ["192.168.43.1"]
+            # One of this network is, if it answers; else it is looked for.
+            del pinged[:]
+            answers.add("192.168.43.129")
+            assert ms.gateway("wlan0", "101", {"wlan0": "192.168.43.129"}) == "192.168.43.129" and pinged == ["192.168.43.129"]
+            answers.clear()
+            assert ms.gateway("wlan0", "101", {"wlan0": "192.168.43.129"}) is None
+            # What the host's helper had from NetworkManager goes before any guess...
+            del pinged[:]
+            ms.write_json(ms.WIFI_STATUS, {"t": time.time(), "iface": "wlan0", "addr": "192.168.43.7", "gw": "192.168.43.200"})
+            assert ms.gateway("wlan0", "101", {"wlan0": "172.20.10.1"}) == "192.168.43.200" and not pinged
+            # ... unless it is of the address the WiFi had before, or the helper has stopped.
+            ms.write_json(ms.WIFI_STATUS, {"t": time.time(), "iface": "wlan0", "addr": "172.20.10.5", "gw": "172.20.10.1"})
+            assert ms.gateway("wlan0", "101", {}) is None
+            ms.write_json(ms.WIFI_STATUS, {"t": time.time() - 60, "iface": "wlan0", "addr": "192.168.43.7", "gw": "192.168.43.200"})
+            assert ms.gateway("wlan0", "101", {}) is None
+        finally:
+            for n in names:
+                setattr(ms, n, kept[n])
+            _back(was)
+
+
+def test_the_test_button_tries_each_uplink_s_own_server():
+    with _Net() as net:
+        t = ms.test_connection(BOTH)
+        assert (t["wifi"]["ok"], t["wifi"]["host"], t["wan"]["ok"], t["wan"]["host"]) == (True, "192.168.1.100", False, "115.28.146.55")
+        assert t["choice"] == "both" and t["wan"]["internet"] is True
+        auto = dict(BOTH, via="auto")
+        assert ms.test_connection(auto)["choice"] == "wifi"
+        net.reach.clear()
+        assert ms.test_connection(auto)["choice"] == "4g"
+        only = dict(BOTH, via="auto", host="")
+        t = ms.test_connection(only)
+        assert t["wan"]["ok"] is None and t["choice"] == "none" and t["targets"]["4g"] is None, t
+        assert ms.test_connection(dict(BOTH, host="", lanHost=""))["error"]
+
+
+def test_the_page_is_told_what_came_of_the_hotspot():
+    with tempfile.TemporaryDirectory() as d:
+        was = _a_board(d)
+        try:
+            assert ms.wifi_view(BOTH) == {"ssid": "van", "hasPsk": True, "helper": False}      # nothing on the host is joining it
+            ms.write_json(ms.WIFI_STATUS, {"t": time.time(), "state": "connected", "asked": "van", "active": "van",
+                                           "iface": "wlan0", "addr": "192.168.1.23", "message": "已连上热点 van"})
+            v = ms.wifi_view(BOTH)
+            assert v["helper"] and (v["state"], v["active"], v["addr"]) == ("connected", "van", "192.168.1.23")
+            ms.write_json(ms.WIFI_STATUS, {"t": time.time() - 60, "state": "connected", "active": "van"})
+            assert ms.wifi_view(BOTH) == {"ssid": "van", "hasPsk": True, "helper": False}      # it stopped a minute ago
+        finally:
+            _back(was)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

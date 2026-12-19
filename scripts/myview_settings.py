@@ -6,12 +6,19 @@ fix-routes.sh (which uplink carries the push). The settings live in
 myview.json next to route.json, both under the settings dir that
 docker-compose mounts from ./data/settings.
 
-Egress policy for the MyView host only (the board's default route is left to
+There are two servers to push to, each by its own uplink (targets()): the
+WiFi scheme's (a server on the LAN of the hotspot the page names, which the
+host's wifi_hotspot.py joins the board's WiFi to) over WiFi, and the public
+one over 4G. A WiFi scheme with no server of its own pushes to the public one
+through the hotspot, which is all the board did before there were two.
+
+Egress policy for those hosts only (the board's default route is left to
 fix-routes.sh), chosen on the settings page: "auto" uses WiFi when it can
-reach MyView, otherwise 4G when 4G reaches the public internet; "wifi" and
-"4g" always use that uplink. The choice is a /32 in the main table, so the relay
-needs no socket options. Each uplink also gets a source-address table so the
-other one can still be probed while it is not carrying the push.
+reach its server, otherwise 4G when 4G reaches the public internet; "wifi" and
+"4g" always use that uplink; "both" pushes to the two servers at once, each by
+its own. The choice is a /32 in the main table for each server pushed to, so
+the relay needs no socket options. Each uplink also gets a source-address
+table so the other one can still be probed while it is not carrying the push.
 
 The page's "测试数据记录" box is here too: a file (RECORD) that says whether
 the test data — the raw lidar + IMU as rosbags, and what the lift detector
@@ -48,6 +55,7 @@ LIDAR = "lidar.json"
 ROUTE = "route.json"
 ROUTE_STATE = ".route-state.json"
 RELAY_STATUS = "relay-status.json"
+WIFI_STATUS = "wifi-status.json"    # what the host's wifi_hotspot.py has made of the hotspot asked for
 RECORD = "record-test"      # "1" / "0": the settings page's 测试数据记录; not there: RECORD_TEST of .env
 
 DEFAULT_PORT = 3000
@@ -68,7 +76,13 @@ HOST_RE = re.compile(
 DEVICE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 PLACEHOLDER_HOSTS = ("your-myview-host", "host.docker.internal")
 # auto: WiFi first, 4G fallback. wifi / 4g: pin the push to that uplink.
-VIA_MODES = ("auto", "wifi", "4g")
+# both: the WiFi scheme's server over WiFi and the public one over 4G, at once.
+VIA_MODES = ("auto", "wifi", "4g", "both")
+# The two ways out, as route.json and the relay name them, and the uplink
+# (uplinks()) each is.
+LEGS = ("wifi", "4g")
+LINK = {"wifi": "wifi", "4g": "wan"}
+WIFI_STATUS_MAX_AGE_S = 20.0    # the helper writes it every few seconds
 
 # How much of the cloud goes to MyView, as the settings page names it (like a
 # video's 流畅 / 标清 / 高清 / 超清). Three numbers make it up: of each scan one
@@ -159,6 +173,12 @@ def env_defaults() -> dict:
         "cloudMaxPoints": int(_env("RELAY_CLOUD_MAX_POINTS", "8000")),
         "cloudVoxel": float(_env("CLOUD_OUT_VOXEL_M", "0.4")),
         "via": "auto",
+        # The WiFi scheme: the hotspot the board's WiFi is to join, and the
+        # server on its LAN. host / port above are the public scheme's.
+        "wifiSsid": "",
+        "wifiPsk": "",
+        "lanHost": "",
+        "lanPort": DEFAULT_PORT,
     }
 
 
@@ -178,6 +198,56 @@ def _valid_ipv4(h: str) -> bool:
         return False
 
 
+def _server(update: dict, host_key: str, port_key: str, out: dict, errors: Dict[str, str]) -> None:
+    """One of the two servers as it was typed: 1.2.3.4, 1.2.3.4:3000, ws://name:3000/."""
+    port = update.get(port_key)
+    port_given = port_key in update and str(port or "").strip() != ""
+    if host_key in update:
+        h = str(update.get(host_key) or "").strip()
+        h = re.sub(r"^(wss?|https?)://", "", h, flags=re.I).split("/")[0]
+        if h.count(":") == 1:
+            h, p = h.split(":", 1)
+            if not port_given:
+                port, port_given = p, True
+        if h and (not HOST_RE.match(h) or (re.match(r"^[\d.]+$", h) and not _valid_ipv4(h))):
+            errors[host_key] = "IP 或域名格式不对"
+        else:
+            out[host_key] = h
+    if port_given:
+        try:
+            p = int(str(port).strip())
+            if not 1 <= p <= 65535:
+                raise ValueError
+            out[port_key] = p
+        except ValueError:
+            errors[port_key] = "端口要在 1-65535 之间"
+
+
+def _hotspot(update: dict, out: dict, errors: Dict[str, str]) -> None:
+    """The hotspot of the WiFi scheme. The page is never sent the password
+    back (public_view), so none typed is the one there was; with another
+    hotspot's name, a hotspot that has none."""
+    was = out.get("wifiSsid", "")
+    if "wifiSsid" in update:
+        ssid = str(update.get("wifiSsid") or "").strip()
+        if len(ssid.encode("utf-8")) > 32 or any(ord(c) < 32 for c in ssid):
+            errors["wifiSsid"] = "热点名称最长 32 个字节（一个汉字算 3 个）"
+        else:
+            out["wifiSsid"] = ssid
+    psk = update.get("wifiPsk")
+    if update.get("clearWifiPsk"):
+        out["wifiPsk"] = ""
+    elif isinstance(psk, str) and psk != "":
+        if (8 <= len(psk) <= 63 and all(32 <= ord(c) < 127 for c in psk)) or re.fullmatch(r"[0-9A-Fa-f]{64}", psk):
+            out["wifiPsk"] = psk
+        else:
+            errors["wifiPsk"] = "热点密码要 8-63 位的字母、数字或符号"
+    elif out.get("wifiSsid", "") != was:
+        out["wifiPsk"] = ""
+    if not out.get("wifiSsid"):
+        out["wifiPsk"] = ""
+
+
 def merge(update: dict, base: dict) -> Tuple[dict, Dict[str, str]]:
     """Apply update on top of base. Invalid fields keep the base value."""
     out = dict(base)
@@ -189,28 +259,9 @@ def merge(update: dict, base: dict) -> Tuple[dict, Dict[str, str]]:
     if "secure" in update:
         out["secure"] = bool(update["secure"])
 
-    port_given = "port" in update and str(update.get("port") or "").strip() != ""
-    if "host" in update:
-        h = str(update.get("host") or "").strip()
-        h = re.sub(r"^(wss?|https?)://", "", h, flags=re.I).split("/")[0]
-        if h.count(":") == 1:
-            h, p = h.split(":", 1)
-            if not port_given:
-                update = dict(update, port=p)
-                port_given = True
-        if h and (not HOST_RE.match(h) or (re.match(r"^[\d.]+$", h) and not _valid_ipv4(h))):
-            errors["host"] = "IP 或域名格式不对"
-        else:
-            out["host"] = h
-
-    if port_given:
-        try:
-            p = int(str(update["port"]).strip())
-            if not 1 <= p <= 65535:
-                raise ValueError
-            out["port"] = p
-        except ValueError:
-            errors["port"] = "端口要在 1-65535 之间"
+    _server(update, "host", "port", out, errors)
+    _server(update, "lanHost", "lanPort", out, errors)
+    _hotspot(update, out, errors)
 
     if update.get("clearToken"):
         out["token"] = ""
@@ -262,15 +313,54 @@ def merge(update: dict, base: dict) -> Tuple[dict, Dict[str, str]]:
     if "via" in update:
         v = str(update.get("via") or "").strip().lower()
         if v not in VIA_MODES:
-            errors["via"] = "推送路由只能是 自动、WiFi 或 4G"
+            errors["via"] = "推送路由只能是 自动、WiFi、4G 或 两路同时"
         else:
             out["via"] = v
 
     out["cloudQuality"] = cloud_quality(out)
 
-    if out.get("enabled") and not out.get("host"):
-        errors.setdefault("host", "启用推送前要先填 MyView IP")
+    public, lan, via = out.get("host"), out.get("lanHost"), out.get("via", "auto")
+    if lan and "lanHost" in update:
+        # On the lidar's own /24 the hotspot's LAN may well be (both like
+        # 192.168.1.x), and these two addresses of it are taken on the board.
+        lidar = load_lidar()
+        if lan == lidar["lidarIp"]:
+            errors.setdefault("lanHost", f"不能和雷达 IP {lan} 相同")
+        elif lan == lidar["pcIp"]:
+            errors.setdefault("lanHost", f"不能和本机接雷达的电口地址 {lan} 相同")
+    if out.get("enabled"):
+        if via == "both":
+            # Two connections to one server in this device's name, and it
+            # drops the first for the second.
+            if not public:
+                errors.setdefault("host", "两路同时推送要填公网服务器 IP")
+            if not lan:
+                errors.setdefault("lanHost", "两路同时推送要填局域网服务器 IP")
+            if public and lan and public == lan:
+                errors.setdefault("lanHost", "两路同时推送要两个不同的服务器")
+        elif via == "4g":
+            if not public:
+                errors.setdefault("host", "只走 4G 要填公网服务器 IP")
+        elif not (public or lan):
+            errors.setdefault("host", "启用推送前要先填服务器 IP")
     return out, errors
+
+
+def targets(s: dict) -> Dict[str, Optional[Tuple[str, int]]]:
+    """The server each uplink pushes to, (host, port) or None: the WiFi
+    scheme's over WiFi, the public one over 4G. A WiFi scheme with no server
+    of its own pushes to the public one through the hotspot, as the board did
+    before there were two schemes; not where both are pushed to at once, which
+    takes two servers."""
+    public = (s["host"], int(s.get("port") or DEFAULT_PORT)) if s.get("host") else None
+    lan = (s["lanHost"], int(s.get("lanPort") or DEFAULT_PORT)) if s.get("lanHost") else None
+    if s.get("via") == "both":
+        return {"wifi": lan, "4g": public}
+    return {"wifi": lan or public, "4g": public}
+
+
+def pushing(s: dict) -> bool:
+    return bool(s.get("enabled")) and any(targets(s).values())
 
 
 def load() -> dict:
@@ -440,27 +530,55 @@ def clear_test_data(kept: bool = False) -> dict:
     return {"removed": removed, "freedBytes": freed, "busy": busy}
 
 
-def server_url(s: dict) -> str:
-    if not s.get("host"):
+def server_url(s: dict, leg: Optional[str] = None) -> str:
+    """ws://host:port of the server that uplink pushes to; with no uplink
+    named, of the public one, or failing it the WiFi scheme's."""
+    t = targets(s)
+    host, port = (t.get(leg) if leg else t.get("4g") or t.get("wifi")) or ("", DEFAULT_PORT)
+    if not host:
         return ""
-    return f"{'wss' if s.get('secure') else 'ws'}://{s['host']}:{int(s.get('port') or DEFAULT_PORT)}"
+    return f"{'wss' if s.get('secure') else 'ws'}://{host}:{port}"
 
 
 def public_view(s: dict) -> dict:
     v = dict(s)
     v["hasToken"] = bool(s.get("token"))
+    # The hotspot's password stays on the board.
+    v.pop("wifiPsk", None)
+    v["hasWifiPsk"] = bool(s.get("wifiPsk"))
     v["url"] = server_url(s)
+    v["urls"] = {leg: server_url(s, leg) for leg in LEGS}
     v["cloudQualities"] = CLOUD_QUALITY
     return v
 
 
+def wifi_view(s: Optional[dict] = None) -> dict:
+    """For the settings page: the hotspot asked for, and what the host's
+    helper (wifi_hotspot.py, lidar-wifi.service) has made of it. helper False:
+    it is not running, and nothing will join the board's WiFi to the hotspot."""
+    s = load() if s is None else s
+    st = read_json(WIFI_STATUS)
+    alive = bool(st) and abs(time.time() - float(st.get("t") or 0)) < WIFI_STATUS_MAX_AGE_S
+    out = {"ssid": s.get("wifiSsid", ""), "hasPsk": bool(s.get("wifiPsk")), "helper": alive}
+    if alive:
+        out.update({k: st.get(k) for k in ("state", "asked", "active", "iface", "addr", "message")})
+    return out
+
+
+# What of the settings the relay does not push by: the hotspot is the host's
+# helper's to join, and the relay is told of the uplink it brings by fix-routes.
+NOT_THE_RELAYS = ("updatedAt", "wifiSsid", "wifiPsk")
+
+
 def signature(s: dict) -> str:
-    """Changes whenever the relay has to reconnect with new parameters."""
-    body = json.dumps({k: s.get(k) for k in sorted(s) if k != "updatedAt"}, sort_keys=True)
+    """Changes whenever the relay has to reconnect with new parameters:
+    enabled|settings|via|what the push rides on. The first two other, the
+    relay is started anew; the last two, it connects anew."""
+    body = json.dumps({k: s.get(k) for k in sorted(s) if k not in NOT_THE_RELAYS}, sort_keys=True)
     route = read_json(ROUTE)
-    enabled = "1" if s.get("enabled") and s.get("host") else "0"
+    enabled = "1" if pushing(s) else "0"
     digest = hashlib.sha1(body.encode("utf-8")).hexdigest()[:12]
-    return f"{enabled}|{digest}|{route.get('via', '')}|{route.get('iface', '')}"
+    return f"{enabled}|{digest}|{route.get('via', '')}|{route.get('stamp') or route.get('iface', '')}"
 
 
 # ── network helpers ──────────────────────────────────────────────────
@@ -528,7 +646,21 @@ def gateway(dev: str, table: str, cache: dict) -> Optional[str]:
         m = re.search(r"routers\s*=\s*(\d+\.\d+\.\d+\.\d+)", out)
         if m:
             return m.group(1)
-    return cache.get(dev) or guess_gateway(dev)
+    return _hotspot_gateway(dev) or guess_gateway(dev, cache.get(dev))
+
+
+def _hotspot_gateway(dev: str) -> Optional[str]:
+    """The router of the WiFi dev is on now, as the host's wifi_hotspot.py has
+    it from NetworkManager: the container has no nmcli to ask."""
+    st = read_json(WIFI_STATUS)
+    try:
+        fresh = time.time() - float(st.get("t") or 0) < WIFI_STATUS_MAX_AGE_S
+    except (TypeError, ValueError):
+        fresh = False
+    if not fresh or st.get("iface") != dev or not st.get("gw") or not st.get("addr"):
+        return None
+    _, out = _ip("-4", "-o", "addr", "show", "dev", dev, "scope", "global")
+    return st["gw"] if re.search(rf"inet {re.escape(st['addr'])}/", out) else None
 
 
 def _nameservers() -> list:
@@ -545,11 +677,13 @@ def _nameservers() -> list:
     return found
 
 
-def guess_gateway(dev: str) -> Optional[str]:
+def guess_gateway(dev: str, last: Optional[str] = None) -> Optional[str]:
     """Router on dev when neither the kernel nor nmcli knows it.
 
-    The container has no nmcli. An on-link nameserver is usually the home
-    router, else the subnet's .1. Taken only if it answers on dev.
+    The container has no nmcli. The router there was last (the WiFi may have
+    gone over to another hotspot since: then it is not this one's), an on-link
+    nameserver, which is usually the home router, else the subnet's .1. Taken
+    only if it is of dev's network and answers on dev.
     """
     _, out = _ip("-4", "-o", "addr", "show", "dev", dev, "scope", "global")
     m = re.search(r"inet (\d+\.\d+\.\d+\.\d+/\d+)", out)
@@ -557,9 +691,9 @@ def guess_gateway(dev: str) -> Optional[str]:
         return None
     iface = ipaddress.ip_interface(m.group(1))
     candidates = []
-    for ns in _nameservers():
+    for ns in ([last] if last else []) + _nameservers():
         try:
-            if ipaddress.IPv4Address(ns) in iface.network and ns != str(iface.ip):
+            if ipaddress.IPv4Address(ns) in iface.network and ns != str(iface.ip) and ns not in candidates:
                 candidates.append(ns)
         except ValueError:
             continue
@@ -568,9 +702,15 @@ def guess_gateway(dev: str) -> Optional[str]:
         candidates.append(first)
     for ip in candidates:
         rc, _ = _run(["ping", "-c", "1", "-W", "1", "-I", dev, ip], timeout=3)
-        if rc == 0:
+        if rc == 0 or _neighbour(dev, ip):
             return ip
     return None
+
+
+def _neighbour(dev: str, ip: str) -> bool:
+    """ip is a machine on dev's link: it answered ARP, if not the ping."""
+    _, out = _ip("-4", "neigh", "show", ip, "dev", dev)
+    return "lladdr" in out and "FAILED" not in out and "INCOMPLETE" not in out
 
 
 def _rule_lines(prio: str):
@@ -662,22 +802,58 @@ def _prepare_uplinks(state: dict) -> Dict[str, dict]:
     return links
 
 
-def _pin(ip: Optional[str], via: str, links: Dict[str, dict], state: dict) -> None:
-    old = state.get("pinned")
-    if old and old != ip:
-        _ip("route", "del", f"{old}/32", "metric", PIN_METRIC)
-    if not ip or via == "none":
-        if ip:
+def _pin(want: Dict[str, str], links: Dict[str, dict], state: dict) -> None:
+    """The /32s of the main table that send each server pushed to out by its
+    uplink: want is {server IP: "wifi" | "4g"}. Those this made before and no
+    longer wants are taken out."""
+    old = state.get("pinned") or {}
+    if isinstance(old, str):        # as it was kept when there was one server
+        old = {old: ""}
+    for ip in old:
+        if ip not in want:
             _ip("route", "del", f"{ip}/32", "metric", PIN_METRIC)
-        state["pinned"] = None
-        return
-    link = links["wifi" if via == "wifi" else "wan"]
-    cmd = ["route", "replace", f"{ip}/32"]
-    if link.get("gw") and not _in_net(ip, link):
-        cmd += ["via", link["gw"]]
-    cmd += ["dev", link["iface"], "metric", PIN_METRIC]
-    _ip(*cmd)
-    state["pinned"] = ip
+    for ip, leg in want.items():
+        link = links[LINK[leg]]
+        cmd = ["route", "replace", f"{ip}/32"]
+        if link.get("gw") and not _in_net(ip, link):
+            cmd += ["via", link["gw"]]
+        cmd += ["dev", link["iface"], "metric", PIN_METRIC]
+        _ip(*cmd)
+    state["pinned"] = dict(want)
+
+
+def _choose(mode: str, can: Dict[str, bool], wifi_ok: bool, wifi_err: str, wan_net: bool,
+            wifi_gw: bool, cur: Optional[str], streak: dict) -> Tuple[list, str]:
+    """The uplinks to push by, and why. can: the uplink is there and has a
+    server to push to. wifi_ok: that server answers over WiFi. wan_net: 4G
+    reaches the public internet. cur: what "auto" chose last, if it is the
+    same servers it is choosing for."""
+    if mode == "both":
+        said = [
+            ("WiFi 推局域网服务器" if wifi_ok else f"WiFi 连不上局域网服务器（{wifi_err}）") if can["wifi"] else "WiFi 未连接",
+            ("4G 推公网服务器" if wan_net else "4G 上不了公网") if can["4g"] else "没有接入 4G",
+        ]
+        return [leg for leg in LEGS if can[leg]], "两路同时推送：" + "，".join(said)
+    if mode == "wifi":
+        if can["wifi"]:
+            return ["wifi"], "固定走 WiFi" if wifi_ok else f"固定走 WiFi，但连不上 MyView（{wifi_err}）"
+        return [], "固定走 WiFi，但 WiFi 未连接"
+    if mode == "4g":
+        if can["4g"]:
+            return ["4g"], "固定走 4G" if wan_net else "固定走 4G，但 4G 上不了公网"
+        return [], "固定走 4G，但没有接入 4G"
+    by_4g = wan_net and can["4g"]
+    if wifi_ok and (cur != "4g" or streak["ok"] >= SWITCH_STREAK or not by_4g):
+        return ["wifi"], "WiFi 可达 MyView"
+    if wifi_ok:
+        return ["4g"], "WiFi 已恢复，再确认一次后切回 WiFi"
+    if can["wifi"] and cur == "wifi" and streak["fail"] < SWITCH_STREAK:
+        return ["wifi"], f"WiFi 暂时连不上 MyView（{wifi_err}），再确认一次"
+    if by_4g:
+        return ["4g"], "没有 WiFi，走 4G" if not can["wifi"] else f"WiFi 连不上 MyView（{wifi_err}），改走 4G"
+    if can["wifi"] and wifi_gw:
+        return ["wifi"], f"WiFi 连不上 MyView（{wifi_err}），4G 也不可用"
+    return [], "WiFi 和 4G 都不可用"
 
 
 def select_route(force: bool = False) -> dict:
@@ -686,44 +862,59 @@ def select_route(force: bool = False) -> dict:
     links = _prepare_uplinks(state)
     now = time.time()
     wifi, wan = links.get("wifi"), links.get("wan")
+    want = targets(s) if s.get("enabled") else {}
+    mode = s.get("via", "auto")
+    # The servers there are to push to, by the uplink each is pushed by.
+    legs = {leg: {"host": want[leg][0], "port": want[leg][1], "ip": None, "active": False, "iface": "", "addr": ""}
+            for leg in LEGS if want.get(leg)}
+    first = legs.get("4g") or legs.get("wifi") or {"host": s.get("host", ""), "port": s.get("port", DEFAULT_PORT)}
 
     result = {
-        "enabled": bool(s.get("enabled") and s.get("host")),
-        "host": s.get("host", ""),
-        "port": s.get("port", DEFAULT_PORT),
+        "enabled": bool(legs),
+        "host": first["host"],
+        "port": first["port"],
         "ip": None,
         "via": "none",
         "iface": "",
+        "stamp": "",
         "reason": "",
+        "mode": mode,
+        "legs": legs,
         "wifi": {"iface": wifi["iface"], "addr": wifi["addr"], "gw": wifi.get("gw")} if wifi else None,
         "wan": {"iface": wan["iface"], "addr": wan["addr"], "gw": wan.get("gw")} if wan else None,
         "checkedAt": now,
     }
 
-    if not result["enabled"]:
-        _pin(None, "none", links, state)
+    if not legs:
+        _pin({}, links, state)
         result["reason"] = "未启用推送"
         state["decision"] = None
         _finish(result, state)
         return result
 
-    ip = resolve(s["host"])
-    result["ip"] = ip
-    if not ip:
-        _pin(None, "none", links, state)
-        result["reason"] = f"无法解析 {s['host']}"
+    ips: Dict[str, Optional[str]] = {}
+    for leg in legs.values():
+        if leg["host"] not in ips:
+            ips[leg["host"]] = resolve(leg["host"])
+        leg["ip"] = ips[leg["host"]]
+    result["ip"] = first.get("ip")
+    if not any(ips.values()):
+        _pin({}, links, state)
+        result["reason"] = "无法解析 " + " 和 ".join(ips)
         _finish(result, state)
         return result
 
-    mode = s.get("via", "auto")
-    result["mode"] = mode
+    # The uplink is there, and there is a server for it to push to.
+    can = {leg: bool(links.get(LINK[leg])) and bool(legs.get(leg, {}).get("ip")) for leg in LEGS}
+    w = legs.get("wifi")
+    if mode == "both" and can["wifi"] and can["4g"] and w["ip"] == legs["4g"]["ip"]:
+        # Two names of one address: there is one /32 to send it by.
+        can["4g"] = False
     prev = state.get("decision") or {}
-    key = f"{ip}:{s['port']}:{mode}"
+    key = f"{mode}:" + ",".join(f"{leg}>{legs[leg]['ip']}:{legs[leg]['port']}" for leg in LEGS if leg in legs)
     same_links = prev.get("links") == {r: (l["iface"], l["addr"]) for r, l in links.items()}
     if not force and prev.get("key") == key and same_links and now - prev.get("checkedAt", 0) < CHECK_S:
-        via = prev.get("via", "none")
-        if via != "none" and ("wifi" if via == "wifi" else "wan") not in links:
-            via = "none"
+        active = [leg for leg in prev.get("active", []) if can.get(leg)]
         result.update({k: prev[k] for k in ("reason", "wifiReach", "wanInternet") if k in prev})
         if result["wifi"] is not None:
             result["wifi"]["reachable"] = prev.get("wifiReach")
@@ -732,8 +923,11 @@ def select_route(force: bool = False) -> dict:
             result["wan"]["internet"] = prev.get("wanInternet")
     else:
         wifi_ok, wifi_err = False, "未连接 WiFi"
+        if wifi and w and w["ip"]:
+            wifi_ok, wifi_err, _ = probe(wifi["addr"], w["ip"], w["port"])
+        elif wifi:
+            wifi_err = f"无法解析 {w['host']}" if w else "没有填 WiFi 这一路的服务器"
         if wifi:
-            wifi_ok, wifi_err, _ = probe(wifi["addr"], ip, s["port"])
             result["wifi"]["reachable"] = wifi_ok
             result["wifi"]["error"] = wifi_err
         wan_net = bool(wan) and has_internet(wan["addr"])
@@ -746,36 +940,12 @@ def select_route(force: bool = False) -> dict:
         else:
             streak["ok"], streak["fail"] = 0, streak.get("fail", 0) + 1
         cur = prev.get("via") if prev.get("key") == key else None
-
-        if mode == "wifi":
-            if wifi:
-                via = "wifi"
-                reason = "固定走 WiFi" if wifi_ok else f"固定走 WiFi，但连不上 MyView（{wifi_err}）"
-            else:
-                via, reason = "none", "固定走 WiFi，但 WiFi 未连接"
-        elif mode == "4g":
-            if wan:
-                via = "4g"
-                reason = "固定走 4G" if wan_net else "固定走 4G，但 4G 上不了公网"
-            else:
-                via, reason = "none", "固定走 4G，但没有接入 4G"
-        elif wifi_ok and (cur != "4g" or streak["ok"] >= SWITCH_STREAK or not wan_net):
-            via, reason = "wifi", "WiFi 可达 MyView"
-        elif wifi_ok:
-            via, reason = "4g", "WiFi 已恢复，再确认一次后切回 WiFi"
-        elif wifi and cur == "wifi" and streak["fail"] < SWITCH_STREAK:
-            via, reason = "wifi", f"WiFi 暂时连不上 MyView（{wifi_err}），再确认一次"
-        elif wan_net:
-            via = "4g"
-            reason = "没有 WiFi，走 4G" if not wifi else f"WiFi 连不上 MyView（{wifi_err}），改走 4G"
-        elif wifi and wifi.get("gw"):
-            via, reason = "wifi", f"WiFi 连不上 MyView（{wifi_err}），4G 也不可用"
-        else:
-            via, reason = "none", "WiFi 和 4G 都不可用"
+        active, reason = _choose(mode, can, wifi_ok, wifi_err, wan_net, bool(wifi and wifi.get("gw")), cur, streak)
 
         prev = {
             "key": key,
-            "via": via,
+            "via": "both" if len(active) > 1 else active[0] if active else "none",
+            "active": active,
             "reason": reason,
             "wifiReach": wifi_ok if wifi else None,
             "wifiError": wifi_err if wifi else "",
@@ -786,17 +956,24 @@ def select_route(force: bool = False) -> dict:
         state["decision"] = prev
         result["reason"] = reason
 
-    _pin(ip, via, links, state)
-    result["via"] = via
-    if via != "none":
-        result["iface"] = links["wifi" if via == "wifi" else "wan"]["iface"]
+    _pin({legs[leg]["ip"]: leg for leg in active}, links, state)
+    for leg in active:
+        link = links[LINK[leg]]
+        legs[leg].update(active=True, iface=link["iface"], addr=link["addr"])
+    result["via"] = "both" if len(active) > 1 else active[0] if active else "none"
+    result["iface"] = "+".join(legs[leg]["iface"] for leg in active)
+    # What the push rides on: another, and a socket opened before goes nowhere.
+    result["stamp"] = "+".join(f"{legs[leg]['iface']}@{legs[leg]['addr']}" for leg in active)
+    if active:
+        result.update({k: legs[active[0]][k] for k in ("host", "port", "ip")})
     result["checkedAt"] = prev.get("checkedAt", now)
     _finish(result, state)
     return result
 
 
 def _finish(result: dict, state: dict) -> None:
-    summary = f"{result['via']}@{result['iface'] or '-'} {result.get('ip') or '-'}:{result['port']} {result['reason']}"
+    to = " ".join(f"{leg}>{l['ip'] or l['host']}:{l['port']}" for leg, l in result.get("legs", {}).items())
+    summary = f"{result['via']}@{result['iface'] or '-'} {to or '-'} {result['reason']}"
     if state.get("lastLog") != summary:
         print(f"[myview-route] {summary}", flush=True)
         state["lastLog"] = summary
@@ -808,37 +985,45 @@ def _finish(result: dict, state: dict) -> None:
 
 
 def test_connection(s: dict) -> dict:
-    """Probe the target over each uplink without changing any route."""
-    out = {"host": s.get("host", ""), "port": s.get("port", DEFAULT_PORT), "ip": None,
-           "wifi": None, "wan": None, "choice": "none"}
-    if not s.get("host"):
-        out["error"] = "先填 MyView IP"
-        return out
-    ip = resolve(s["host"])
-    out["ip"] = ip
-    if not ip:
-        out["error"] = f"无法解析 {s['host']}"
+    """Probe each uplink's server over it without changing any route."""
+    want = targets(s)
+    mode = s.get("via", "auto")
+    out = {"mode": mode, "wifi": None, "wan": None, "choice": "none",
+           "targets": {leg: {"host": want[leg][0], "port": want[leg][1]} if want.get(leg) else None for leg in LEGS}}
+    if not any(want.values()):
+        out["error"] = "先填服务器 IP"
         return out
     links = uplinks()
-    if "wifi" in links:
-        w = links["wifi"]
-        ok, err, ms = probe(w["addr"], ip, s["port"])
-        out["wifi"] = {"iface": w["iface"], "addr": w["addr"], "ok": ok, "error": err, "ms": ms}
-    if "wan" in links:
-        w = links["wan"]
-        ok, err, ms = probe(w["addr"], ip, s["port"])
-        out["wan"] = {"iface": w["iface"], "addr": w["addr"], "ok": ok, "error": err, "ms": ms,
-                      "internet": has_internet(w["addr"])}
-    mode = s.get("via", "auto")
-    out["mode"] = mode
-    if mode == "wifi":
-        out["choice"] = "wifi" if out["wifi"] else "none"
-    elif mode == "4g":
-        out["choice"] = "4g" if out["wan"] else "none"
-    elif out["wifi"] and out["wifi"]["ok"]:
-        out["choice"] = "wifi"
-    elif out["wan"] and out["wan"]["internet"]:
-        out["choice"] = "4g"
+    ok = {}
+    for leg in LEGS:
+        link, to = links.get(LINK[leg]), want.get(leg)
+        if not link:
+            continue
+        info = {"iface": link["iface"], "addr": link["addr"], "ok": None}
+        if to:
+            ip = resolve(to[0])
+            if ip:
+                info["ok"], info["error"], info["ms"] = probe(link["addr"], ip, to[1])
+            else:
+                info["ok"], info["error"], info["ms"] = False, f"无法解析 {to[0]}", 0
+            info.update(host=to[0], port=to[1], ip=ip)
+        if leg == "4g":
+            info["internet"] = has_internet(link["addr"])
+        ok[leg] = info["ok"]
+        out[LINK[leg]] = info
+    # What select_route would take these for, the first time it looked.
+    there = {leg: ok.get(leg) is not None for leg in LEGS}
+    if mode == "both":
+        chosen = [leg for leg in LEGS if there[leg]]
+    elif mode in LEGS:
+        chosen = [mode] if there[mode] else []
+    elif ok.get("wifi"):
+        chosen = ["wifi"]
+    elif there["4g"] and out["wan"]["internet"]:
+        chosen = ["4g"]
+    else:
+        chosen = []
+    out["choice"] = "both" if len(chosen) > 1 else chosen[0] if chosen else "none"
     return out
 
 
@@ -856,12 +1041,17 @@ def main(argv) -> int:
     cmd = argv[1] if len(argv) > 1 else "shell"
     if cmd == "shell":
         s = load()
-        enabled = bool(s.get("enabled") and s.get("host"))
+        enabled = pushing(s)
+        to = targets(s)
+        host, port = (to.get("4g") or to.get("wifi") or ("", DEFAULT_PORT)) if enabled else ("", s.get("port", DEFAULT_PORT))
+        # Every server pushed to, for the log: "wifi>ws://192.168.1.100:3000 4g>ws://1.2.3.4:3000".
+        push = " ".join(f"{leg}>{server_url(s, leg)}" for leg in LEGS if to.get(leg)) if enabled else ""
         for k, v in (
             ("MYVIEW_ENABLED", "true" if enabled else "false"),
-            ("MYVIEW_HOST", s.get("host", "") if enabled else ""),
-            ("MYVIEW_PORT", str(s.get("port", DEFAULT_PORT))),
+            ("MYVIEW_HOST", host),
+            ("MYVIEW_PORT", str(port)),
             ("MYVIEW_SERVER_URL", server_url(s) if enabled else ""),
+            ("MYVIEW_PUSH", push),
             ("LIDAR_IP", load_lidar()["lidarIp"]),
         ):
             print(f"{k}={shlex.quote(v)}")

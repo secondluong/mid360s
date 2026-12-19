@@ -230,13 +230,19 @@ mkdir -p "${ROOT}/data/offline-buffer"
 if [ "${NO_SYSTEMD}" != "true" ] && command -v systemctl >/dev/null 2>&1; then
   unit_bridge="$(mktemp)"
   unit_guard="$(mktemp)"
+  unit_wifi="$(mktemp)"
   sed "s|/opt/lidar-bridge-ros|${ROOT}|g" "${ROOT}/scripts/lidar-bridge.service" > "${unit_bridge}"
   sed "s|/opt/lidar-bridge-ros|${ROOT}|g" "${ROOT}/scripts/lidar-fix-routes.service" > "${unit_guard}"
+  sed "s|/opt/lidar-bridge-ros|${ROOT}|g" "${ROOT}/scripts/lidar-wifi.service" > "${unit_wifi}"
   install -m 644 "${unit_bridge}" /etc/systemd/system/lidar-bridge.service
   install -m 644 "${unit_guard}" /etc/systemd/system/lidar-fix-routes.service
-  rm -f "${unit_bridge}" "${unit_guard}"
+  install -m 644 "${unit_wifi}" /etc/systemd/system/lidar-wifi.service
+  rm -f "${unit_bridge}" "${unit_guard}" "${unit_wifi}"
   systemctl daemon-reload
   systemctl enable lidar-fix-routes.service lidar-bridge.service
+  # Joins the hotspot of the settings page's WiFi scheme; with none named it
+  # leaves the WiFi as it is.
+  systemctl enable --now lidar-wifi.service
   log "enabled lidar-bridge.service (path=${ROOT})"
 fi
 

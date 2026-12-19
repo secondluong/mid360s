@@ -1,0 +1,18 @@
+[Unit]
+Description=MyView lidar WiFi: joins the hotspot named on the settings page
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+# Change this path to wherever the repo lives on the T6.
+EnvironmentFile=-/opt/lidar-bridge-ros/.env
+# On the host, not in the container: NetworkManager is here. Reads
+# data/settings/myview.json (what the :8080 page saved) and writes
+# data/settings/wifi-status.json for the page to show.
+ExecStart=/usr/bin/python3 /opt/lidar-bridge-ros/scripts/wifi_hotspot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

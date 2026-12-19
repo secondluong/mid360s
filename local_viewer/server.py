@@ -545,6 +545,7 @@ def build_app(hub: Hub) -> web.Application:
         return web.json_response({"ok": True, "session": hub.session})
 
     def myview_state() -> dict:
+        settings = myview_settings.load()
         return {
             "lidar": dict(
                 myview_settings.load_lidar(),
@@ -552,7 +553,9 @@ def build_app(hub: Hub) -> web.Application:
                 odomReady=hub.ready,
                 cloudFrames=hub.cloud_frames,
             ),
-            "settings": myview_settings.public_view(myview_settings.load()),
+            "settings": myview_settings.public_view(settings),
+            # The hotspot of the WiFi scheme, and what the host has made of it.
+            "wifi": myview_settings.wifi_view(settings),
             "route": myview_settings.read_json(myview_settings.ROUTE),
             "relay": myview_settings.relay_status(),
             "record": myview_settings.record_view(),

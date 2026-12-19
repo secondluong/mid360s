@@ -204,10 +204,115 @@ def test_what_is_queued_when_the_relay_stops_is_for_the_next_one():
         s.stop()
 
 
+# ── two servers: the hotspot's by WiFi, the public one by 4G ──
+
+LAN, PUBLIC = "ws://192.168.1.100:3000", "ws://115.28.146.55:3000"
+
+
+class Board:
+    """The two servers, each with its link, and what fix-routes says of the uplinks (route.json)."""
+
+    def __init__(self, root, both=True):
+        self.links = {LAN: Link(), PUBLIC: Link()}
+        self.route = {"legs": {"wifi": {"active": True, "iface": "wlan0", "addr": "192.168.1.23"},
+                               "4g": {"active": True, "iface": "wwan0", "addr": "100.91.127.208"}}}
+        relay.websocket.create_connection = lambda url, **_: self.links[url.split("/ws/")[0]].connect()
+        relay.Sender._unacked = staticmethod(lambda ws: ws.unacked())
+        urls = {"wifi": LAN, "4g": PUBLIC}
+        legs = ("wifi", "4g") if both else (None,)
+        self.senders = relay.Senders(
+            relay.Sender(offline=OfflineRingBuffer(root_dir=os.path.join(root, leg or "one"), max_bytes=1 << 20),
+                         way=relay.Way(urls, leg, read_route=lambda: self.route), name=leg or "")
+            for leg in legs)
+        self.senders.start()
+
+    def use(self, **active):
+        for leg, on in active.items():
+            self.route["legs"][leg]["active"] = on
+
+
+def test_both_servers_are_sent_everything_and_a_dead_link_holds_nothing_back():
+    with tempfile.TemporaryDirectory() as root:
+        b = Board(root)
+        lan, public = b.links[LAN], b.links[PUBLIC]
+        wait(lambda: all(s.connected for s in b.senders.all))
+        n = walk(b.senders, 0, 30, clouds=True)
+        wait(lambda: len(lan.poses()) == 30 and len(public.poses()) == 30)
+        lan.up = False                       # out of the hotspot's reach; 4G goes on
+        n = walk(b.senders, n, 60, clouds=True)
+        wait(lambda: len(public.poses()) == n)
+        wifi, by_4g = b.senders.all
+        wait(lambda: not wifi.connected)
+        assert by_4g.connected and len(lan.poses()) == 30
+        st = b.senders.status_snapshot()
+        assert st["connected"] and st["leg"] == "4g" and st["url"].startswith(PUBLIC)       # the one that is up
+        assert [(e["leg"], e["connected"]) for e in st["legs"]] == [("wifi", False), ("4g", True)]
+        assert st["legs"][0]["url"].startswith(LAN)
+        n = walk(b.senders, n, 40, clouds=True)
+        lan.up = True                        # back: what the hotspot's server missed is sent it, in its order
+        n = walk(b.senders, n, 30, clouds=True)
+        wait(lambda: n - 1 in lan.poses() and not wifi._behind and len(public.poses()) == n)
+        in_order_and_all(lan, n)
+        assert public.poses() == list(range(n))         # and the public one was sent each once, as they were made
+        assert (lan.sockets, public.sockets) == (2, 1)
+        b.senders.stop()
+
+
+def test_of_two_senders_only_the_one_whose_uplink_moved_connects_anew():
+    with tempfile.TemporaryDirectory() as root:
+        b = Board(root)
+        lan, public = b.links[LAN], b.links[PUBLIC]
+        wait(lambda: all(s.connected for s in b.senders.all))
+        n = walk(b.senders, 0, 20)
+        b.senders.moved()                    # fix-routes looked again and nothing is other than it was
+        assert (lan.sockets, public.sockets) == (1, 1)
+        b.route["legs"]["wifi"]["addr"] = "192.168.43.7"        # the WiFi has joined another hotspot
+        b.senders.moved()
+        n = walk(b.senders, n, 20)
+        wait(lambda: n - 1 in lan.poses() and n - 1 in public.poses() and not b.senders.all[0]._behind)
+        assert (lan.sockets, public.sockets) == (2, 1)
+        in_order_and_all(lan, n)
+        assert public.poses() == list(range(n))
+        b.senders.stop()
+
+
+def test_the_one_sender_goes_to_the_server_of_the_uplink_that_carries_the_push():
+    """自动, with a server on the hotspot's LAN: out of its reach the push
+    goes to the public one by 4G, and comes back."""
+    with tempfile.TemporaryDirectory() as root:
+        b = Board(root, both=False)
+        b.use(**{"4g": False})               # fix-routes has picked WiFi
+        lan, public = b.links[LAN], b.links[PUBLIC]
+        (s,) = b.senders.all
+        wait(lambda: s.connected)
+        n = walk(b.senders, 0, 20)
+        wait(lambda: len(lan.poses()) == 20)
+        assert public.sockets == 0 and b.senders.status_snapshot()["leg"] == "wifi"
+        b.use(wifi=False, **{"4g": True})
+        b.senders.moved()
+        n = walk(b.senders, n, 20)
+        wait(lambda: n - 1 in public.poses() and not s._behind)
+        assert len(lan.poses()) == 20 and sorted(set(public.poses())) == list(range(20, n)), public.poses()
+        assert b.senders.status_snapshot()["leg"] == "4g" and b.senders.status_snapshot()["url"].startswith(PUBLIC)
+        b.use(**{"4g": False})               # neither: it goes on trying where it was
+        b.senders.moved()
+        wait(lambda: public.sockets == 2 and s.connected)
+        assert lan.sockets == 1
+        b.use(wifi=True)
+        b.senders.moved()
+        n = walk(b.senders, n, 10)
+        wait(lambda: n - 1 in lan.poses())
+        assert lan.sockets == 2
+        b.senders.stop()
+
+
 if __name__ == "__main__":
     test_a_dead_link_loses_no_pose()
     test_a_moved_uplink_is_a_new_connection_and_no_pose_lost()
     test_a_moved_uplink_with_nothing_lost_sends_nothing_twice()
     test_clouds_do_not_push_poses_out_of_the_queue()
     test_what_is_queued_when_the_relay_stops_is_for_the_next_one()
+    test_both_servers_are_sent_everything_and_a_dead_link_holds_nothing_back()
+    test_of_two_senders_only_the_one_whose_uplink_moved_connects_anew()
+    test_the_one_sender_goes_to_the_server_of_the_uplink_that_carries_the_push()
     print("sender self-tests passed")

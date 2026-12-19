@@ -5,8 +5,15 @@
   const form = $("mvForm");
   const elStatus = $("mvStatus");
   const elMsg = $("mvMsg");
-  const VIA = { wifi: "WiFi", "4g": "4G" };
-  const MODE = { auto: "自动切换（优先 WiFi）", wifi: "只走 WiFi", "4g": "只走 4G" };
+  const VIA = { wifi: "WiFi", "4g": "4G", both: "WiFi+4G" };
+  const MODE = { auto: "自动切换（优先 WiFi）", wifi: "只走 WiFi", "4g": "只走 4G", both: "WiFi 和 4G 两路同时推送" };
+  const MODE_NOTE = {
+    auto: "WiFi 连得上它那一路的服务器就走 WiFi，连不上时走 4G 推到公网服务器。",
+    wifi: "只经 WiFi 推：推到局域网服务器，没填就推到公网服务器。",
+    "4g": "只经 4G 推到公网服务器。",
+    both: "WiFi 推局域网服务器、4G 推公网服务器，各推各的，一路断了不影响另一路。两个服务器都要填。",
+  };
+  const LEGS = ["wifi", "4g"];
   const QUALITY = { smooth: "流畅", standard: "标清", high: "高清", ultra: "超清", custom: "自定义" };
   // Used until the board has said its own (settings.cloudQualities, myview_settings.py).
   const QUALITIES = {
@@ -17,21 +24,48 @@
   };
   let last = null;
   let busy = false;
-  let sent = null; // { t, bytes } of the relay status before the last one
-  let rate = null; // cloud bytes a second going to MyView, measured between two polls
+  // Per sender of the relay ("wifi" / "4g", or "" for the one there mostly is):
+  // { t, bytes } of the status before the last one, and the cloud bytes a
+  // second going to MyView, measured between two polls.
+  const sent = {};
+  const rate = {};
 
   function viaText(route) {
     if (!route || !route.via || route.via === "none") return "无";
-    return `${VIA[route.via] || route.via}（${route.iface}）`;
+    const legs = route.legs || {};
+    const on = LEGS.filter((leg) => legs[leg] && legs[leg].active);
+    if (!on.length) return `${VIA[route.via] || route.via}（${route.iface}）`;
+    return on.map((leg) => `${VIA[leg]}（${legs[leg].iface}）`).join(" + ");
+  }
+
+  // Each sender of the relay as the status has it: one, or in 两路同时推送 one for each server.
+  function senders(relay) {
+    if (!relay) return [];
+    return Array.isArray(relay.legs) && relay.legs.length ? relay.legs : [relay];
+  }
+
+  // ws://1.2.3.4:3000/ws/lidar?role=… -> 1.2.3.4:3000
+  function hostPort(url) {
+    const m = /^wss?:\/\/([^/?]+)/.exec(url || "");
+    return m ? m[1] : url || "";
+  }
+
+  function pushes(s) {
+    return !!(s && s.enabled && (s.host || s.lanHost));
   }
 
   function pillState(st) {
     const s = st.settings || {};
     const r = st.route || {};
     const relay = st.relay || {};
-    if (!s.enabled || !s.host) return ["MyView 未启用", "idle", "点“设置”填写 MyView IP 和端口"];
-    if (relay.connected) {
-      return [`MyView 已连接 · ${VIA[r.via] || "?"}`, "on", `${s.url}，出口 ${viaText(r)}`];
+    if (!pushes(s)) return ["MyView 未启用", "idle", "点“设置”填写服务器 IP 和端口"];
+    const all = senders(relay);
+    const up = all.filter((e) => e.connected);
+    if (up.length) {
+      const names = up.map((e) => VIA[e.leg] || "?").join("+");
+      const title = up.map((e) => `${VIA[e.leg] || "推送"} → ${hostPort(e.url)}`).join("，");
+      if (up.length < all.length) return [`MyView 只连上 ${names}`, "wait", `${title}；出口 ${viaText(r)}`];
+      return [`MyView 已连接 · ${names}`, "on", `${title}；出口 ${viaText(r)}`];
     }
     if (r.via === "none" && r.enabled) {
       return ["MyView 无可用网络", "off", r.reason || "WiFi 和 4G 都不可用"];
@@ -58,19 +92,27 @@
   // between this poll and the one before.
   function measure(relay) {
     const t = relay && relay.t;
-    const bytes = relay && relay.cloudBytesSent;
-    if (!relay || !relay.connected || typeof bytes !== "number" || !t) {
-      sent = null;
-      rate = null;
-      return;
-    }
-    if (sent && t > sent.t && bytes >= sent.bytes) {
-      const now = (bytes - sent.bytes) / (t - sent.t);
-      rate = rate == null ? now : rate * 0.6 + now * 0.4;
-    } else if (sent && bytes < sent.bytes) {
-      rate = null; // the relay started again
-    }
-    if (!sent || t > sent.t || bytes < sent.bytes) sent = { t, bytes };
+    const seen = {};
+    senders(relay).forEach((e) => {
+      const key = e.leg || "";
+      const bytes = e.cloudBytesSent;
+      if (!e.connected || typeof bytes !== "number" || !t) return;
+      seen[key] = true;
+      const was = sent[key];
+      if (was && t > was.t && bytes >= was.bytes) {
+        const now = (bytes - was.bytes) / (t - was.t);
+        rate[key] = rate[key] == null ? now : rate[key] * 0.6 + now * 0.4;
+      } else if (was && bytes < was.bytes) {
+        delete rate[key]; // the relay started again
+      }
+      if (!was || t > was.t || bytes < was.bytes) sent[key] = { t, bytes };
+    });
+    Object.keys(sent).forEach((key) => {
+      if (!seen[key]) {
+        delete sent[key];
+        delete rate[key];
+      }
+    });
   }
 
   function fmtAgo(t) {
@@ -85,7 +127,7 @@
     if (!link) return `${name}：未接入`;
     let txt = `${name}：${link.iface} ${link.addr}`;
     if (kind === "wifi" && link.reachable != null) {
-      txt += link.reachable ? "，可连到 MyView" : `，连不上 MyView（${link.error || "失败"}）`;
+      txt += link.reachable ? "，可连到服务器" : `，连不上服务器（${link.error || "失败"}）`;
     }
     if (kind === "wan" && link.internet != null) {
       txt += link.internet ? "，可以上公网" : "，上不了公网";
@@ -93,32 +135,56 @@
     return txt;
   }
 
+  // The hotspot of the WiFi scheme, as the host's helper has it.
+  function hotspotLine(w) {
+    if (!w) return "";
+    if (!w.helper) {
+      return w.ssid
+        ? `热点：主机上连热点的服务（lidar-wifi.service）没有在运行，不会去连 ${w.ssid}`
+        : "";
+    }
+    return `热点：${w.message || "—"}`;
+  }
+
+  function senderLine(e, many) {
+    const name = `${VIA[e.leg] || "推送"} → ${hostPort(e.url)}`;
+    if (e.connected) {
+      let txt =
+        `${name}：已连接，已发点云 ${e.cloudFramesSent || 0} 帧、轨迹点 ${e.posesSent || 0} 个，` +
+        `最近点云 ${fmtAgo(e.lastCloudAt)}`;
+      const r = rate[e.leg || ""];
+      if (many && r != null) txt += `，点云流量${fmtRate(r)}`;
+      return txt;
+    }
+    return `${name}：未连接${e.lastError ? `（${e.lastError}）` : ""}`;
+  }
+
   function renderStatus(st) {
     const s = st.settings || {};
     const r = st.route || {};
     const relay = st.relay || {};
     const lines = [];
-    if (!s.enabled || !s.host) {
+    if (!pushes(s)) {
       lines.push("推送未启用。");
     } else {
-      lines.push(`目标：${s.url}${r.ip && r.ip !== s.host ? `（${r.ip}）` : ""}`);
       lines.push(`推送路由：${MODE[s.via || "auto"]}`);
       lines.push(`当前出口：${viaText(r)}${r.reason ? ` · ${r.reason}` : ""}`);
-      if (relay.connected) {
-        lines.push(
-          `推送：已连接，已发点云 ${relay.cloudFramesSent || 0} 帧、轨迹点 ${relay.posesSent || 0} 个，` +
-            `最近点云 ${fmtAgo(relay.lastCloudAt)}`
-        );
-        let cloud = `点云清晰度：${QUALITY[s.cloudQuality] || "自定义"}（${qualityText(s)}）`;
-        if (relay.cloudPoints != null) cloud += `，现在每帧 ${relay.cloudPoints} 点`;
-        if (rate != null) cloud += `，点云流量${fmtRate(rate)}`;
-        lines.push(cloud);
-      } else if (relay.running) {
-        lines.push(`推送：未连接${relay.lastError ? `（${relay.lastError}）` : ""}`);
+      const all = senders(relay);
+      if (relay.running) {
+        all.forEach((e) => lines.push(senderLine(e, all.length > 1)));
       } else {
         lines.push("推送：推送程序启动中…");
       }
+      if (relay.connected) {
+        let cloud = `点云清晰度：${QUALITY[s.cloudQuality] || "自定义"}（${qualityText(s)}）`;
+        if (relay.cloudPoints != null) cloud += `，现在每帧 ${relay.cloudPoints} 点`;
+        const one = all.length === 1 ? rate[all[0].leg || ""] : null;
+        if (one != null) cloud += `，点云流量${fmtRate(one)}`;
+        lines.push(cloud);
+      }
     }
+    const hotspot = hotspotLine(st.wifi);
+    if (hotspot) lines.push(hotspot);
     lines.push(linkLine("WiFi", r.wifi, "wifi"));
     lines.push(linkLine("4G", r.wan, "wan"));
     elStatus.textContent = lines.join("\n");
@@ -245,11 +311,24 @@
     return ip.split(".").slice(0, 3).join(".");
   }
 
+  function showVia() {
+    $("mvViaNote").textContent = MODE_NOTE[$("mvVia").value] || "";
+  }
+
   function fillForm(s) {
     $("mvEnabled").checked = !!s.enabled;
     $("mvHost").value = s.host || "";
     $("mvPort").value = s.port || 3000;
     $("mvVia").value = s.via || "auto";
+    showVia();
+    $("mvSsid").value = s.wifiSsid || "";
+    // The password is not sent back to the page: none typed, the one there is stays.
+    $("mvPsk").value = "";
+    $("mvPsk").placeholder = s.hasWifiPsk ? "已保存，不改就留空" : "热点没有密码就留空";
+    $("mvPskShow").checked = false;
+    $("mvPsk").type = "password";
+    $("mvLanHost").value = s.lanHost || "";
+    $("mvLanPort").value = s.lanPort || 3000;
     $("mvToken").value = s.token || "";
     $("mvTokenState").textContent = s.hasToken ? "" : " 当前未设置 Token。";
     $("mvSecure").checked = !!s.secure;
@@ -282,6 +361,10 @@
       host: $("mvHost").value.trim(),
       port: $("mvPort").value.trim(),
       via: $("mvVia").value,
+      wifiSsid: $("mvSsid").value.trim(),
+      wifiPsk: $("mvPsk").value,
+      lanHost: $("mvLanHost").value.trim(),
+      lanPort: $("mvLanPort").value.trim(),
       token: $("mvToken").value.trim(),
       clearToken: !$("mvToken").value.trim(),
       secure: $("mvSecure").checked,
@@ -346,8 +429,10 @@
 
   function testLine(name, r) {
     if (!r) return `${name}：未接入`;
-    if (r.ok) return `${name}（${r.iface}）：能连上，${r.ms} ms`;
-    let t = `${name}（${r.iface}）：连不上（${r.error || "失败"}）`;
+    if (r.ok == null) return `${name}（${r.iface}）：这一路没有填服务器`;
+    const to = `${name}（${r.iface}）→ ${r.host}:${r.port}`;
+    if (r.ok) return `${to}：能连上，${r.ms} ms`;
+    let t = `${to}：连不上（${r.error || "失败"}）`;
     if (r.internet === false) t += "，4G 上不了公网";
     return t;
   }
@@ -355,12 +440,12 @@
   async function testConn() {
     showErrors(null);
     const body = formBody();
-    if (!body.host) {
-      showErrors({ host: "先填 MyView IP" });
+    if (!body.host && !body.lanHost) {
+      showErrors({ host: "先填服务器 IP" });
       return;
     }
     setBusy(true);
-    setMsg(`正在测试 ${body.host}:${body.port || 3000} …`);
+    setMsg("正在测试 …");
     try {
       const { ok, data } = await post("/api/myview/test", body);
       if (!ok) {
@@ -372,18 +457,30 @@
         setMsg(data.error, "bad");
         return;
       }
-      const picked = data.choice === "wifi" ? data.wifi : data.choice === "4g" ? data.wan : null;
+      const wifiOk = !!(data.wifi && data.wifi.ok);
+      const wanOk = !!(data.wan && data.wan.ok);
       let choice;
-      if (body.via === "wifi") {
-        choice = !data.wifi ? "只走 WiFi，但 WiFi 未连接。" : data.wifi.ok ? "将走 WiFi 推送。" : "只走 WiFi，但经 WiFi 连不上这个地址。";
+      let good;
+      if (body.via === "both") {
+        good = wifiOk && wanOk;
+        choice = good ? "两路都能推。" : wifiOk ? "只有 WiFi 这一路能推。" : wanOk ? "只有 4G 这一路能推。" : "两路都连不上。";
+      } else if (body.via === "wifi") {
+        good = wifiOk;
+        choice = !data.wifi ? "只走 WiFi，但 WiFi 未连接。" : wifiOk ? "将走 WiFi 推送。" : "只走 WiFi，但经 WiFi 连不上这个地址。";
       } else if (body.via === "4g") {
-        choice = !data.wan ? "只走 4G，但没有接入 4G。" : data.wan.ok ? "将走 4G 推送。" : "只走 4G，但经 4G 连不上这个地址。";
+        good = wanOk;
+        choice = !data.wan ? "只走 4G，但没有接入 4G。" : wanOk ? "将走 4G 推送。" : "只走 4G，但经 4G 连不上这个地址。";
       } else {
+        good = data.choice === "wifi" ? wifiOk : data.choice === "4g" ? wanOk : false;
         choice =
-          data.choice === "wifi" ? "将走 WiFi 推送。" : data.choice === "4g" ? "将走 4G 推送。" : "WiFi 和 4G 都连不上这个地址。";
+          data.choice === "wifi" ? "将走 WiFi 推送。" : data.choice === "4g" ? "将走 4G 推送。" : "WiFi 和 4G 都连不上。";
       }
-      const good = !!(picked && picked.ok);
-      setMsg([testLine("WiFi", data.wifi), testLine("4G", data.wan), choice].join("\n"), good ? "good" : "bad");
+      const lines = [testLine("WiFi", data.wifi), testLine("4G", data.wan), choice];
+      const on = last && last.wifi && last.wifi.active;
+      if (body.wifiSsid && on !== body.wifiSsid) {
+        lines.push(`WiFi 现在${on ? `连着 ${on}` : "未连接"}，不是热点 ${body.wifiSsid}：WiFi 这一路要保存、连上热点之后再测。`);
+      }
+      setMsg(lines.join("\n"), good ? "good" : "bad");
     } catch (e) {
       setMsg(`测试失败：${e}`, "bad");
     } finally {
@@ -413,9 +510,35 @@
     ev.preventDefault();
     showErrors(null);
     const body = formBody();
-    if (body.enabled && !body.host) {
-      showErrors({ host: "启用推送前要先填 MyView IP" });
+    if (body.enabled && !body.host && !body.lanHost) {
+      showErrors({ host: "启用推送前要先填服务器 IP" });
       return;
+    }
+    // The hotspot is another, or its password: the board's WiFi goes over to
+    // it, and a page opened over the WiFi it was on goes with that.
+    const was = (last && last.settings) || {};
+    const on = last && last.wifi && last.wifi.active;
+    const hotspot = body.wifiSsid !== (was.wifiSsid || "") || (body.wifiSsid && body.wifiPsk !== "");
+    if (hotspot && body.wifiSsid && body.wifiSsid !== on) {
+      const open = body.wifiPsk === "" && body.wifiSsid !== (was.wifiSsid || "");
+      if (
+        !window.confirm(
+          `保存后本机 WiFi 会改连热点“${body.wifiSsid}”${open ? "（没有填密码，按无密码的热点去连）" : ""}。\n` +
+            `${on ? `现在连着的是“${on}”。` : ""}如果你是经现在的 WiFi 打开本页的，连过去以后本页会断开，` +
+            "要把电脑也连到那个热点、用板子的新地址重新打开。\n确定吗？"
+        )
+      ) {
+        return;
+      }
+    } else if (hotspot && !body.wifiSsid && on === was.wifiSsid) {
+      if (
+        !window.confirm(
+          `热点名称清空后，本机 WiFi 会离开热点“${on}”，回到本机原来配好的 WiFi。\n` +
+            "如果你是经这个热点打开本页的，本页会断开。确定吗？"
+        )
+      ) {
+        return;
+      }
     }
     const lidarIp = $("lidarIp").value.trim();
     const running = ((last && last.lidar) || {}).runningIp || "";
@@ -439,7 +562,13 @@
       fillForm(data.settings || {});
       renderStatus(data);
       const s = data.settings || {};
-      const pushMsg = s.enabled ? "MyView 推送设置已保存，几秒内用新设置重新连接。" : "MyView 推送已关闭。";
+      let pushMsg = s.enabled ? "MyView 推送设置已保存，几秒内用新设置重新连接。" : "MyView 推送已关闭。";
+      if (hotspot) {
+        const w = data.wifi || {};
+        if (!s.wifiSsid) pushMsg += "\n热点已清空，本机 WiFi 回到原来的配置。";
+        else if (!w.helper) pushMsg += `\n热点已保存，但主机上连热点的服务（lidar-wifi.service）没有在运行，不会去连 ${s.wifiSsid}。`;
+        else pushMsg += `\n本机 WiFi 正在去连热点 ${s.wifiSsid}，结果看上面“热点”一行。`;
+      }
 
       if (!lidarChanged) {
         setMsg(`已保存。${pushMsg}`, "good");
@@ -474,6 +603,10 @@
     const sn = e.target.value.replace(/\D/g, "").slice(0, 2);
     e.target.value = sn;
     if (sn.length === 2) $("lidarIp").value = `${lidarPrefix()}.1${sn}`;
+  });
+  $("mvVia").addEventListener("change", showVia);
+  $("mvPskShow").addEventListener("change", () => {
+    $("mvPsk").type = $("mvPskShow").checked ? "text" : "password";
   });
   $("mvQuality").addEventListener("change", () => {
     showQuality();

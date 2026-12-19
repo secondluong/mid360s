@@ -55,6 +55,11 @@ sudo install -m 600 host-network/t6/Wired-lidar.nmconnection \
 
 sudo nmcli connection reload
 sudo nmcli connection up Wired-lidar
+
+# Hotspot of the settings page's WiFi scheme: scripts/lidar-wifi.service
+# (scripts/wifi_hotspot.py) keeps one more profile, myview-hotspot, as the
+# page says, at autoconnect priority 200; wifi-sta and the board's other WiFi
+# profiles stay as they are and are what the WiFi falls back to.
 # 4G: use the board vendor's ModemManager profile; keep it as the default route.
 ```
 

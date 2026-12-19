@@ -57,7 +57,21 @@ html, body {
 .modal-card h3 { margin: 0; font-size: 15px; }
 .modal-sub { margin: 0; font-size: 12px; opacity: 0.7; }
 .mv-grid { display: grid; grid-template-columns: 1fr 110px; gap: 10px; }
-.mv-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; opacity: 0.95; }
+.mv-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.mv-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; opacity: 0.95; min-width: 0; }
+/* One of the two ways to push: the public server by 4G, the hotspot's by WiFi. */
+.mv-scheme {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 10px;
+  background: rgba(255,255,255,0.02);
+}
+.mv-scheme-title { font-size: 13px; font-weight: 650; }
+.mv-scheme-title small { margin-left: 8px; font-weight: 400; opacity: 0.6; }
+.mv-scheme .mv-note { margin-top: 0; }
 .mv-field input, .mv-field select {
   width: 100%;
   background: #1c2733;

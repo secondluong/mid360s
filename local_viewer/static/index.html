@@ -4,14 +4,14 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>板载点云 · Mid-360</title>
-  <link rel="stylesheet" href="/style.css?v=13" />
+  <link rel="stylesheet" href="/style.css?v=14" />
 </head>
 <body>
   <header class="bar">
     <div class="brand">板载点云</div>
     <div id="conn" class="pill off">未连接</div>
     <div id="ready" class="pill off">等待里程计</div>
-    <button type="button" id="mvBtn" title="激光雷达 IP、MyView 推送地址、测试数据记录">设置</button>
+    <button type="button" id="mvBtn" title="激光雷达 IP、MyView 推送（公网 / WiFi 热点）、测试数据记录">设置</button>
     <div id="mvPill" class="pill idle" title="">MyView 未启用</div>
 
     <div class="dd" id="layerDd">
@@ -86,27 +86,60 @@
       <div class="mv-msg" id="recMsg"></div>
 
       <div class="mv-section">MyView 推送</div>
-      <p class="modal-sub">把轨迹和点云推送到 MyView，由 MyView 在自己的平台上重建点云、画轨迹。</p>
+      <p class="modal-sub">把轨迹和点云推送到 MyView，由 MyView 在自己的平台上重建点云、画轨迹。有两个方案：公网方案经 4G 推到公网服务器；WiFi 方案让本机 WiFi 连上指定的热点，推到热点局域网里的服务器。</p>
 
       <label class="chk mv-row"><input type="checkbox" id="mvEnabled" /> 启用推送</label>
-      <div class="mv-grid">
-        <label class="mv-field">MyView IP
-          <input id="mvHost" placeholder="例如 192.168.1.100" spellcheck="false" />
-          <span class="mv-err" data-for="host"></span>
-        </label>
-        <label class="mv-field mv-port">端口
-          <input id="mvPort" type="number" min="1" max="65535" placeholder="3000" />
-          <span class="mv-err" data-for="port"></span>
-        </label>
-      </div>
       <label class="mv-field">推送路由
         <select id="mvVia">
           <option value="auto">自动切换（优先 WiFi，WiFi 不通时走 4G）</option>
           <option value="wifi">只走 WiFi</option>
           <option value="4g">只走 4G</option>
+          <option value="both">WiFi 和 4G 两路同时推送</option>
         </select>
+        <small id="mvViaNote"></small>
         <span class="mv-err" data-for="via"></span>
       </label>
+
+      <div class="mv-scheme">
+        <div class="mv-scheme-title">公网方案<small>经 4G 推到公网服务器</small></div>
+        <div class="mv-grid">
+          <label class="mv-field">服务器 IP
+            <input id="mvHost" placeholder="例如 115.28.146.55" spellcheck="false" />
+            <span class="mv-err" data-for="host"></span>
+          </label>
+          <label class="mv-field mv-port">端口
+            <input id="mvPort" type="number" min="1" max="65535" placeholder="3000" />
+            <span class="mv-err" data-for="port"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="mv-scheme">
+        <div class="mv-scheme-title">WiFi 方案<small>本机 WiFi 连到这个热点，推到热点局域网里的服务器</small></div>
+        <div class="mv-grid2">
+          <label class="mv-field">热点名称
+            <input id="mvSsid" maxlength="32" placeholder="不填则不改本机 WiFi" spellcheck="false" autocapitalize="off" />
+            <span class="mv-err" data-for="wifiSsid"></span>
+          </label>
+          <label class="mv-field">热点密码
+            <input id="mvPsk" type="password" maxlength="64" autocomplete="new-password" spellcheck="false" />
+            <span class="mv-err" data-for="wifiPsk"></span>
+          </label>
+        </div>
+        <label class="chk mv-row"><input type="checkbox" id="mvPskShow" /> 显示密码</label>
+        <div class="mv-grid">
+          <label class="mv-field">局域网服务器 IP
+            <input id="mvLanHost" placeholder="例如 192.168.1.100" spellcheck="false" />
+            <span class="mv-err" data-for="lanHost"></span>
+          </label>
+          <label class="mv-field mv-port">端口
+            <input id="mvLanPort" type="number" min="1" max="65535" placeholder="3000" />
+            <span class="mv-err" data-for="lanPort"></span>
+          </label>
+        </div>
+        <small class="mv-note">保存后本机 WiFi 就按这个名称和密码去连热点：搜得到就连过去，搜不到时留在原来的 WiFi 上，一搜到就连。局域网服务器 IP 不填时，WiFi 这一路也推到公网服务器（热点能上网才通）。</small>
+      </div>
+
       <label class="mv-field">点云清晰度
         <select id="mvQuality">
           <option value="smooth">流畅（最省流量）</option>
@@ -166,6 +199,6 @@
   <script src="/three.min.js"></script>
   <script src="/walls.js?v=7"></script>
   <script src="/viewer.js?v=79"></script>
-  <script src="/myview.js?v=6"></script>
+  <script src="/myview.js?v=7"></script>
 </body>
 </html>
