@@ -88,6 +88,7 @@ from sensor_msgs.msg import Imu, PointCloud2, PointField
 from std_msgs.msg import Bool, Header, String
 
 from elevator import G, RideDetector
+from node_kill import kill_node
 from sight import BLIND_M, Paces, Sight, far_points, find_wide
 
 RAW_ODOM = os.environ.get("LIO_ODOM_OUT", "/pointlio/raw/odom")
@@ -134,9 +135,15 @@ def record_wanted(flag=None, default=None):
     return RECORD_DEFAULT if default is None else default
 
 SKIP_FIRST = 3         # odometry messages of a new Point-LIO left to settle
+RIDE_RESTART_WAIT_S = 2.2   # a lift ride is known: Point-LIO is restarted this long after. A restart took 4.2–4.9 s
+                            # while `rosnode kill` took 0.7 s to ask and roslaunch waited 2 s (node_kill.py), and
+                            # 2.1 s since. In a car with walls nobody walks off meanwhile, and by then the wearer
+                            # stood still: every Point-LIO started in one was started "on the IMU as it reads"
+                            # (lio_imu.py). Restarted at once, on one replay the wearer was still straightening
+                            # up: it was started on gravity alone and lay 3.1° off where the others lay 2.0°
 KILL_RETRY_S = 6.0
 KILL_GIVE_UP_S = 15.0
-BRIDGE_MAX_S = 20.0    # Point-LIO respawns in about 4 s
+BRIDGE_MAX_S = 20.0    # Point-LIO respawns in about 2 s (4 s until 2026-12-20: node_kill.py)
 RUN_WINDOW_S = 0.5     # that speed is taken over this long: Point-LIO putting itself right is a step of a
                        # metre between two poses, and is not it
 SLOW_RUN = 0.5         # of MAX_SPEED, kept up for SLOW_RUN_S: lost as well. A Point-LIO restarted in mid-walk
@@ -1228,11 +1235,11 @@ class MapFrame:
                     self._ride_ended(0.0)
             b = self.bridge
             if b and b.get("glass") and self.det.slowing and not b["slowing"]:
-                # Behind glass Point-LIO is of no use until the car stands still, and takes 4 s to come up. Asked
+                # Behind glass Point-LIO is of no use until the car stands still, and took 4 s to come up. Asked
                 # for as the car slows, it is there as the doors open; asked for when the car has stopped, the
                 # wearer was 2 m out of the car by then, on the ride recorded, and the pose still in it.
                 rospy.loginfo("[map-frame] the car is slowing — Point-LIO is started again, to come up where it stands still")
-                b["slowing"], b["fresh"] = True, False
+                b["slowing"], b["fresh"], b["stood"] = True, False, False
                 self._restart_for(b, time.monotonic())
 
     def on_scan(self, msg):
@@ -1329,13 +1336,21 @@ class MapFrame:
             "ride": True, "silent": False, "up": [0.0, 0.0, 0.0, 0.0, 0.0, 0],
             # Behind glass: no instance is believed until the car has stopped, and one is started for then
             # (on_imu, _ride_ended).
-            "glass": glass, "slowing": False,
+            "glass": glass, "slowing": False, "stood": False,
+            "kill_at": None,   # when Point-LIO is to be restarted, if that is still to come (tick)
         }
-        self.bridge["killed"] = self.bridge["mono"]
         self.leaving = None
         self.arriving, self.beside = None, []
         self.refit = None
-        self._kill_lio()
+        # In a car with walls the next Point-LIO is wanted when the wearer stands still, not at once: started
+        # RIDE_RESTART_WAIT_S on it is up as it always was (tick). Behind glass nothing it says is gone by
+        # until the car stops, and the one there is of no use either.
+        wait = 0.0 if glass else RIDE_RESTART_WAIT_S
+        self.bridge["killed"] = self.bridge["mono"] + wait
+        if wait:
+            self.bridge["kill_at"] = self.bridge["killed"]
+        else:
+            self._kill_lio()
 
     def _hold(self, now, why, kill, last=None):
         """Point-LIO is going, gone, or not to be believed, and not for a
@@ -1461,6 +1476,7 @@ class MapFrame:
 
     def _restart_for(self, b, now):
         b["killed"], b["old_seen"], b["retried"] = now, now, False
+        b["kill_at"] = None   # one that was still to be asked for (_ride_started) is asked for now
         self._kill_lio()
 
     def _no_pose(self, stamp, p, q):
@@ -1940,7 +1956,8 @@ class MapFrame:
         x, y, z, w = q_mul(q, q_inv(now))
         n = math.hypot(z, w)
         rospy.loginfo("[map-frame] heading taken from %.1f s before the ride: Point-LIO has turned "
-                      "%+.1f° since that the gyro has not", t0 - t, -math.degrees(2 * math.atan2(z, w)))
+                      "%+.1f° since that the gyro has not", t0 - t,
+                      -math.degrees(math.remainder(2 * math.atan2(z, w), 2 * math.pi)))
         return q_mul((0.0, 0.0, z / n, w / n), now), since
 
     def _car_turned(self, since, stamp):
@@ -2062,10 +2079,14 @@ class MapFrame:
         b = self.bridge
         if b:
             b["z"] = z
-            if b.get("glass") and (b["fresh"] or not b["slowing"]):
+            if b.get("glass") and (not b["slowing"] or (b["fresh"] and not b["stood"])):
                 # The instance that came up in the car saw the shaft go by as the last did, and the one asked
                 # for as the car slowed has spoken before it stood. One more, now that nothing moves: the
                 # pose is held as it has been until that one speaks (on_odom).
+                #
+                # Not if the car stood as good as still when it first spoke (RideDetector.standing): the stop
+                # is told when the push is over, and by then that one has seen nothing go by. On a replay it
+                # spoke 0.09 s before the stop was told, was started over for it, and the next was 2.1 s.
                 rospy.loginfo("[map-frame] the car has stopped — Point-LIO is started again where it stands still")
                 b["fresh"] = False
                 self._restart_for(b, time.monotonic())
@@ -2145,9 +2166,13 @@ class MapFrame:
     def _kill_lio(self):
         def run():
             try:
-                subprocess.run(["rosnode", "kill", LIO_NODE], capture_output=True, timeout=15)
+                kill_node(LIO_NODE)
             except Exception as e:
-                rospy.logwarn("[map-frame] rosnode kill %s failed: %s", LIO_NODE, e)
+                rospy.logwarn("[map-frame] could not ask %s to shut down (%s) — rosnode kill instead", LIO_NODE, e)
+                try:
+                    subprocess.run(["rosnode", "kill", LIO_NODE], capture_output=True, timeout=15)
+                except Exception as e:
+                    rospy.logwarn("[map-frame] rosnode kill %s failed: %s", LIO_NODE, e)
         threading.Thread(target=run, daemon=True).start()
 
     def _height(self, z):
@@ -2210,6 +2235,7 @@ class MapFrame:
             if b and not b["fresh"]:
                 if restarted or (b["ride"] and quiet > 1.0 and now - b["mono"] > 1.0):
                     b["fresh"] = True
+                    b["stood"] = bool(b.get("slowing")) and self.det.standing   # behind glass (_ride_ended)
                 elif b["killed"] is not None:
                     b["old_seen"] = now  # the old instance is still talking
                     return
@@ -3077,6 +3103,9 @@ class MapFrame:
                 if not (KEEP_MAP and self.last and not self.lost and quiet > HOLD_AFTER_S):
                     return
                 b = self._hold(now, "Point-LIO has said nothing for %.1f s" % quiet, False)
+            if b.get("kill_at") is not None and now >= b["kill_at"]:
+                b["kill_at"] = None
+                self._kill_lio()
             age = now - b["mono"]
             old_alive = not b["fresh"] and now - b["old_seen"] < 1.0
             smoky = bool(b.get("smoke"))

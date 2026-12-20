@@ -63,7 +63,7 @@ while :; do
     /aft_mapped_to_init:=/replay/raw/odom /Odometry:=/replay/raw/odom /cloud_registered:=/replay/raw/cloud \
     /cloud_registered_body:=/replay/cloud_body /Laser_map:=/replay/map /path:=/replay/path /tf:=/replay/tf \
     >/dev/null 2>&1
-  sleep 2
+  sleep "${LIO_RESPAWN_S:-0.3}"
 done &
 LIO_LOOP=$!
 

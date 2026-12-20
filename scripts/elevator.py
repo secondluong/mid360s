@@ -80,6 +80,7 @@ class RideDetector:
     # The ride
     STOP_FRAC = 0.25     # of top speed: slower than this is stopped
     STOP_V = 0.15        # m/s
+    STAND_V = 0.3        # m/s: a car slowing at 0.6 m/s² has 8 cm to go (standing)
     STOP_HOLD_S = 4.0    # that slow for this long is stopped, pushes or not. Lifts
                          # creep the last of the way: up to 2.6 s on the rides recorded.
     STOP_SETTLE_S = 1.0  # the height is then the one this long after it slowed
@@ -141,6 +142,13 @@ class RideDetector:
     def slowing(self):
         """In a ride, and a good part of its speed gone: the car is coming to its stop (or to one of two)."""
         return self.state == RIDE and self.v * self._sign < self.OUT_STEADY * self._v_top
+
+    @property
+    def standing(self):
+        """In a ride, and its speed as good as gone: as slow as it is when the stop is told once the push is
+        over, and no faster than STAND_V, so that what is left of the way is a hand's breadth."""
+        return self.state == RIDE and (abs(self.v) <= min(max(self.STOP_FRAC * self._v_top, self.STOP_V), self.STAND_V)
+                                       or self.v * self._sign < 0)
 
     def add_pose(self, t, x, y, z):
         """Point-LIO's pose, on the IMU clock, in a frame that survives restarts."""

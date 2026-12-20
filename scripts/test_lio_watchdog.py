@@ -44,6 +44,50 @@ def test_what_a_point_lio_said_before_it_fell_silent_is_not_held_against_the_nex
     assert speed < 0.1 and rng < 0.1
 
 
+def runs_away(watch, uri, since, seconds, tick_at=0.95):
+    """Point-LIO at uri says poses 40 m apart for so long; read once a second. What the watchdog made of each."""
+    out = []
+    for k in range(seconds):
+        for i in range(10):
+            w.samples.append((since + k + 0.1 * i, 40.0 * (10 * k + i), 0.0, 0.0))
+        out.append(watch.tick(since + k + tick_at, uri))
+    return out
+
+
+def test_a_point_lio_that_runs_away_for_three_seconds_is_restarted_and_then_left_for_a_while():
+    w.samples.clear()
+    watch = w.Watch(100.0 - w.COOLDOWN_S)
+    assert watch.tick(100.0, "http://board:41001/") is None            # there it is
+    assert runs_away(watch, "http://board:41001/", 101.0, 3) == [None, None, "400 m/s for 3s"]
+    assert len(w.samples) == 0
+    assert runs_away(watch, "http://board:41001/", 104.0, 1) == [None]        # asked to go, and still saying so
+    assert watch.tick(105.5, "http://board:41002/") is None            # the next one
+    assert runs_away(watch, "http://board:41002/", 106.0, 10) == [None] * 10   # has COOLDOWN_S to find its feet
+
+
+def test_what_one_point_lio_said_is_not_held_against_the_one_started_in_its_place():
+    """map_frame.py restarts it as a lift car slows, two seconds into its running away; the next is up 0.6 s
+    later, before the poses left behind have gone stale."""
+    w.samples.clear()
+    watch = w.Watch(100.0 - w.COOLDOWN_S)
+    assert watch.tick(100.0, "http://board:41001/") is None
+    assert runs_away(watch, "http://board:41001/", 101.0, 2, tick_at=0.3) == [None, None]
+    assert watch.hits == 2
+    # Gone at 103.0, the next registered by 103.3: read at 103.3, the last pose is 0.4 s old and 40 m/s.
+    assert w.speed_and_range(at=103.3)[0] > 300
+    assert watch.tick(103.3, "http://board:41002/") is None
+    assert watch.hits == 0 and len(w.samples) == 0
+
+
+def test_with_no_point_lio_running_nothing_is_judged():
+    w.samples.clear()
+    watch = w.Watch(100.0 - w.COOLDOWN_S)
+    assert watch.tick(100.0, "http://board:41001/") is None
+    assert runs_away(watch, "http://board:41001/", 101.0, 2) == [None, None]
+    assert watch.tick(103.0, None) is None and watch.hits == 0          # it has gone
+    assert watch.tick(104.0, None) is None
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

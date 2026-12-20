@@ -19,6 +19,7 @@ from std_msgs.msg import Bool, Header
 
 os.environ.pop("ELEVATOR_LOG_DIR", None)   # .env's: the tests' rides are not the board's
 import map_frame
+import node_kill
 from elevator import RideDetector
 from map_frame import (ARRIVE_M, BRIDGE_MAX_S, CAR_OUT_M, CAR_OVER, CarWalls, Climb, EXIT_POSES, WALKED_SEEN, WALKED_TRIES, livox_xyz, FLOOR_FIT, FLOOR_SHIFT_M, JOIN_SHIFT_M, FLOOR_WIDE_DEG, IDENTITY, LEVEL_STEP_DEG, LEVEL_WINDOW_S, STUCK_S, Floor,
                        Gyro, MapFrame, Plumb, cloud_xyz, find_floor, heading_off, move_cloud, move_point, q_inv, q_mul,
@@ -840,11 +841,13 @@ class Sent:
 
 
 @contextlib.contextmanager
-def a_node(keep=True, level_new=False, keep_level=False, along_walls=False, smoke=True):
+def a_node(keep=True, level_new=False, keep_level=False, along_walls=False, smoke=True, ride_wait=0.0):
     """A MapFrame as main() makes it, acting on what it sees, with no ROS behind it.
-    Whatever the board's own config/common.env says of these switches."""
+    Whatever the board's own config/common.env says of these switches. ride_wait: how long after a lift ride is
+    known Point-LIO is restarted for it (RIDE_RESTART_WAIT_S; at once, unless that is what is looked at)."""
     was = (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW,
            map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS, map_frame.SMOKE)
+    waited, map_frame.RIDE_RESTART_WAIT_S = map_frame.RIDE_RESTART_WAIT_S, ride_wait
     clock = map_frame.time = Clock()
     rospy.Publisher, rospy.Subscriber = (lambda *a, **k: Sent()), (lambda *a, **k: None)
     map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL = True, keep, level_new, keep_level
@@ -858,6 +861,7 @@ def a_node(keep=True, level_new=False, keep_level=False, along_walls=False, smok
     finally:
         (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP,
          map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS, map_frame.SMOKE) = was
+        map_frame.RIDE_RESTART_WAIT_S = waited
 
 
 class Carried:
@@ -1744,6 +1748,28 @@ def test_a_point_lio_up_before_the_car_behind_glass_has_stopped_is_not_the_one_g
         assert close(dev.shown()[1:3], here[:2], 0.05) and abs(dev.shown()[3] - (dev.off()[2] - 0.2)) < 0.4, dev.shown()
 
 
+def test_a_point_lio_up_as_the_car_behind_glass_comes_to_rest_is_the_one_gone_on_from():
+    # Replayed: the car slowed for 2.0 s and the Point-LIO asked for as it began to was up in 1.9, the car
+    # standing and the stop not yet told. Started over for that, the next spoke 2.1 s after the stop, the
+    # wearer a metre out of the car by then.
+    with a_node() as (m, dev):
+        here = up_behind_glass(m, dev, np.random.default_rng(9))
+        behind_glass(dev, 1.0, 0.0, 0.5, (dev.at[2], 0.0), x=20.0)
+        assert m.det.riding and len(m.kills) == 2 and m.bridge["slowing"] and not m.det.standing, m.kills
+        for _ in range(20):
+            if not m.det.standing:
+                dev.go(0.1, lio=False)
+        assert m.det.riding and m.det.standing
+        dev.restart(yaw0=0.7)
+        dev.go(0.1)
+        assert m.det.riding and m.bridge and m.bridge["fresh"] and m.bridge["stood"]   # heard, and not yet believed
+        assert close(dev.shown()[1:3], here[:2], 0.05)
+        dev.go(3.0)
+        assert not m.det.riding and m.bridge is None and m.leaving and m.leaving["car"] and len(m.kills) == 2
+        assert m.gen == 0 and m.joins == 0
+        assert close(dev.shown()[1:3], here[:2], 0.05) and abs(dev.shown()[3] - (dev.off()[2] - 0.2)) < 0.4, dev.shown()
+
+
 def test_a_floor_come_back_to_behind_glass_is_looked_for_as_far_as_the_wearer_may_have_walked():
     # Recorded: the pose stood in the glass car until the next Point-LIO spoke, 4 s after the stop, the wearer
     # out of the car by then. Looked for within 1.5 m, the floor's walls were "found" at the edge of that
@@ -1785,6 +1811,70 @@ def test_a_landing_walked_before_the_frame_is_level_again_is_no_stairs():
         assert landing is not None and m.stop is landing
         dev.go(10.0, v=(-0.5, 0.0))
         assert m.leaving is None and m.stop is landing and abs(dev.shown()[3] - 12.0) < 0.3, dev.shown()
+
+
+def in_a_car_with_walls(m, dev, rng):
+    """Out of the lobby into a lift car and standing in it. Returns where, in the map."""
+    dev.world = room(rng, 60000)
+    dev.at = (1.5, 2.6, 1.2)
+    dev.restart()
+    dev.first = dev.origin
+    dev.go(20.0)
+    dev.go(5.0, v=(0.5, 0.0))
+    dev.world = a_car(rng, dev.at)
+    dev.go(3.0)
+    return dev.off()
+
+
+def test_in_a_car_with_walls_point_lio_is_restarted_once_the_wearer_stands_still():
+    """A restart took 4.2–4.9 s while it was asked for by `rosnode kill` and roslaunch waited two seconds, and
+    takes 2.1 s since. Asked for as soon as the ride was known, the next Point-LIO came up as the wearer was
+    still straightening up (a replay: started on gravity alone, 3.1° off where the others lay 2.0°)."""
+    with a_node(ride_wait=2.2) as (m, dev):
+        here = in_a_car_with_walls(m, dev, np.random.default_rng(9))
+        m._ride_started(dev.t)
+        began = map_frame.time.monotonic()
+        assert m.bridge and m.bridge["ride"] and not m.kills
+        # The one running talks on in the car as it sets off, 0.4 m out by the time it goes: not gone by.
+        at = dev.raw([dev.at])[0]
+        for k in range(20):
+            dev.go(0.1, pose=(at[0] + 0.02 * k, at[1], at[2] + 0.05 * k))
+        assert m.bridge and not m.bridge["fresh"] and not m.kills and close(dev.shown()[1:3], here[:2], 0.01)
+        dev.go(0.4, pose=(at[0] + 0.4, at[1], at[2] + 1.0))
+        assert len(m.kills) == 1 and 2.2 <= m.kills[0] - began < 2.45, (m.kills, began)
+        dev.go(1.8, lio=False)
+        assert len(m.kills) == 1 and m.bridge and close(dev.shown()[1:3], here[:2], 0.01)
+        # The next is up 4.3 s after the ride was known, as it always was, and is gone on from.
+        dev.restart(yaw0=1.0)
+        dev.go(1.0)
+        assert m.bridge is None and m.leaving and m.leaving["car"] and len(m.kills) == 1 and m.gen == 0
+        assert close(dev.shown()[1:3], here[:2], 0.05), (dev.shown(), here)
+
+
+def test_a_restart_asked_for_before_the_one_for_the_ride_is_due_is_the_only_one():
+    """The one for the ride is still to come, and Point-LIO is restarted for something else (it fell silent in
+    the car): the one that then comes up is not killed when the first was due."""
+    with a_node(ride_wait=2.2) as (m, dev):
+        in_a_car_with_walls(m, dev, np.random.default_rng(9))
+        m._ride_started(dev.t)
+        dev.go(1.0)
+        assert not m.kills and m.bridge["kill_at"] is not None
+        m._restart_for(m.bridge, map_frame.time.monotonic())
+        assert len(m.kills) == 1 and m.bridge["kill_at"] is None
+        dev.go(2.0, lio=False)
+        dev.restart(yaw0=1.0)
+        dev.go(1.0)
+        assert m.bridge is None and len(m.kills) == 1
+
+
+def test_behind_glass_point_lio_is_restarted_as_soon_as_the_ride_is_known():
+    with a_node(ride_wait=2.2) as (m, dev):
+        up_behind_glass(m, dev, np.random.default_rng(9))      # asserts one kill as the ride is known
+        assert m.bridge["kill_at"] is None
+        behind_glass(dev, 1.0, 0.0, 0.5, (dev.at[2], 0.0), x=20.0)
+        assert len(m.kills) == 2 and m.bridge["slowing"]
+        behind_glass(dev, 4.0, 0.0, 0.5, (dev.at[2], 0.0), x=20.0)
+        assert len(m.kills) == 2, m.kills
 
 
 def test_the_pose_held_behind_glass_is_set_upright_by_the_accelerometer():
@@ -2510,6 +2600,83 @@ def test_blind_with_no_map_yet_holds_nothing():
         dev.go(10.0, lio=False)
         assert m.sight.blind and m.smoke is None and m.pub_odom.msgs == []
         assert sight_says(m)["state"] == "blind" and "at" not in sight_says(m)
+
+
+@contextlib.contextmanager
+def a_ros_node(answers=True):
+    """A node as the master knows it: an XML-RPC server that is asked to shut down (said: who asked, and why).
+    answers=False: one that takes the call and says nothing."""
+    import socket
+    import threading
+    import time
+    from xmlrpc.server import SimpleXMLRPCServer
+    said = []
+    if answers:
+        server = SimpleXMLRPCServer(("127.0.0.1", 0), logRequests=False)
+        server.register_function(lambda who, why: said.append((who, why)) or (1, "shutdown", 0), "shutdown")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port, stop = server.server_address[1], server.shutdown
+    else:
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port, stop = server.getsockname()[1], server.close
+
+    class Master:
+        def __init__(self, caller):
+            pass
+
+        def lookupNode(self, name):
+            if name != "/laserMapping":
+                raise node_kill.rosgraph.MasterError("unknown node [%s]" % name)
+            return "http://127.0.0.1:%d/" % port
+
+    old = node_kill.rosgraph.Master, node_kill.WAIT_S
+    node_kill.rosgraph.Master, node_kill.WAIT_S = Master, 0.3
+    try:
+        yield said
+    finally:
+        node_kill.rosgraph.Master, node_kill.WAIT_S = old
+        stop()
+
+
+def test_point_lio_is_asked_to_shut_down_from_this_process():
+    with a_ros_node() as said:
+        assert map_frame.kill_node("/laserMapping").startswith("http://127.0.0.1:")
+        assert len(said) == 1 and said[0][1] == "restart"
+
+
+def test_a_node_the_master_does_not_know_is_not_running_and_nothing_is_asked():
+    with a_ros_node() as said:
+        assert map_frame.kill_node("/replay/lio") is None
+        assert said == []
+
+
+def test_a_node_that_does_not_answer_is_not_waited_for_for_ever():
+    import time
+    with a_ros_node(answers=False):
+        began = time.monotonic()
+        map_frame.kill_node("/laserMapping")
+        assert 0.2 < time.monotonic() - began < 2.0
+
+
+def test_what_point_lio_turned_before_a_ride_is_said_the_short_way_round():
+    """The two orientations a fraction of a degree apart, one of them the other sign of the same turn (q and -q):
+    the log said "+358.3°"."""
+    said = []
+    m = MapFrame.__new__(MapFrame)
+    m.leaving, m.out_m = None, CAR_OUT_M
+    now = quat(0.0, 0.0, 1.0)
+    before = tuple(-c for c in quat(0.0, 0.0, 1.0 + math.radians(1.7)))
+    m.q_hist = [(10.0, before, 9.0)]
+    old = rospy.loginfo
+    rospy.loginfo = lambda fmt, *a: said.append(fmt % a)
+    try:
+        q, since = m._orientation_for_ride(12.0, {"off": now, "stamp": rospy.Time.from_sec(12.0)})
+    finally:
+        rospy.loginfo = old
+    assert since == 10.0 and (close(q, before, 1e-6) or close(q, tuple(-c for c in before), 1e-6))
+    assert len(said) == 1 and "turned -1.7°" in said[0], said
 
 
 if __name__ == "__main__":
