@@ -23,6 +23,7 @@ MAX_SPEED = float(os.environ.get("LIO_MAX_SPEED_MPS", "10"))
 DIVERGE_S = int(os.environ.get("LIO_DIVERGE_S", "3"))
 MAX_RANGE = float(os.environ.get("LIO_MAX_RANGE_M", "5000"))
 COOLDOWN_S = float(os.environ.get("LIO_RESTART_COOLDOWN_S", "30"))
+STALE_S = 1.5   # poses older than this say nothing of the Point-LIO that runs now
 
 samples = collections.deque()
 lock = threading.Lock()
@@ -36,12 +37,20 @@ def on_odom(msg):
             samples.popleft()
 
 
-def speed_and_range():
+def speed_and_range(at=None):
+    """Point-LIO's speed over its last second and how far from its origin it
+    is, or (None, None) when it has said too little — or nothing of late.
+
+    Its last poses stay here when it falls silent: in smoke it says a few and
+    stops (2026-12-20), and when it is killed for another reason (map_frame.py,
+    the memory guard) the ones it said while it ran away are the last. Read
+    again every second they were three "hits" in three seconds, and the
+    Point-LIO killed was the one just started in its place."""
     # Under the lock: iterating while on_odom appended ended the watchdog
     # ("deque mutated during iteration"), and nothing restarts it.
     with lock:
         recent = list(samples)
-    if len(recent) < 2:
+    if len(recent) < 2 or (time.monotonic() if at is None else at) - recent[-1][0] > STALE_S:
         return None, None
     now, *pos = recent[-1]
     old = next((s for s in recent if s[0] >= now - 1.0), recent[0])
@@ -72,6 +81,7 @@ def main():
             continue
         speed, rng = speed_and_range()
         if speed is None:
+            hits = 0
             continue
         if rng > MAX_RANGE:
             reason = f"{rng:.0f} m from origin"

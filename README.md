@@ -636,6 +636,89 @@ curl -I https://<MyView主机>:3000
   流畅约 1.2 MB/分钟、标清约 3、高清约 7、超清约 18.5。商场里面大，每帧点数会更多，以窗口里写的实际流量为准。
 - 构建时 github 克隆失败：在 `.env` 里换镜像仓库，或可信网络下 `GIT_SSL_NO_VERIFY=1`
 
+## 浓烟（激光看不见时）
+
+**实测（2026-12-20，真火浓烟，从同一个门进出三次，各 85 / 64 / 499 秒）**：浓烟里 Mid-360 在 0.5 m 以外**一个点都没有**
+（平时每帧 7000–14000 个，六趟无烟录包约 70 分钟里最少 1804 个，含镜面不锈钢电梯）；只剩贴着窗口 0.1–0.3 m 的几百个烟点，
+雷达自己的“烟尘”标记一次也没置位。进出烟的过渡不到 1–2 秒。Point-LIO 没有点就只剩 IMU 积分，几秒内飞出去几十米到几万米，
+发散看门狗把它杀掉、重启、再飞……那天 MyView 上的轨迹就是这么乱的。
+
+所以烟里**定不了位**，软件做的是四件能确定做到的事（`scripts/sight.py`、`scripts/map_frame.py`）：
+
+1. **认出进烟**：连续 5 帧（0.5 秒）0.5 m 以外不到 300 个点 → “看不见”。连续 10 帧（1 秒）1500 个点以上 → “又看得见了”。
+   录包上三次进烟、三次出烟都认出，没有多认一次；六趟无烟录包一次也没误报。
+2. **烟里不乱发位置**：位置停在进烟那一刻（激光最后一次看得见时）的地方，朝向跟着陀螺转，10 Hz 照发；
+   Point-LIO 这时说什么都不信，也不画图。图的名字和 `mapSession` 不变，MyView 不清图。
+3. **显示“烟中”**：话题 `/pointlio/sight`（JSON，每秒一条）说现在看不看得见、进烟多久、数到多少步、估计走了多远。
+   `:8080` 页面底部出红色横幅“烟中：激光看不见，已 1 分 23 秒 · 位置停在进烟处 · 约走了 65 步，离进烟处不超过 28 m”，
+   图上以进烟处为圆心画一个橙色的圈（半径 = 估计走过的路程，人在圈里）。`relay.py` 把同样的内容作为 `sight` 消息发给 MyView，
+   **MyView 那边要照 [docs/myview-sight.md](docs/myview-sight.md) 改页面才会显示**（不改也不会出错，只是看到人停在门口）。
+4. **出烟后对回原图**：激光又看得见 → 重启 Point-LIO（烟里那个实例的图是废的）→ 新实例看到的墙在进烟前画的图里**全向搜索**
+   （任意朝向、进烟处周围 `1.2 × 估计路程 + 3 m` 以内，最多 50 m）→ 找到就把位置和朝向一次跳过去，接着原图画。
+   要求：看到的墙 75% 以上对得上，而且比第二好的位置高出 12 个百分点以上（两个地方长得一样就不认，继续等）。
+   3 分钟（`MAP_SMOKE_GIVE_UP_S`）还找不到 = 出来的地方以前没画过 → 另起一张新图。
+
+步数和路程是按加速度计数的（`sight.py` 的 `Paces`），只用来画那个圈：那天无烟的三段对照激光，正常走记 40 m（激光 37 m），
+走走停停时记 77 m（激光 62 m）和 14 m（激光 8 m），都偏大，所以当“最远不超过”用。它**不是位置**：烟里朝哪走的不知道。
+
+### 验证
+
+把 12-20 的录包（18 分钟，三次进出烟）在隔离容器里按原速重放一遍（`replay-walk.sh`，`REPLAY_WATCHDOG=true`）：
+
+| | 第一次 | 第二次 | 第三次 |
+|---|---|---|---|
+| 烟中时长 | 85 s | 64 s | 499 s |
+| 烟中发出的位置 | 842 个，全在一个点上 | 636 个，同上 | 4955 个，同上 |
+| 烟里数到的步数 / 估计路程 | 65 步 / 28 m | 78 步 / 30 m | 594 步 / 237 m |
+| 又看得见 → 对回原图 | 13.1 s | 13.7 s | 13.7 s |
+| 对回时离进烟处 | 1.7 m | 13.4 m（这 14 秒里人已经走开了） | 4.3 m |
+| 新 Point-LIO 接上时朝向差 | 5.0° | 3.5° | 73.5°（陀螺带了 8 分钟） |
+| 对上的墙 / 第二好的位置 | 99% / 75% | 99% / 66% | 99% / 65% |
+| 对回后和现场轨迹相差（中位 / 最大） | 0.04 / 0.06 m | 0.05 / 0.72 m | 0.09 / 0.10 m |
+| 对回后朝向相差（中位） | 0.2° | 0.3° | 0.1° |
+
+“现场轨迹”是那天板子上 Point-LIO 出烟后各自的轨迹，离线按墙对到第一张图上。整趟只有一张图（原来那天换了很多次）。
+烟里 Point-LIO 被发散看门狗杀了 7 次，都不影响发出去的位置。另外用 12-16 的镜面电梯录包（四段乘梯、无烟）重放：
+全程“看得见”（轿厢里每帧最少 3538 个点），四段乘梯照常认出，终点离起点 0.05 m（改之前重放是 0.04 m）。
+
+单元测试：`scripts/test_sight.py`（判断、计步、全向搜索）、`scripts/test_map_frame.py` 的 “Smoke” 一节（烟中停住、出烟对回、
+又进烟、对回前 Point-LIO 再重启、出到没画过的地方、两个长得一样的院子不认、开关）、`scripts/test_lio_watchdog.py`、
+`relay/test_relay_sight.py`、`local_viewer/test_sight_page.py`。
+
+### 限制（要知道的）
+
+- **烟里人在哪个房间不知道**。位置停在进烟处，只有那个圈。要在烟里定位得加不怕烟的传感器（毫米波雷达、UWB），软件做不到。
+- **出烟后约 13–14 秒位置才对**：认出看得见 1 秒 + Point-LIO 重启 4 秒 + 等它稳 8 秒 + 搜索 1–2 秒。这段时间页面显示
+  “已出烟，正在对回原图”，位置仍停在进烟处（第二次出烟时人已经走出 13 m）。
+- 出来的地方进烟前**没走过**（另一个门、另一层）就对不回来，3 分钟后另起新图，MyView 清图重画。进烟前在门外多走几步、
+  把周围扫一遍，出来就容易对上。
+- 出来的地方和别处**长得一样**（两条一样的走廊）时不认，一直等到看见能区分的东西；3 分钟内等不到同上。
+- 烟里坐电梯、上下楼梯不跟：高度也停在进烟时的。对图只在进烟那层和高度最近的另外两层里找。
+- 激光窗口被整个挡住（布、贴墙）也是 0 个点，也会显示“烟中”。
+- 进烟前至少要有一张图（开机后正常走过一段）。开机就在烟里：只显示“激光看不见，还没有地图”，没有位置。
+- 重放时新起的 Point-LIO 地图歪了 6–8°（重放里 `lio_imu.py` 没赶上静止开机，没给它种重力），靠出烟后按加速度计摆平仍然对上了；
+  板子上正常是种了重力的，歪 1–3°。
+
+### 开关（`config/common.env`）
+
+- `MAP_SMOKE=true`（默认；要 `ELEVATOR_GUARD=true` 且 `MAP_KEEP_ON_RESTART` 没关）。`false`：和以前一样，烟里当成普通的 Point-LIO 重启。
+  `/pointlio/sight` 照发。
+- `MAP_SMOKE_GIVE_UP_S=180`：出烟后这么久对不回原图就另起新图。`0`：永不另起，位置一直停在进烟处。
+- `SIGHT_TO_MYVIEW=true`：往 MyView 发 `sight` 消息。
+- 想看每次搜索的输入：`MAP_SMOKE_DUMP=/某个目录`（每次搜索存一个 npz：原图的墙格、新看到的墙、各候选位置的得分）。
+
+日志（`docker logs myview-lidar-bridge-ros | grep -a smoke`）：
+
+```
+[map-frame] the lidar sees nothing (0 points of a scan from 0.5 m or further) — smoke: the pose is held where the device was last seen from, …
+[map-frame] the lidar sees again after 85 s (65 steps, about 28 m walked meanwhile) — Point-LIO is started afresh, …
+[map-frame] Point-LIO is back 4.1 s after the lidar saw again — what it sees is looked for in the map drawn before the smoke, …
+[map-frame] out of the smoke: the map drawn before is found again 13 s after the lidar saw, the device 1.7 m from where it went in 98 s before (99% of the walls seen fit there, 75% at the next best place)
+```
+
+顺带修了发散看门狗（`lio_watchdog.py`）：Point-LIO 不出声之后，它每秒把留下的那几个旧位姿再算一遍，三秒凑够“连续三次超速”，
+杀掉的是刚起来的新实例。现在超过 1.5 秒的旧位姿不算。
+
 ## Point-LIO 中途重启（任务中不清图）
 
 Point-LIO 一重启，它的坐标系就从重启那一刻设备所在的位置和朝向重新开始。以前这会换 `mapSession`，MyView 清空重画。
@@ -809,6 +892,7 @@ docker exec myview-lidar-bridge-ros python3 /opt/myview-relay/scripts/compare_wa
 │                      → /pointlio/cloud_registered │
 │   （ELEVATOR_GUARD 开启时经 map_frame.py 转发）    │
 │  wall_map.py  → /pointlio/walls（实墙，直线段）     │
+│  map_frame.py → /pointlio/sight（激光看不看得见：浓烟）│
 │  local_viewer → http://<WiFi IP>:8080（主显示）     │
 │  relay.py → MyView /ws/lidar（可选，默认关）        │
 └───────────────────────────────────────────────────┘

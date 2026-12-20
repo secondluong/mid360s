@@ -17,6 +17,11 @@
 # mid-walk does to the map, without waiting for one to happen. Run the same
 # bags once without and once with, and compare the two with compare_walks.py.
 #
+# REPLAY_WATCHDOG=true runs lio_watchdog.py on the replayed Point-LIO as the
+# live one has it: a walk through smoke, where Point-LIO runs away and is
+# killed for it. What map_frame.py says of the lidar's sight (/replay/sight)
+# is printed as it changes.
+#
 # REPLAY_LIO_BIN=/path/to/pointlio_mapping runs that build of Point-LIO
 # instead of the installed one (a patch being tried).
 #
@@ -64,15 +69,21 @@ LIO_LOOP=$!
 
 LIO_NODE="${NODE}" LIO_ODOM_OUT=/replay/raw/odom LIO_CLOUD_OUT=/replay/raw/cloud \
   RELAY_ODOM_TOPIC=/replay/odom RELAY_CLOUD_TOPIC=/replay/cloud RELAY_IMU_TOPIC=/replay/imu \
-  DRIVER_CLOUD_TOPIC=/replay/lidar \
+  DRIVER_CLOUD_TOPIC=/replay/lidar SIGHT_TOPIC=/replay/sight \
   ELEVATOR_GUARD="${REPLAY_GUARD:-true}" ELEVATOR_LOG_DIR="${REPLAY_LOG_DIR:-}" \
   python3 -u "${SCRIPTS}/map_frame.py" __name:=replay_map_frame 2>&1 | grep --line-buffered -a "map-frame" &
 
+if [ "${REPLAY_WATCHDOG:-false}" = "true" ]; then
+  LIO_NODE="${NODE}" LIO_ODOM_OUT=/replay/raw/odom python3 -u "${SCRIPTS}/lio_watchdog.py" __name:=replay_lio_watchdog \
+    2>&1 | grep --line-buffered -a "lio-watchdog" &
+fi
+
 python3 - <<'PY' &
-import bisect, math, os, subprocess, time
+import bisect, json, math, os, subprocess, time
 import rospy
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu
+from std_msgs.msg import String
 
 rospy.init_node("replay_walk", anonymous=True, disable_signals=True)
 rows = []
@@ -120,6 +131,19 @@ def tilts(window=8.0):
     return out
 
 
+sight = [None]
+
+
+def on_sight(m):
+    said = json.loads(m.data)
+    if said["state"] != sight[0] and (sight[0] or said["state"] != "clear"):
+        more = {k: said[k] for k in ("seconds", "steps", "walked", "out", "last") if k in said}
+        print("%.1f s into the walk the lidar is %s %s" % (rows[-1][0] - rows[0][0] if rows else 0.0, said["state"],
+                                                        json.dumps(more) if more else ""), flush=True)
+    sight[0] = said["state"]
+
+
+rospy.Subscriber("/replay/sight", String, on_sight, queue_size=20)
 rospy.Subscriber("/replay/raw/odom", Odometry, on_raw, queue_size=500)
 rospy.Subscriber("/replay/imu", Imu, lambda m: imu.append(
     (m.header.stamp.to_sec(), m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z)), queue_size=2000)
@@ -164,7 +188,7 @@ rosbag play --quiet "${BAGS[@]}" /livox/lidar:=/replay/lidar /livox/imu:=/replay
   /pointlio/raw/odom:=/replay/live_odom /pointlio/odom:=/replay/live_odom >/dev/null 2>&1
 wait "${LOGGER}"
 kill "${LIO_LOOP}" 2>/dev/null
-for n in "${NODE}" /replay_map_frame /replay_lio_imu; do   # one at a time: given one it does not know, it kills none
+for n in "${NODE}" /replay_map_frame /replay_lio_imu /replay_lio_watchdog; do   # one at a time: given one it does not know, it kills none
   rosnode kill "${n}" >/dev/null 2>&1
 done
 wait

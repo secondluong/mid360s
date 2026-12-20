@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Whether the lidar sees anything, and where the device is once it does again.
+
+In the smoke of a real fire the Mid-360 gets nothing back from beyond its own
+blind half metre. Recorded on 2026-12-20, three stays of 88 s, 66 s and 508 s
+through one door: a scan holds 20000 points, of which 7000–14000 came back from
+0.5 m or further in clear air (never fewer than 1300 there, nor than 1800 in
+70 minutes of six earlier walks, lifts lined with polished steel among them),
+and in the smoke none — for the whole of the two later stays, and a few
+hundred at 1–2 m for seconds at a time in the first. What is left is 350–700
+points a scan at 0.1–0.3 m, all round the lidar: the smoke itself. The lidar's
+own mark for rain, fog and dust (tag bits 2–3) was set on not one of them, so
+there is nothing to sort: a scan sees, or it does not. It goes within a second,
+walking through the door, and comes back as fast.
+
+Point-LIO is fed none of those points (its blind is the same 0.5 m), says
+nothing while there are none, and what it says once a few come back is not a
+pose: that day it left at 11–58 m/s thirteen times and the map was never found
+again. So map_frame.py goes by this instead: blind, the pose is held where it
+was last seen from and Point-LIO is neither believed nor restarted; seeing
+again, Point-LIO is started afresh and its map laid on the one drawn before,
+wherever within reach that fits (find_wide).
+
+What cannot be had from this lidar and its IMU is where in the smoke the wearer
+is. Steps counted off the accelerometer and turned by the gyro came out 6.5 m,
+10 m and 15 m from where the wearer did, after 31 m, 240 m and 31 m walked, and
+the gyro's own bias changed by 0.3 °/s in the long stay (100° by its end). So
+only how far has been walked is said (Paces), which is how far from the door at
+the very most.
+"""
+
+import math
+
+import numpy as np
+
+BLIND_M = 0.5          # Point-LIO's own blind (config/mid360.yaml): nearer than this it takes no point
+
+
+def far_points(xyz):
+    """How many points of a scan (n, 3), the lidar's own frame, came back from
+    BLIND_M or further. A beam that came back from nowhere is at (0, 0, 0)."""
+    xyz = np.asarray(xyz, np.float32)
+    return int(np.count_nonzero(np.einsum("ij,ij->i", xyz, xyz) >= BLIND_M * BLIND_M))
+
+
+class Sight:
+    """Blind or seeing, by how many points of each scan came back from BLIND_M
+    or further.
+
+    Blind at fewer than LOW for LOW_SCANS scans running; seeing again at HIGH
+    or more for HIGH_SCANS running. Between the two it stays what it was: the
+    few hundred points that thin smoke lets through for a second are no view,
+    and 1300 in clear air are one. On the recording above this says blind
+    0.5–1.5 s after the door each time, and seeing 1 s after the way out, and
+    nothing else in between; on the six earlier walks, never blind.
+
+    A lidar covered over (a hand, a bag, laid face down) reads the same, and is
+    as blind.
+    """
+
+    LOW = 300
+    LOW_SCANS = 5
+    HIGH = 1500
+    HIGH_SCANS = 10
+    GAP_S = 1.0        # scans this far apart are not a run of them
+
+    def __init__(self):
+        self.blind = False
+        self.far = None      # of the last scan
+        self.t = None        # its time
+        self.since = None    # when it went blind, or came to see again
+        self.good_t = None   # the last scan that saw (HIGH or more)
+        self.n = 0           # scans running that say the other
+
+    def add(self, t, far):
+        """A scan at t with `far` points from BLIND_M on. Returns "blind" or
+        "sees" when that changes, else None."""
+        if self.t is not None and not 0.0 <= t - self.t < self.GAP_S:
+            self.n = 0
+        self.t, self.far = t, far
+        if far >= self.HIGH:
+            self.good_t = t
+        if self.blind:
+            self.n = self.n + 1 if far >= self.HIGH else 0
+            if self.n >= self.HIGH_SCANS:
+                self.blind, self.n, self.since = False, 0, t
+                return "sees"
+        else:
+            self.n = self.n + 1 if far < self.LOW else 0
+            if self.n >= self.LOW_SCANS:
+                self.blind, self.n, self.since = True, 0, t
+                return "blind"
+        return None
+
+
+class Paces:
+    """Steps, counted off the accelerometer, and how far they went.
+
+    The length of the accelerometer's reading swings once a step. A fast
+    average of it (0.08 s) less a slow one (1 s): a step is counted each time
+    that comes up through +SWING having been under -SWING, not within
+    APART_S of the last. A step's length goes by how hard it swung, as found
+    against the lidar in the clear air of the recording above: 0.97 · (swing
+    in g)^0.6 m, between 0.1 and 0.8 m — 0.68 m at a brisk walk, 0.25–0.4 m
+    groping about.
+
+    Good for how far was walked, not for where to (see the module).
+    Against the lidar in the clear air of that day: 40 m for 37 m at a
+    walk; 77 m for 62 m and 14 m for 8 m with much standing about and
+    turning on the spot. More, not less: as the most the wearer can be
+    from where he went into the smoke it errs the safe way. In the three
+    stays it made 65, 78 and 594 steps, 28 m, 30 m and 237 m.
+    """
+
+    G = 9.81
+    SWING = 0.04 * G
+    APART_S = 0.3
+    FAST_S = 0.08
+    SLOW_S = 1.0
+
+    def __init__(self):
+        self.n = 0           # steps so far
+        self.m = 0.0         # and metres
+        self.t = None
+        self.fast = self.slow = None
+        self.armed = False
+        self.last = -1e9
+        self.hi = self.lo = 0.0
+
+    def add(self, t, a):
+        """The length of an accelerometer sample at t, m/s²."""
+        dt = t - self.t if self.t is not None else 0.0
+        self.t = t
+        if self.fast is None or not 0.0 <= dt < 0.2:
+            self.fast = self.slow = a     # the first, or samples lost
+            self.armed, self.hi, self.lo = False, 0.0, 0.0
+            return
+        self.fast += min(dt / self.FAST_S, 1.0) * (a - self.fast)
+        self.slow += min(dt / self.SLOW_S, 1.0) * (a - self.slow)
+        s = self.fast - self.slow
+        self.hi, self.lo = max(self.hi, s), min(self.lo, s)
+        if s < -self.SWING:
+            self.armed = True
+        if self.armed and s > self.SWING and t - self.last > self.APART_S:
+            self.n += 1
+            self.m += min(0.8, max(0.1, 0.97 * ((self.hi - self.lo) / self.G) ** 0.6))
+            self.armed, self.last, self.hi, self.lo = False, t, s, s
+
+
+def _size(n):
+    """The next size at or over n that the FFT is quick at (2^a 3^b 5^c)."""
+    while True:
+        m = n
+        for p in (2, 3, 5):
+            while m % p == 0:
+                m //= p
+        if m == 1:
+            return n
+        n += 1
+
+
+def find_wide(old_xy, new_xy, pivot, reach_m, view_m=16.0, cell=0.4, step_deg=3.0, most=4,
+              apart_deg=10.0, apart_m=2.0):
+    """Where wall points seen now could lie on the walls drawn before, looked
+    for all the way round and as far as reach_m: [(share, yaw rad about pivot,
+    dx, dy), …], best first, at most `most` of them and no two within
+    apart_deg and apart_m of one another.
+
+    old_xy (n, 2): the walls drawn before. new_xy (m, 2): those seen now,
+    by a device at pivot (x, y), in the same frame but laid there by guess —
+    the device may be reach_m from where it is taken to be, and facing any
+    way. Of the new ones only those within view_m of the device are gone by.
+    share: how much of what is seen now lands on what was drawn, 0–1, on a
+    grid of `cell` m, which is coarse: a place found here is looked at again
+    on a finer one (map_frame.find_floor) before it is believed.
+
+    Both are laid on grids about pivot and correlated at every heading
+    step_deg apart, every shift at once by the FFT. On an A55 that takes
+    4.3 s at a reach of 50 m (120 headings on a grid of 360 × 360), 1.6 s at
+    30 m and 0.5 s at 10 m; numpy lets go of the interpreter meanwhile (a
+    200 Hz callback beside it ran 6 ms late at worst).
+    """
+    pivot = np.asarray(pivot, np.float64)[:2]
+    new = np.asarray(new_xy, np.float64) - pivot
+    new = new[np.hypot(new[:, 0], new[:, 1]) < view_m]
+    old = np.asarray(old_xy, np.float64) - pivot
+    half = reach_m + view_m + cell
+    old = old[(np.abs(old) < half).all(axis=1)]
+    if not len(new) or not len(old):
+        return []
+    n = _size(int(math.ceil(2 * half / cell)) + 2)
+    mid = n // 2
+
+    def grid(xy):
+        ij = np.floor(xy / cell).astype(np.int64) + mid
+        ok = (ij >= 0).all(axis=1) & (ij < n).all(axis=1)
+        g = np.zeros((n, n), np.float32)
+        g[ij[ok, 0], ij[ok, 1]] = 1
+        return g
+
+    a = grid(old)
+    # A cell either way counts half: a wall is on the edge between two as often as not.
+    near = np.maximum.reduce([a, np.roll(a, 1, 0), np.roll(a, -1, 0), np.roll(a, 1, 1), np.roll(a, -1, 1)])
+    fa = np.fft.rfft2(np.maximum(a, 0.5 * near))
+    m = int(reach_m / cell)
+    idx = np.r_[n - m:n, 0:m + 1]        # shifts of -m … m cells sit at the corners of the correlation
+    shifts = np.arange(-m, m + 1) * cell
+    # No further than reach_m in all, not reach_m each way.
+    within = np.hypot(shifts[:, None], shifts[None, :]) <= reach_m + cell
+    found = []
+    for deg in np.arange(0.0, 360.0, step_deg):
+        th = math.radians(deg)
+        rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+        b = grid(new @ rot.T)
+        total = float(b.sum())
+        if total < 1:
+            continue
+        corr = np.fft.irfft2(fa * np.conj(np.fft.rfft2(b)), s=(n, n))[np.ix_(idx, idx)]
+        corr[~within] = 0.0
+        # The few best of this heading: the second best place may be at the same heading (a building
+        # with two wings alike).
+        flat = np.argpartition(corr.ravel(), -most)[-most:]
+        for k in flat:
+            i, j = divmod(int(k), corr.shape[1])
+            found.append((float(corr[i, j]) / total, th, float(shifts[i]), float(shifts[j])))
+    found.sort(reverse=True)
+    out = []
+    for f in found:
+        if all(abs((f[1] - o[1] + math.pi) % (2 * math.pi) - math.pi) > math.radians(apart_deg)
+               or math.hypot(f[2] - o[2], f[3] - o[3]) > apart_m for o in out):
+            out.append(f)
+            if len(out) >= most:
+                break
+    return out

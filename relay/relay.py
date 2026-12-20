@@ -123,6 +123,14 @@ ODOM_TOPIC    = env("RELAY_ODOM_TOPIC",  "/pointlio/odom")
 WALL_TOPIC    = env("WALL_TOPIC", "/pointlio/walls")
 WALLS_TO_MYVIEW = env_bool("WALLS_TO_MYVIEW", False)
 
+# Whether the lidar sees (scripts/map_frame.py, scripts/sight.py): in smoke it
+# does not, and the pose MyView is sent stays where the wearer went into it.
+# Sent on, so MyView can say so instead of showing a man standing at a door
+# (docs/myview-sight.md). A MyView that does not know the message leaves it.
+SIGHT_TOPIC   = env("SIGHT_TOPIC", "/pointlio/sight")
+SIGHT_TO_MYVIEW = env_bool("SIGHT_TO_MYVIEW", True)
+SIGHT_CLEAR_EVERY_S = 10.0   # said again this often while it sees; every second while it does not
+
 # Backpressure: drop cloud frames if the WebSocket can't keep up. Same
 # policy the C++ bridge uses — keep the latest N, discard older.
 MAX_QUEUED_FRAMES = int(env("RELAY_MAX_QUEUED_FRAMES", "4"))
@@ -931,7 +939,14 @@ class Relay:
         self._walls = walls.WallBook()
         self._walls_lock = threading.Lock()
         self._walls_owed = False
-        sender.greeting = self.walls_so_far
+        # Whether the lidar sees, as map_frame.py last said it.
+        self._sight: Optional[dict] = None
+        self._sight_sent = (None, 0.0)      # the state MyView was told last, and when
+        sender.greeting = self.greeting
+
+    def greeting(self) -> list:
+        """What a MyView that has just connected is told first."""
+        return self.walls_so_far() + self.sight_now()
 
     def _rebase_session(self, reason: str):
         session_id, reason, changed_at = self.session.bump(reason)
@@ -975,6 +990,43 @@ class Relay:
                                             said.get("floors") or [], news),
                              separators=(",", ":"))
         self.sender.post_text(txt)
+
+    # — whether the lidar sees → JSON —
+
+    def _sight_out(self, said: dict) -> str:
+        out = {"type": "sight", "v": 1, "session": self.session.current()}
+        for k in ("state", "t", "far", "at", "seconds", "steps", "walked", "out", "last"):
+            if k in said:
+                out[k] = said[k]
+        if said.get("frame") != self._odom_frame:
+            out.pop("at", None)       # a place in a map that is not the one the poses are of
+        return json.dumps(out, separators=(",", ":"))
+
+    def sight_now(self) -> list:
+        """The last said of the lidar's sight, as the message for MyView."""
+        said = self._sight
+        return [self._sight_out(said)] if SIGHT_TO_MYVIEW and said else []
+
+    def on_sight(self, msg: StringMsg):
+        """map_frame.py says it every second and as it changes. Sent on as it
+        changes, every second while the lidar does not see (the seconds and
+        steps in there count up), and now and then while it does: a page
+        opened late, or one that missed the change, is not left saying 烟中."""
+        try:
+            said = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(said, dict) or said.get("state") not in ("clear", "blind", "finding"):
+            return
+        self._sight = said
+        if not SIGHT_TO_MYVIEW:
+            return
+        state, at = self._sight_sent
+        now = time.monotonic()
+        if said["state"] == state == "clear" and now - at < SIGHT_CLEAR_EVERY_S:
+            return
+        self._sight_sent = (said["state"], now)
+        self.sender.post_text(self._sight_out(said))
 
     def on_recalibrate(self, msg: BoolMsg):
         if not msg.data:
@@ -1234,6 +1286,7 @@ def main():
     rospy.loginfo("  live cloud        = %s: %.1f Hz, one point per %.2f m, <= %d pts/frame",
                   myview_settings.cloud_quality(SETTINGS), CLOUD_HZ, CLOUD_VOXEL, CLOUD_MAX_POINTS)
     rospy.loginfo("  walls             = %s", "sent (%s)" % WALL_TOPIC if WALLS_TO_MYVIEW else "not sent (WALLS_TO_MYVIEW)")
+    rospy.loginfo("  lidar's sight     = %s", "sent (%s)" % SIGHT_TOPIC if SIGHT_TO_MYVIEW else "not sent (SIGHT_TO_MYVIEW)")
     rospy.loginfo("  bridge_token      = %s",
                   "<set>" if BRIDGE_TOKEN else "<empty: relying on LAN-trust>")
     rospy.loginfo(
@@ -1314,6 +1367,7 @@ def main():
     # What changed, and (latched) all of it so far for a relay that starts later.
     rospy.Subscriber(WALL_TOPIC, StringMsg, relay.on_walls, queue_size=50)
     rospy.Subscriber(WALL_TOPIC + "/all", StringMsg, lambda m: relay.on_walls(m, True), queue_size=2)
+    rospy.Subscriber(SIGHT_TOPIC, StringMsg, relay.on_sight, queue_size=10)
 
     heartbeat = StatusHeartbeat(sender, relay)
     heartbeat.start()

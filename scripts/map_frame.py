@@ -54,6 +54,14 @@ MyView is not told to start again, so what it has drawn it keeps.
 An instance started in mid-walk is not as good as one started lying still: see
 README, "Point-LIO 中途重启".
 
+In smoke the lidar sees nothing at all, Point-LIO with it, and there is no
+instance to restart that would: the pose is held where the device was last
+seen from, Point-LIO is left alone, and /pointlio/sight says so. Once the
+lidar sees again Point-LIO is started afresh and its map looked for in the
+one drawn before, all the way round and as far as the wearer may have walked
+(_into_smoke, _out_of_smoke, _find_the_map; sight.py for what was measured).
+MAP_SMOKE=false leaves it as any other restart.
+
 ELEVATOR_GUARD=watch runs the detector and logs what it would do, but changes
 nothing. ELEVATOR_LOG_DIR keeps what the detector was fed, for replay_ride.py.
 
@@ -65,6 +73,7 @@ MyView clears what it had drawn.
 
 import collections
 import glob
+import json
 import math
 import os
 import struct
@@ -76,9 +85,10 @@ import numpy as np
 import rospy
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, PointCloud2, PointField
-from std_msgs.msg import Bool, Header
+from std_msgs.msg import Bool, Header, String
 
 from elevator import G, RideDetector
+from sight import BLIND_M, Paces, Sight, far_points, find_wide
 
 RAW_ODOM = os.environ.get("LIO_ODOM_OUT", "/pointlio/raw/odom")
 RAW_CLOUD = os.environ.get("LIO_CLOUD_OUT", "/pointlio/raw/cloud_registered")
@@ -86,12 +96,17 @@ OUT_ODOM = os.environ.get("RELAY_ODOM_TOPIC", "/pointlio/odom")
 OUT_CLOUD = os.environ.get("RELAY_CLOUD_TOPIC", "/pointlio/cloud_registered")
 IMU_TOPIC = os.environ.get("RELAY_IMU_TOPIC", "/livox/imu")
 SCAN_TOPIC = os.environ.get("DRIVER_CLOUD_TOPIC", "/livox/lidar")   # the lidar's own scans (CarWalls)
+SIGHT_TOPIC = os.environ.get("SIGHT_TOPIC", "/pointlio/sight")   # whether the lidar sees, as JSON (_sight_said)
 LIO_NODE = os.environ.get("LIO_NODE", "/laserMapping")
 ACT = os.environ.get("ELEVATOR_GUARD", "watch") == "true"
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
 ALONG_WALLS = ACT and os.environ.get("MAP_ALONG_WALLS", "false") == "true"   # off: see _along_walls
 LEVEL_NEW = ACT and os.environ.get("MAP_LEVEL_NEW", "false") == "true"     # off: see _begun
 KEEP_MAP = ACT and os.environ.get("MAP_KEEP_ON_RESTART", "true") != "false"   # see _hold
+SMOKE = KEEP_MAP and os.environ.get("MAP_SMOKE", "true") != "false"          # see _into_smoke
+SMOKE_GIVE_UP_S = float(os.environ.get("MAP_SMOKE_GIVE_UP_S", "180"))   # out of the smoke this long and the map drawn
+                       # before not found again: a new one is begun (_find_the_map). 0: never, the pose stays held
+SMOKE_DUMP = os.environ.get("MAP_SMOKE_DUMP", "")   # a folder: what each search for the map was given, to look at after
 MAX_SPEED = float(os.environ.get("LIO_MAX_SPEED_MPS", "10"))   # as lio_watchdog.py: faster is Point-LIO lost
 MAX_RANGE = float(os.environ.get("LIO_MAX_RANGE_M", "5000"))   # as lio_watchdog.py: further from where its map began
 CAR_MAX_M = float(os.environ.get("ELEVATOR_CAR_MAX_M", "3.5"))   # the most a lift car may reach: RideDetector.__init__
@@ -155,6 +170,15 @@ LEVEL_WINDOW_S = 16    # by what the accelerometer read over the last so many se
 LEVEL_STEP_DEG = 0.2   # and by this much at most: Point-LIO's map leaned 0.03 °/s outdoors, 0.1 °/s fresh from a car
 LATE_POSES = 20        # a ride seen only when over: its height is travelled in this many poses (2 s),
 LATE_STEP_M = (0.15, 0.4)   # at this much a pose at least and at most
+
+# Out of smoke (MapFrame._into_smoke, _find_the_map).
+SMOKE_BACK_S = 3.0     # the pose held is the last one from a scan that saw, if that is no longer ago than this
+SMOKE_REACH_M = (5.0, 50.0)   # the map drawn before is looked for as far as was walked in the smoke: at least, at most
+SMOKE_CLOUDS = 200     # scans it is looked for with: the last so many (20 s)
+SMOKE_EVERY = 100      # poses between one look and the next (10 s)
+SMOKE_FIT = 0.75       # share of the walls seen that must land on walls drawn before,
+SMOKE_CLEAR = 0.12     # and this much more than anywhere else they might
+SMOKE_WALLS = 300      # wall cells seen, at least, for a place to be told by them
 
 # Coming back to a floor already mapped (Floor, find_floor).
 CELL = 0.1             # m, the grid a floor's walls are remembered on
@@ -1067,6 +1091,7 @@ class RideLog:
 
 class MapFrame:
     out_m = CAR_OUT_M   # the lidar reaching further than this, the device is not in a lift car (_car_seen)
+    in_thread = True    # the map is looked for out of smoke in a thread of its own (_find_the_map); the tests wait for it
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -1084,6 +1109,12 @@ class MapFrame:
         self.ride_z0 = None    # map height where the current ride began
         self.late_step = 0.0   # m a pose the published height may move, catching up with a ride seen late
         self.bridge = None     # held pose while Point-LIO restarts
+        self.sight = Sight()   # whether the lidar sees anything (on_scan)
+        self.paces = Paces()   # the wearer's steps (on_imu)
+        self.smoke = None      # from the lidar going blind until the map is found again: the pose held, … (_into_smoke)
+        self.smoke_run = 0     # counted up whenever a search for the map then under way is no longer wanted
+        self.smoke_was = None  # how the last such stay ended, for /pointlio/sight
+        self.sight_said = (0.0, None)   # when that was last said, and what state
         self.leaving = None    # after a ride, until the heading is taken again outside the car
         self.floors = []       # every Floor walked on in this map; a staircase is a few
         self.landings = []     # [x, y, z] of the device wherever a lift ride began or ended (_landing)
@@ -1127,6 +1158,7 @@ class MapFrame:
         self._norms = []
         self.pub_odom = rospy.Publisher(OUT_ODOM, Odometry, queue_size=20, tcp_nodelay=True)
         self.pub_cloud = rospy.Publisher(OUT_CLOUD, PointCloud2, queue_size=4)
+        self.pub_sight = rospy.Publisher(SIGHT_TOPIC, String, queue_size=2, latch=True)
         rospy.Subscriber(IMU_TOPIC, Imu, self.on_imu, queue_size=400, tcp_nodelay=True)
         rospy.Subscriber(RAW_ODOM, Odometry, self.on_odom, queue_size=50, tcp_nodelay=True)
         rospy.Subscriber(RAW_CLOUD, PointCloud2, self.on_cloud, queue_size=4, buff_size=1 << 22)
@@ -1154,6 +1186,7 @@ class MapFrame:
             self.gyro.add(t, w.x, w.y, w.z)
             k = self.imu_scale
             self.shake.add(k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
+            self.paces.add(t, k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
             self.car.add_imu(a.x * k, a.y * k, a.z * k)
             if self.up and self.raw_off and 0.0 <= t - self.raw_off[0] < 0.4:
                 # The latest pose, turned on by the gyro to this sample.
@@ -1193,8 +1226,9 @@ class MapFrame:
                     self._ride_ended(0.0)
 
     def on_scan(self, msg):
-        """The lidar's own scans, for the walls of a lift car (CarWalls):
-        Point-LIO's are no use there, being away for much of a ride."""
+        """The lidar's own scans: whether it sees anything at all (Sight),
+        and the walls of a lift car (CarWalls), Point-LIO's being no use
+        there, away as it is for much of a ride."""
         if self.scan_type is None:
             self.scan_type = msg._connection_header.get("type", "")
             if not self.scan_type.endswith("/CustomMsg"):
@@ -1202,16 +1236,18 @@ class MapFrame:
                               "stays the gyro's alone", SCAN_TOPIC, self.scan_type)
         if not self.scan_type.endswith("/CustomMsg"):
             return
-        with self.lock:
-            # Where there may be a car about: in a ride or just out of one, or by Point-LIO's last scan.
-            if not (self.bridge or self.ride_z0 is not None or self.leaving
-                    or (self.reach is not None and self.reach <= self.out_m + 1.0)):
-                return
         try:
             stamp, xyz = livox_xyz(msg._buff)
         except (struct.error, ValueError):
             return
+        far = far_points(xyz)
         with self.lock:
+            if self.sight.add(stamp, far):
+                self._sight_changed(time.monotonic())
+            # Where there may be a car about: in a ride or just out of one, or by Point-LIO's last scan.
+            if self.sight.blind or not (self.bridge or self.ride_z0 is not None or self.leaving
+                                        or (self.reach is not None and self.reach <= self.out_m + 1.0)):
+                return
             # The scan is a tenth of a second long; the gyro as it was half way through.
             self.car.add_scan(stamp + 0.05, xyz, self.gyro.at(stamp + 0.05))
 
@@ -1253,6 +1289,7 @@ class MapFrame:
     def _ride_started(self, t0):
         if self.last is None or self.bridge:
             return
+        self._smoke_left("a lift ride began")
         self._car_seen()
         self.ride_z0 = next((z for t, z in reversed(self.z_hist) if t <= t0), self.last["z"])
         if self.late_step:
@@ -1304,6 +1341,9 @@ class MapFrame:
         the height went 0.3–0.7 m out and stayed there. On the same poses and
         gyro read at the pose's own time the tie is 0.4–0.9° off.
         """
+        if self.smoke:
+            # The instance that came up out of the smoke, before its map was found in the one drawn before.
+            return self._smoke_held(now, why, kill)
         last = last or self.last
         back = [p for p in self.trail if 0.6 <= (last["stamp"] - p["stamp"]).to_sec() <= 1.2]
         v, shake = None, last["shake"]
@@ -1429,6 +1469,8 @@ class MapFrame:
         """Point-LIO said something that is no pose (_no_pose): it is not
         passed on, and Point-LIO is restarted from the last pose that was one."""
         b = self.bridge
+        if b is not None and b.get("smoke") and self.smoke["phase"] == "blind":
+            return   # in smoke it says what it likes, and a new one would see no more (_into_smoke)
         if b is None:
             if KEEP_MAP and self.last and not self.lost:
                 self._hold(now, "Point-LIO's pose %s" % why, True)
@@ -1486,6 +1528,355 @@ class MapFrame:
             i -= 1
         # Half a second more: that speed is over RUN_WINDOW_S, and trails by as much.
         return trail[max(0, i - half)]
+
+    # ── Smoke: the lidar seeing nothing ──────────────────────────────
+
+    def _sight_changed(self, now):
+        """The lidar has gone blind, or sees again (Sight): hold the pose, or
+        have Point-LIO start afresh. Looked at with every scan that says
+        otherwise than the last, and every tick: blind in a lift car is held
+        once the ride is over."""
+        if not SMOKE:
+            return
+        sm = self.smoke
+        if self.sight.blind:
+            if sm is None or sm["phase"] != "blind":
+                self._into_smoke(now)
+        elif sm and sm["phase"] == "blind":
+            self._out_of_smoke(now)
+
+    def _into_smoke(self, now):
+        """The lidar sees nothing: hold the pose where the device was last
+        seen from, until it sees again.
+
+        In the smoke of a fire no point comes back from further than the
+        lidar's own blind half metre (sight.py has the counts), Point-LIO
+        takes none nearer, and says nothing. Until now that was a Point-LIO
+        gone silent, like any other: the pose walked on for 8 s at the speed
+        there had been, Point-LIO was restarted, and again ten seconds later,
+        and each one that got a few points through a thinning of the smoke
+        left at 11–58 m/s and was tied on where the last had got to. Three
+        stays in smoke on 2026-12-20, 88 s, 66 s and 508 s through one door:
+        13 restarts, poses given out up to 25 m, 20 m and 45 m from the door
+        and up to 8 m under it, and back in clear air the device shown 20 m,
+        19 m and 25 m from where it stood for as long as it was watched, the
+        new instances tied on there and nothing drawn before within the
+        2.5 m their walls were looked for.
+
+        A new Point-LIO sees no more than the old one, so none is asked for
+        while the lidar is blind, and whatever the one running says is not a
+        pose (on_odom). The pose held is given out all the while (tick),
+        turned as the gyro turns: where the wearer went in, which is the
+        last place anything is known of. Not walked on: see sight.py for
+        what steps and gyro made of those stays. No lift ride is followed
+        either, the detector having no poses to go by.
+
+        Held from the last pose of a scan that still saw (Sight.good_t): the
+        smoke takes a second to close, from the front first, and Point-LIO's
+        last poses are of half a view. Not further back than SMOKE_BACK_S.
+        From a pose already carried on (_hold), where that has got to.
+        """
+        if self.lost or self.ride_z0 is not None or (self.bridge and self.bridge["ride"]):
+            return
+        sm, b = self.smoke, self.bridge
+        if sm:
+            # Out of it and in again before the map was found: still where it went in the first time.
+            sm.update(phase="blind", left=None, job=None, clouds=[], seen=0)
+            self.smoke_run += 1
+        else:
+            if b:
+                held, q = b, b["q"]
+            elif self.last:
+                latest, good = self.last["stamp"].to_sec(), self.sight.good_t
+                since = max(latest if good is None else good + 0.15, latest - SMOKE_BACK_S)
+                held = next((p for p in reversed(self.trail) if p["stamp"].to_sec() <= since), self.last)
+                q = held["off"]
+            else:
+                return   # no map yet: nothing to hold
+            self.smoke = sm = {
+                "x": held["x"], "y": held["y"], "z": held["z"], "q": q,
+                "stamp": held["stamp"], "child": held["child"], "mono": held["mono"],
+                "phase": "blind",      # then "back": the lidar sees, Point-LIO is starting; "join": its map is looked for
+                "began": now, "n0": self.paces.n, "m0": self.paces.m,   # when, and the steps counted by then
+                "left": None,          # once the lidar sees again: when, and how long and how far that was
+                "job": None, "clouds": [], "seen": 0,
+            }
+        self._smoke_bridge(now)
+        self.leaving = self.refit = self.fresh = None
+        self.arriving, self.beside = None, []
+        self.landed = None   # a ride's landing still to be fitted: that is over
+        rospy.logwarn("[map-frame] the lidar sees nothing (%d points of a scan from %.1f m or further) — smoke: the "
+                      "pose is held where the device was last seen from, Point-LIO is neither gone by nor "
+                      "restarted until the lidar sees again", self.sight.far or 0, BLIND_M)
+
+    def _smoke_bridge(self, now):
+        """The pose held through smoke (self.smoke), as one held while Point-LIO restarts (self.bridge)."""
+        sm = self.smoke
+        self.bridge = {
+            "x": sm["x"], "y": sm["y"], "z": sm["z"], "q": sm["q"], "q_t": None,
+            "stamp": sm["stamp"], "child": sm["child"], "mono": sm["mono"],
+            "seq": self.raw_seq, "fresh": False, "old_seen": 0.0, "retried": False,
+            "ride": False, "silent": False, "killed": None,
+            "v": None, "q0": sm["q"], "shake": 0.0, "walked_to": now,     # not walked on,
+            "z0": sm["z"], "climb": False, "climbing": False,              # nor up any stairs
+            "up": [0.0, 0.0, 0.0, 0.0, 0.0, 0], "smoke": True,
+        }
+        self.fast_t = None
+        return self.bridge
+
+    def _out_of_smoke(self, now):
+        """The lidar sees again: Point-LIO is started afresh, and the
+        instance that then comes up is tied to the pose held (on_odom) and its
+        map looked for in the one drawn before (_find_the_map).
+
+        The one running has had no scan for as long as the smoke lasted, and
+        what it makes of the first is not to be gone by: that day each was
+        12–36° off the vertical when it next spoke.
+        """
+        sm = self.smoke
+        sm["phase"] = "back"
+        sm["left"] = {"mono": now, "seconds": now - sm["began"], "steps": self.paces.n - sm["n0"],
+                      "walked": self.paces.m - sm["m0"]}
+        rospy.logwarn("[map-frame] the lidar sees again after %.0f s (%d steps, about %.0f m walked meanwhile) — "
+                      "Point-LIO is started afresh, the pose stays held until its map is found in the one drawn "
+                      "before", sm["left"]["seconds"], sm["left"]["steps"], sm["left"]["walked"])
+        self._restart_for(self.bridge, now)
+
+    def _smoke_held(self, now, why, kill):
+        """_hold, of an instance come up out of smoke whose map has not been
+        found yet (it restarted, ran away, went silent): the pose is held
+        where it was through the smoke, for the next one."""
+        sm = self.smoke
+        sm.update(phase="blind" if self.sight.blind else "back", job=None, clouds=[], seen=0)
+        self.smoke_run += 1
+        b = self._smoke_bridge(now)
+        rospy.logwarn("[map-frame] %s, its map not yet found in the one drawn before the smoke — the pose stays "
+                      "held where the device went into it", why)
+        if kill and sm["phase"] == "back":
+            self._restart_for(b, now)
+        return b
+
+    def _out_in_the_clear(self, now, raw):
+        """A Point-LIO started after the smoke is up, its frame tied to the
+        pose held, at raw in its own frame: from here its map is looked for
+        in the one drawn before (_find_the_map)."""
+        sm = self.smoke
+        sm.update(phase="join", tied=raw, at=raw, path=0.0, poses=0, due=EXIT_POSES, clouds=[], seen=0, job=None,
+                  levelled=False)
+        rospy.logwarn("[map-frame] Point-LIO is back %.1f s after the lidar saw again — what it sees is looked for "
+                      "in the map drawn before the smoke, the pose held until then", now - sm["left"]["mono"])
+
+    def _find_the_map(self, now, raw):
+        """A pose (raw, its own frame) of the Point-LIO that came up out of
+        smoke: look for what it has seen in the map drawn before, and once
+        found lay its frame there. Returns what it saw meanwhile as map
+        points (n, 3), then, else None.
+
+        The frame is tied to the pose held, which is where the wearer went
+        into the smoke; he has come out somewhere else, facing some other
+        way (the gyro's heading is good to a degree after a minute and a
+        half, and was 100° out after eight and a half). A restart anywhere
+        else looks for the walls 2.5 m about (_joined), because further off
+        what fits best is too often another place. Here there is nothing
+        nearer to go by, so they are looked for all the way round and as far
+        as was walked in the smoke (sight.find_wide), and a place is taken
+        only if no other comes near it (_looked_wide): SMOKE_FIT of the
+        walls seen on walls drawn before, and SMOKE_CLEAR more than the next
+        best place. Failing that it is looked for again every SMOKE_EVERY
+        poses, with the last SMOKE_CLOUDS scans: the wearer walks on, and
+        sees more.
+
+        Until it is found the pose held is still what goes out (on_odom) and
+        nothing is drawn: a track leading off from the door at some angle,
+        and then a jump, says less than a pose that stays. Not found
+        SMOKE_GIVE_UP_S after the lidar saw again, the wearer is somewhere
+        that was never drawn (out by another door): a new map is begun, as
+        wherever else continuity is lost.
+
+        The first look is EXIT_POSES after the tie, as for any Point-LIO
+        started on a wearer walking: its first seconds swing, and the frame
+        is levelled by the accelerometer first (_level), which takes as long
+        to read. The looking is done in a thread of its own, the callbacks
+        going on meanwhile: 4 s on an A55 at 50 m, 0.5 s at 10 m.
+        """
+        sm = self.smoke
+        sm["poses"] += 1
+        step = math.hypot(raw[0] - sm["at"][0], raw[1] - sm["at"][1])
+        if step > 0.25:   # less is the pose wandering as the wearer stands
+            sm["path"], sm["at"] = sm["path"] + step, raw
+        job = sm["job"]
+        if job is not None:
+            if job["done"] is None:
+                return None
+            sm["job"] = None
+            if job["run"] == self.smoke_run:
+                got = self._map_found(now, job, raw)
+                if got is not None:
+                    return got
+        if sm["poses"] < sm["due"]:
+            return None
+        out = now - sm["left"]["mono"]
+        floors = sorted((f for f in self.floors if f.cells and f.seen >= WALKED_SEEN),
+                        key=lambda f: abs(f.level - sm["z"]))[:3]
+        if not floors:
+            rospy.logwarn("[map-frame] nothing was drawn before the smoke that this could be found in — the map "
+                          "goes on from where the device went into it")
+            return self._smoke_left(None)
+        if SMOKE_GIVE_UP_S and out > SMOKE_GIVE_UP_S:
+            self._smoke_left(None)
+            self._new_map("%.0f s out of the smoke and what is seen is nowhere in the map drawn before it" % out)
+            return None
+        sm["due"] = sm["poses"] + SMOKE_EVERY
+        if not sm["clouds"]:
+            return None
+        if not sm["levelled"]:
+            sm["levelled"] = True
+            self._level(sm["tied"])
+        reach = min(SMOKE_REACH_M[1], max(SMOKE_REACH_M[0], 1.2 * sm["left"]["walked"] + 3.0) + sm["path"])
+        sm["job"] = job = {
+            "run": self.smoke_run, "done": None, "T": self.T, "here": move_point(self.T, *raw), "reach": reach,
+            "floors": floors, "cells": [np.fromiter(f.cells, np.int64, len(f.cells)) for f in floors],
+            "clouds": list(sm["clouds"]), "seen": sm["seen"], "out": out,
+        }
+        if self.in_thread:
+            threading.Thread(target=self._look_wide, args=(job,), daemon=True).start()
+        else:
+            self._look_wide(job)
+        return None
+
+    def _look_wide(self, job):
+        try:
+            job["done"] = self._looked_wide(job)
+        except Exception as e:   # whatever it is, the poses go on
+            rospy.logwarn("[map-frame] looking for the map drawn before the smoke: %r", e)
+            job["done"] = (None, [], 0)
+
+    @staticmethod
+    def _looked_wide(job):
+        """Where the scans of job lie in the floors of job: (which floor,
+        [(share of the walls that fit, yaw, dx, dy), …] best first, wall
+        cells seen). The floor is None if no place is clear of the others.
+
+        Every place find_wide comes up with, on its coarse grid, is fitted
+        again by find_floor on the floor's own (CELL), a degree or two and
+        under a metre about, and it is that share which is gone by. Without
+        the lock: nothing here is the node's.
+        """
+        xyz = job["xyz"] = thin(np.concatenate(job["clouds"]))
+        q, t = job["T"]
+        at = xyz @ np.asarray(q_matrix(q), np.float32).T + np.asarray(t, np.float32)
+        here = job["here"]
+        pivot = np.asarray(here[:2], np.float64)
+        walls = at[(at[:, 2] > here[2] + 0.2) & (at[:, 2] < here[2] + 1.5), :2].astype(np.float64)
+        walls = walls[np.hypot(walls[:, 0] - pivot[0], walls[:, 1] - pivot[1]) < FLOOR_HALF_M]
+        seen = len(np.unique(np.floor(walls / CELL).astype(np.int64), axis=0)) if len(walls) else 0
+        first = []
+        if seen < SMOKE_WALLS:
+            return None, first, seen
+        for i, keys in enumerate(job["cells"]):
+            old = (np.stack([(keys >> 32) - (1 << 30), (keys & 0xFFFFFFFF) - (1 << 30)], axis=1) + 0.5) * CELL
+            fits = []
+            for _, yaw, dx, dy in find_wide(old, walls, pivot, job["reach"], FLOOR_HALF_M):
+                c, s = math.cos(yaw), math.sin(yaw)
+                moved = (walls - pivot) @ np.array([[c, s], [-s, c]]) + pivot + (dx, dy)
+                more, ex, ey, fit = find_floor(keys, moved, pivot + (dx, dy), 2.0, 0.8, 0.5)
+                fits.append((fit, yaw + more, dx + ex, dy + ey))
+            fits.sort(reverse=True)
+            if SMOKE_DUMP:
+                np.savez_compressed(os.path.join(SMOKE_DUMP, "look-%d-%d.npz" % (time.time() * 10, i)), cells=keys,
+                                    walls=walls, pivot=pivot, reach=job["reach"], fits=np.array(fits))
+            if fits and fits[0][0] >= SMOKE_FIT and fits[0][0] - (fits[1][0] if len(fits) > 1 else 0.0) >= SMOKE_CLEAR:
+                return i, fits, seen
+            first = first or fits
+        return None, first, seen
+
+    def _map_found(self, now, job, raw):
+        """What a search for the map drawn before the smoke came to (job):
+        found, the frame is laid there and what was seen since the tie is
+        returned as map points; else None, and it is looked for again."""
+        sm = self.smoke
+        i, fits, seen = job["done"]
+        if i is None:
+            rospy.loginfo("[map-frame] %.0f s out of the smoke, what is seen is not yet told apart in the map drawn "
+                          "before, looked for %.0f m about: %s", job["out"], job["reach"],
+                          "%d wall cells in view, too few" % seen if not fits else
+                          ", ".join("%d%% at %+.1f, %+.1f m and %+.0f°" % (100 * f, dx, dy, math.degrees(yaw))
+                                    for f, yaw, dx, dy in fits[:3]))
+            return None
+        floor, (fit, yaw, dx, dy) = job["floors"][i], fits[0]
+        xyz = job["xyz"]
+        later = sm["clouds"][job["seen"] - sm["seen"]:] if sm["seen"] > job["seen"] else []
+        if later:
+            xyz = np.concatenate([xyz, thin(np.concatenate(later))])
+        xyz = xyz @ np.asarray(q_matrix(self.T[0]), np.float32).T + np.asarray(self.T[1], np.float32)
+        # On the floor he went in on the height held is the better, unless the ceiling says otherwise.
+        same = abs(floor.level - sm["z"]) < FLOOR_SAME_M
+        move = self._lay_on(floor, xyz, job["here"], None, job["reach"], False, level=not same, found=(yaw, dx, dy, fit))
+        if move is None:
+            return None
+        at = move_point(self.T, *raw)
+        left = sm["left"]
+        self.smoke_was = {"mono": now, "found": True, "seconds": left["seconds"], "steps": left["steps"],
+                          "walked": left["walked"], "off": math.hypot(at[0] - sm["x"], at[1] - sm["y"])}
+        self.smoke = None
+        rospy.logwarn("[map-frame] out of the smoke: the map drawn before is found again %.0f s after the lidar "
+                      "saw, the device %.1f m from where it went in %.0f s before (%d%% of the walls seen fit "
+                      "there, %d%% at the next best place)", now - left["mono"], self.smoke_was["off"],
+                      left["seconds"] + now - left["mono"], 100 * fit, 100 * fits[1][0] if len(fits) > 1 else 0)
+        return xyz @ np.asarray(q_matrix(move[0]), np.float32).T + np.asarray(move[1], np.float32)
+
+    def _smoke_left(self, why):
+        """The stay in smoke is over with the map drawn before not found
+        (why, or nothing was drawn): the frame stays as it was tied, where
+        the device went in. Returns what was seen since as map points, or
+        None."""
+        sm = self.smoke
+        if sm is None:
+            return None
+        self.smoke, self.smoke_run = None, self.smoke_run + 1
+        if why:
+            rospy.logwarn("[map-frame] %s before the map drawn before the smoke was found again — it goes on from "
+                          "where the device went into the smoke", why)
+        left = sm["left"] or {"seconds": 0.0, "steps": 0, "walked": 0.0}
+        self.smoke_was = {"mono": time.monotonic(), "found": False, "seconds": left["seconds"], "steps": left["steps"],
+                          "walked": left["walked"], "off": 0.0}
+        if not sm["clouds"]:
+            return None
+        xyz = thin(np.concatenate(sm["clouds"]))
+        return xyz @ np.asarray(q_matrix(self.T[0]), np.float32).T + np.asarray(self.T[1], np.float32)
+
+    def _sight_said(self, now):
+        """What /pointlio/sight is to say, as a message, or None: said once a
+        second, and at once when the state changes.
+
+        {"state": "clear" | "blind" | "finding", "frame": the map's name,
+         "t": s, "far": points of the last scan from 0.5 m on}, and from the
+        lidar going blind until the map is found again: "at": [x, y, z] where
+        the pose is held, "seconds" blind so far, "steps" and "walked" (m)
+        in that time — no further from "at" than that — and, seeing again
+        ("finding"), "out": s since. "last": how the last stay ended, for
+        ten minutes after: {"found", "seconds", "steps", "walked", "off": m
+        from where the device went in to where it was found, "ago": s}.
+        """
+        sm = self.smoke
+        state = "clear" if not (sm or self.sight.blind) else "blind" if not sm or sm["phase"] == "blind" else "finding"
+        if state == self.sight_said[1] and now - self.sight_said[0] < 1.0:
+            return None
+        self.sight_said = (now, state)
+        said = {"state": state, "frame": self.frame, "t": round(time.time(), 2), "far": self.sight.far}
+        if sm:
+            left = sm["left"] or {"seconds": now - sm["began"], "steps": self.paces.n - sm["n0"],
+                                  "walked": self.paces.m - sm["m0"]}
+            said.update(at=[round(sm[k], 2) for k in "xyz"], seconds=round(left["seconds"], 1), steps=left["steps"],
+                        walked=round(left["walked"], 1))
+            if sm["left"]:
+                said["out"] = round(now - sm["left"]["mono"], 1)
+        was = self.smoke_was
+        if was and now - was["mono"] < 600.0:
+            said["last"] = {"found": was["found"], "seconds": round(was["seconds"], 1), "steps": was["steps"],
+                            "walked": round(was["walked"], 1), "off": round(was["off"], 1),
+                            "ago": round(now - was["mono"])}
+        return String(data=json.dumps(said, separators=(",", ":")))
 
     def on_recalibrate(self, msg):
         """The entrypoint, once the stack is up: what was seen until now was
@@ -1667,6 +2058,7 @@ class MapFrame:
         """
         if self.last is None or self.bridge or self.ride_z0 is not None:
             return
+        self._smoke_left("a lift was ridden")
         self._car_seen()
         rospy.logwarn("[map-frame] a lift ride seen only now that it is over: %+.2f m — "
                       "height moved, Point-LIO left running", dh)
@@ -1747,6 +2139,9 @@ class MapFrame:
             fast = self._ran_away(stamp, p)
             self.raw_seq, self.raw_mono = seq, now
             self.raw_xy = (p.x, p.y)
+            sm = self.smoke
+            if sm and sm["phase"] == "blind":
+                return   # what Point-LIO says in smoke is no pose: the one held goes out instead (tick)
             b = self.bridge
             if b is None and KEEP_MAP and self.last and not self.lost:
                 if restarted:
@@ -1757,6 +2152,8 @@ class MapFrame:
                     # From where it was before it left, as far as that is known.
                     b = self._hold(now, "Point-LIO's pose ran away at %.0f m/s" % fast, True,
                                    self._before_it_ran(fast <= MAX_SPEED))
+                if sm and sm["phase"] == "blind":
+                    return   # held again, and the lidar blind again meanwhile (_smoke_held)
             if b and not b["fresh"]:
                 if restarted or (b["ride"] and quiet > 1.0 and now - b["mono"] > 1.0):
                     b["fresh"] = True
@@ -1770,13 +2167,16 @@ class MapFrame:
                     # It only paused, and goes on in the frame it had.
                     rospy.loginfo("[map-frame] Point-LIO goes on after %.1f s", quiet)
                     self.bridge = b = None
+                    if sm:
+                        sm["phase"] = "join"   # and its map is looked for as before (_smoke_held)
             if b:
                 if seq < SKIP_FIRST:
                     return
+                smoky = b.get("smoke")
                 self._walk_on(b, now)
                 self._climb(b, now)
                 held = (b["x"], b["y"], b["z"])
-                upright = self._held_up(b)
+                upright = None if smoky else self._held_up(b)   # minutes of the gyro alone say nothing of it
                 if upright and upright[1] > LEVEL_MAX_DEG:
                     rospy.logwarn("[map-frame] the held pose stood %.1f° off the vertical by the accelerometer — "
                                   "set upright before Point-LIO is tied to it", upright[1])
@@ -1787,14 +2187,22 @@ class MapFrame:
                     hold_q = q_mul((0.0, 0.0, math.sin(-ahead / 2), math.cos(-ahead / 2)), hold_q)
                 # The lidar's cable: the IMU is in the lidar, so the gyro was away too.
                 blind = not b["ride"] and (self.gyro.lost_t or 0.0) > b["stamp"].to_sec()
-                self.T = (tie_heading if blind else tie_frames)(held, hold_q, (p.x, p.y, p.z), q)
+                # Out of smoke the heading is the gyro's as well, for what minutes of it are worth; which way
+                # is up is the new instance's own.
+                self.T = (tie_heading if blind or smoky else tie_frames)(held, hold_q, (p.x, p.y, p.z), q)
                 self.bridge = None
                 self.leaving = {"q": b["q"], "q_t": b["q_t"], "poses": 0, "mono": None, "off": [], "clouds": [],
                                 "tied": (p.x, p.y, p.z), "car": b["ride"]}
                 self.inst += 1
                 self.walls = []   # those were the old instance's
                 self.up = Plumb(stamp)
-                if b["ride"]:
+                if smoky:
+                    self.leaving = None
+                    self.joins += 1
+                    self.refit = None
+                    self.arriving, self.beside = None, []
+                    self._out_in_the_clear(now, (p.x, p.y, p.z))
+                elif b["ride"]:
                     rospy.loginfo("[map-frame] Point-LIO is back after %.1fs — same map continues",
                                   now - b["mono"])
                 else:
@@ -1825,6 +2233,8 @@ class MapFrame:
                 self.fresh = None   # another instance already: that one is levelled where it is tied on
             if self.ride_z0 is not None:
                 pass   # in a moving car: the frame stays as it is
+            elif self.smoke:
+                held_back = self._find_the_map(now, (p.x, p.y, p.z))
             elif self.leaving:
                 held_back = self._leave_car(now, outside, stamp, (p.x, p.y, p.z), q)
             elif self.fresh:
@@ -1851,16 +2261,23 @@ class MapFrame:
             if self.imu_t is not None:
                 self.det.add_pose(self.imu_t, x, y, z)
             z = self._height(z)
+            said = (x, y, z)
+            if self.smoke:
+                # Until its map is found in the one drawn before, where this instance has the device says
+                # nothing of where it is: the pose held goes out, turned as the device is.
+                sm = self.smoke
+                said = (sm["x"], sm["y"], sm["z"])
+                z = self.z_out = sm["z"]
             self._remember_z(z)
             if self.log and self.imu_t is not None:
-                self.log.row("o", self.imu_t, x, y, self.last["z"], z)
+                self.log.row("o", self.imu_t, said[0], said[1], self.last["z"], z)
             msg.header.frame_id = self.frame
             if held_back is not None:
                 # What was seen since the restart, now that the frame is where it stays.
                 self._floor_at(self.last["z"]).add(held_back, self.last["z"], self.inst, (x, y))
                 self.clouds += 1
                 held_back = xyz_cloud(Header(stamp=msg.header.stamp, frame_id=self.frame), held_back)
-        p.x, p.y, p.z = x, y, z
+        p.x, p.y, p.z = said
         o.x, o.y, o.z, o.w = q
         self.pub_odom.publish(msg)
         if held_back is not None:
@@ -2452,6 +2869,7 @@ class MapFrame:
         self.late_step = 0.0
         self.bridge = None
         self.leaving = None
+        self.smoke, self.smoke_run = None, self.smoke_run + 1
         self.floors, self.arriving, self.beside, self.refit = [], None, [], None
         self.walls, self.runs, self.run_at = [], [], None
         self.inst += 1
@@ -2492,6 +2910,12 @@ class MapFrame:
                 return
             if KEEP_MAP and (reach or 0.0) > REACH_MAX_M:
                 return   # of a pose that ran away, and here before the pose that says so
+            if self.smoke:
+                # Out of smoke: kept until the map drawn before is found by them (_find_the_map).
+                sm = self.smoke
+                sm["clouds"] = sm["clouds"][1 - SMOKE_CLOUDS:] + [thin(cloud_xyz(msg))]
+                sm["seen"] += 1
+                return
             if self.leaving:
                 # On the way out the frame is still to be turned (_leave_car). Kept
                 # for _back_on_floor if this floor is known, published never.
@@ -2574,6 +2998,11 @@ class MapFrame:
             if fd is not None:
                 os.fsync(fd)
         with self.lock:
+            self._sight_changed(now)
+            said = self._sight_said(now)
+        if said is not None:
+            self.pub_sight.publish(said)
+        with self.lock:
             b = self.bridge
             quiet = now - self.raw_mono
             if not b:
@@ -2582,7 +3011,10 @@ class MapFrame:
                 b = self._hold(now, "Point-LIO has said nothing for %.1f s" % quiet, False)
             age = now - b["mono"]
             old_alive = not b["fresh"] and now - b["old_seen"] < 1.0
-            if b["killed"] is None:
+            smoky = bool(b.get("smoke"))
+            if smoky and self.smoke["phase"] == "blind":
+                pass   # nothing is asked of Point-LIO while the lidar sees nothing: another would see no more
+            elif b["killed"] is None:
                 if not b["fresh"] and quiet > STUCK_S:
                     # Stuck, or starved of scans. Not sooner: one that somebody else
                     # has just restarted takes five seconds to speak.
@@ -2599,7 +3031,7 @@ class MapFrame:
             elif old_alive and now - b["killed"] > KILL_RETRY_S and not b["retried"]:
                 b["retried"] = True
                 self._kill_lio()
-            if not old_alive and age > BRIDGE_MAX_S:
+            if not old_alive and age > BRIDGE_MAX_S and not smoky:
                 if not KEEP_MAP:
                     rospy.logwarn("[map-frame] Point-LIO did not come back in %.0fs", age)
                     self.bridge = None

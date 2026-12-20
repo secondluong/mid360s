@@ -1,0 +1,123 @@
+"""Whether the lidar sees (smoke), as the page is sent it and as the page says it:
+python3 test_sight_page.py (in the container; or pytest)."""
+
+import json
+import math
+import os
+import shutil
+import subprocess
+
+import server
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def a_hub(frame="map-1"):
+    hub = server.Hub(voxel=0.1, max_points=1000)
+    hub._odom_frame = frame
+    return hub
+
+
+def sent(hub):
+    out = []
+    while not hub.pending().empty():
+        kind, payload = hub.pending().get_nowait()
+        if kind == "text" and '"type":"sight"' in payload:
+            out.append(json.loads(payload))
+    return out
+
+
+def blind(seconds, **more):
+    return dict({"state": "blind", "frame": "map-1", "t": 5.0, "far": 0, "at": [2.0, 4.0, 1.0], "seconds": seconds,
+                 "steps": 2 * seconds, "walked": 1.5 * seconds}, **more)
+
+
+def test_the_page_is_told_as_it_changes_and_every_second_in_smoke():
+    hub = a_hub()
+    assert hub.sight_for_page() is None and hub.status()["sight"] is None
+    for _ in range(5):
+        hub.on_sight({"state": "clear", "frame": "map-1", "t": 5.0, "far": 9000})
+    assert [m["state"] for m in sent(hub)] == ["clear"]                  # once: nothing changed after
+    for i in range(3):
+        hub.on_sight(blind(i))
+    got = sent(hub)
+    assert [m["seconds"] for m in got] == [0, 1, 2] and got[-1]["at"] == [2.0, 4.0, 1.0] and got[-1]["walked"] == 3.0
+    assert got[-1]["session"] == hub.session and "frame" not in got[-1] and hub.status()["sight"] == "blind"
+    hub.on_sight(blind(3, state="finding", out=1.0))
+    last = {"found": True, "seconds": 3, "steps": 6, "walked": 4.5, "off": 2.0, "ago": 0}
+    hub.on_sight({"state": "clear", "frame": "map-1", "t": 6.0, "far": 9000, "last": last})
+    hub.on_sight({"state": "clear", "frame": "map-1", "t": 7.0, "far": 9000, "last": dict(last, ago=1)})
+    got = sent(hub)
+    assert [m["state"] for m in got] == ["finding", "clear", "clear"] and got[-1]["last"]["ago"] == 1
+    assert hub.sight_for_page()["state"] == "clear"                      # what a page that opens now is told
+    for bad in ("blind", {"state": "foggy"}, None):
+        hub.on_sight(bad)
+    assert sent(hub) == [] and hub.sight["state"] == "clear"
+
+
+def test_where_the_pose_is_held_is_turned_into_the_page_s_frame():
+    """After 重置 the page's frame is not the map's: the place goes with the points."""
+    hub = a_hub()
+    # Facing +y at (2, 3, 1): a metre ahead is +x on the page.
+    hub._raw_pose = {"p": [2.0, 3.0, 1.0], "q": [0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4)]}
+    hub.reset_map()
+    hub.on_sight(blind(7))
+    (page,) = sent(hub)
+    assert all(abs(g - w) < 0.011 for g, w in zip(page["at"], [1.0, 0.0, 0.0])), page
+    # Of a map that is not the one being drawn, no place is given.
+    hub._odom_frame = "map-2"
+    hub.on_sight(blind(8))
+    assert "at" not in sent(hub)[0]
+
+
+def test_what_the_page_says_of_it():
+    if not shutil.which("node"):
+        print("     (no node here: sight.js not run)")
+        return
+    said = [
+        {"type": "sight", "state": "clear", "far": 9000},
+        {"type": "sight", "state": "blind", "far": 0},
+        {"type": "sight", "state": "blind", "at": [1, 2, 0], "seconds": 83.4, "steps": 65, "walked": 28.3},
+        {"type": "sight", "state": "finding", "at": [1, 2, 0], "seconds": 508, "steps": 594, "walked": 237, "out": 6.2},
+        {"type": "sight", "state": "clear", "last": {"found": True, "seconds": 88, "off": 1.44, "ago": 3}},
+        {"type": "sight", "state": "clear", "last": {"found": False, "seconds": 66, "off": 0, "ago": 3}},
+        {"type": "sight", "state": "clear", "last": {"found": True, "seconds": 88, "off": 1.44, "ago": 61}},
+        {"type": "walls"},
+    ]
+    js = """
+      const made = [];
+      class Thing { constructor() { this.position = { set: (...p) => { this.at = p; } }; this.kids = []; made.push(this); }
+                    add(k) { this.kids.push(k); } remove(k) { this.kids = this.kids.filter((x) => x !== k); } }
+      class Geo { constructor(...a) { this.args = a; } dispose() {} }
+      const THREE = { Group: Thing, Mesh: class extends Thing { constructor(g) { super(); this.geometry = g; } },
+                      MeshBasicMaterial: class {}, CircleGeometry: Geo, RingGeometry: Geo, DoubleSide: 2 };
+      require(process.argv[1]);
+      const scene = new Thing();
+      const layer = new SightLayer(THREE, scene);
+      const out = JSON.parse(process.argv[2]).map((m) => {
+        const say = layer.apply(m);
+        return { say, shown: layer.group.visible, at: layer.group.at || null, r: layer.r };
+      });
+      console.log(JSON.stringify(out));
+    """
+    run = subprocess.run(["node", "-e", js, os.path.join(HERE, "static", "sight.js"), json.dumps(said)],
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    got = json.loads(run.stdout)
+    texts = [g["say"] and (g["say"]["level"], g["say"]["text"]) for g in got]
+    assert texts[0] is None and texts[6] is None and texts[7] is None, texts
+    assert texts[1] == ("blind", "激光看不见（浓烟或被遮住），还没有地图，位置无法给出"), texts[1]
+    assert texts[2] == ("blind", "烟中：激光看不见，已 1 分 23 秒 · 位置停在进烟处 · 约走了 65 步，离进烟处不超过 28 m"), texts[2]
+    assert texts[3] == ("finding", "已出烟，正在对回原图（6 秒）· 位置仍停在进烟处（烟中 8 分 28 秒）"), texts[3]
+    assert texts[4] == ("found", "已出烟，已对回原图：现在的位置是准的（烟中 1 分 28 秒，出来时离进烟处 1.4 m）"), texts[4]
+    assert texts[5] == ("new", "已出烟，周围和原图对不上：已另起一张新图（烟中 1 分 6 秒）"), texts[5]
+    # The ring: where the pose is held, as wide as he can have walked; gone when he is out.
+    assert [g["shown"] for g in got] == [False, False, True, True, False, False, False, False]
+    assert got[2]["at"] == [1, 2, 0] and abs(got[2]["r"] - 28.3) < 1e-6 and abs(got[3]["r"] - 237) < 1e-6
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok  ", name)

@@ -55,6 +55,7 @@ def env_bool(name: str, default: bool) -> bool:
 CLOUD_TOPIC = env("RELAY_CLOUD_TOPIC", "/pointlio/cloud_registered")
 ODOM_TOPIC = env("RELAY_ODOM_TOPIC", "/pointlio/odom")
 WALL_TOPIC = env("WALL_TOPIC", "/pointlio/walls")
+SIGHT_TOPIC = env("SIGHT_TOPIC", "/pointlio/sight")   # whether the lidar sees: smoke (scripts/map_frame.py)
 BIND = env("LOCAL_VIEWER_BIND", "0.0.0.0")
 PORT = int(env("LOCAL_VIEWER_PORT", "8080"))
 VOXEL = float(env("LOCAL_VIEWER_VOXEL", "0.05"))
@@ -127,6 +128,8 @@ class Hub:
         # The walls of the map (scripts/wall_map.py), as the page is told them.
         self.walls = walls.WallBook()
         self._walls_hidden = set()   # tiles from before the page was reset, until they change
+        # Whether the lidar sees (scripts/map_frame.py), as it last said.
+        self.sight: Optional[dict] = None
 
     def bump_session(self, reason: str) -> None:
         with self._lock:
@@ -234,6 +237,32 @@ class Hub:
     def walls_so_far(self) -> list:
         with self._lock:
             return [self._walls_for_page(tiles) for tiles in self.walls.pages(skip=self._walls_hidden)]
+
+    # — whether the lidar sees —
+
+    def on_sight(self, said: dict) -> None:
+        """From map_frame.py, every second and as it changes: on to the page
+        as it changes, and every second while the lidar does not see."""
+        if not isinstance(said, dict) or said.get("state") not in ("clear", "blind", "finding"):
+            return
+        was, self.sight = self.sight, said
+        if said["state"] == "clear" and was and was["state"] == "clear" and was.get("last") == said.get("last"):
+            return
+        self._broadcast_text(self.sight_for_page())
+
+    def sight_for_page(self) -> Optional[dict]:
+        """The last said as a message in the page's frame (see Rebase), or
+        None. "at", where the pose is held, is left out of a map that is not
+        the one the page draws."""
+        said = self.sight
+        if not said:
+            return None
+        out = {"type": "sight", "v": 1, "session": self.session}
+        out.update((k, said[k]) for k in ("state", "t", "far", "seconds", "steps", "walked", "out", "last") if k in said)
+        if said.get("at") and said.get("frame") == self._odom_frame:
+            at, rb = said["at"], self._rebase
+            out["at"] = [round(float(v), 2) for v in (rb.points(np.asarray(at, dtype=np.float64))[0] if rb else at)]
+        return out
 
     def add_client(self, ws: web.WebSocketResponse) -> None:
         with self._lock:
@@ -353,6 +382,7 @@ class Hub:
             "ready": self.ready,
             "cloudFrames": self.cloud_frames,
             "poseFrames": self.pose_frames,
+            "sight": (self.sight or {}).get("state"),
             "t": time.time(),
         }
 
@@ -483,6 +513,14 @@ def attach_ros(hub: Hub) -> None:
 
     rospy.Subscriber(WALL_TOPIC, StringMsg, on_walls, queue_size=50)
     rospy.Subscriber(WALL_TOPIC + "/all", StringMsg, lambda m: on_walls(m, True), queue_size=2)
+
+    def on_sight(msg):
+        try:
+            hub.on_sight(json.loads(msg.data))
+        except ValueError:
+            pass
+
+    rospy.Subscriber(SIGHT_TOPIC, StringMsg, on_sight, queue_size=10)
     rospy.loginfo("[viewer] subscribed %s %s", CLOUD_TOPIC, ODOM_TOPIC)
 
 
@@ -649,6 +687,8 @@ def build_app(hub: Hub) -> web.Application:
                 await ws.send_str(json.dumps(hub.pose, separators=(",", ":")))
             for said in hub.walls_so_far():
                 await ws.send_str(json.dumps(said, separators=(",", ":")))
+            if hub.sight:
+                await ws.send_str(json.dumps(hub.sight_for_page(), separators=(",", ":")))
             async for msg in ws:
                 if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.ERROR):
                     break

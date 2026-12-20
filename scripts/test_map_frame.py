@@ -248,6 +248,7 @@ def bare_node(z):
     m.up, m.leaned, m.refit, m.level_t = None, [0.0, 0.0, 0.0, 0.0], None, 0.0
     m.q_hist, m.car, m.inst, m.det = collections.deque(), CarWalls(), 0, RideDetector()
     m.walls, m.runs, m.run_at, m.raw_mono = [], [], None, 0.0
+    m.smoke, m.smoke_run = None, 0
     m.last = {"x": 3.0, "y": 4.0, "z": z}
     return m
 
@@ -836,23 +837,24 @@ class Sent:
 
 
 @contextlib.contextmanager
-def a_node(keep=True, level_new=False, keep_level=False, along_walls=False):
+def a_node(keep=True, level_new=False, keep_level=False, along_walls=False, smoke=True):
     """A MapFrame as main() makes it, acting on what it sees, with no ROS behind it.
     Whatever the board's own config/common.env says of these switches."""
     was = (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW,
-           map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS)
+           map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS, map_frame.SMOKE)
     clock = map_frame.time = Clock()
     rospy.Publisher, rospy.Subscriber = (lambda *a, **k: Sent()), (lambda *a, **k: None)
     map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL = True, keep, level_new, keep_level
-    map_frame.ALONG_WALLS = along_walls
+    map_frame.ALONG_WALLS, map_frame.SMOKE = along_walls, keep and smoke
     try:
         m = MapFrame()
+        m.in_thread = False   # the map is looked for out of smoke then and there
         m.kills = []
         m._kill_lio = lambda: m.kills.append(clock.t)
         yield m, Carried(m, clock)
     finally:
         (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP,
-         map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS) = was
+         map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS, map_frame.SMOKE) = was
 
 
 class Carried:
@@ -872,6 +874,7 @@ class Carried:
         self.sway = 0.0                  # rad: how far the wearer's trunk rolls to either side, once a second
         self.vz = 0.0                    # m/s: up or down the stairs
         self.scans = False               # the lidar's own scans of `world` are fed as well (on_scan)
+        self.blind = False               # in smoke: those scans hold the smoke about the lidar and nothing else
         self.gyro_off = 0.0              # rad/s the gyro reads about the vertical with the device at rest
         self.lean = None                 # how the running instance's frame is tilted in the world, a quaternion,
         self.bent_at = None              # about this place in the world (x, y, z); its origin if none
@@ -918,7 +921,10 @@ class Carried:
             self.t += 0.1
             self.clock.t += 0.1
             self.at = (self.at[0] + vx * 0.1, self.at[1] + vy * 0.1, self.at[2])
-            if self.scans and self.world is not None:
+            if self.scans and self.blind:
+                puff = np.random.default_rng(self.seq).normal(0.0, 0.1, (500, 3)).astype(np.float32)
+                self.m.on_scan(wire(self.t - 0.1, np.concatenate([puff, np.zeros((19500, 3), np.float32)])))
+            elif self.scans and self.world is not None:
                 # In the lidar's own frame, as the device faced half way through the scan.
                 near = self.world[np.hypot(self.world[:, 0] - self.at[0], self.world[:, 1] - self.at[1]) < 14]
                 c, s = math.cos(turn * 0.05 - self.heading), math.sin(turn * 0.05 - self.heading)
@@ -2050,6 +2056,248 @@ def test_the_ride_log_is_kept_while_the_settings_page_says_so():
             m.log.close()
         finally:
             map_frame.RECORD_FLAG, map_frame.RECORD_LOG_DIR, map_frame.RECORD_DEFAULT, map_frame.LOG_DIR = was
+
+
+# ── Smoke ────────────────────────────────────────────────────────────
+
+
+def a_yard(rng, at=(0.0, 0.0)):
+    """The walls of a yard and the building in it, floor to 3 m, with the ground: no two corners of it alike."""
+    segs = [((0, 0), (30, 0)), ((30, 0), (30, 12)), ((30, 12), (22, 12)), ((22, 12), (22, 20)), ((22, 20), (0, 20)),
+            ((0, 20), (0, 0)), ((8, 6), (14, 6)), ((14, 6), (14, 9)), ((-20, -8), (-20, 25)), ((-20, 25), (-5, 30)),
+            ((40, -5), (40, 30)), ((-10, -12), (25, -15))]
+    pts = []
+    for (ax, ay), (bx, by) in segs:
+        n = int(50 * math.hypot(bx - ax, by - ay))
+        u = rng.random(n)
+        pts.append(np.stack([ax + (bx - ax) * u, ay + (by - ay) * u, rng.random(n) * 3.0], axis=1))
+    ground = np.stack([rng.uniform(-20, 40, 3000), rng.uniform(-15, 30, 3000), np.zeros(3000)], axis=1)
+    return (np.concatenate(pts + [ground]) + (at[0], at[1], 0.0)).astype(np.float32)
+
+
+def round_the_yard(dev, y0=0.0):
+    """Walked about the yard for half a minute, up to the door at (6, 12)."""
+    dev.at = (4.0, y0 + 4.0, 1.2)
+    dev.go(1.0)
+    dev.go(14.0, v=(1.0, 0.0))
+    dev.go(8.0, v=(0.0, 1.0))
+    dev.go(12.0, v=(-1.0, 0.0))
+    dev.go(4.0)                     # and stood there a while
+
+
+def into_the_yard(m, dev, rng):
+    """The device in a yard, the lidar's own scans fed too, walked about it and up to the door."""
+    dev.world, dev.scans, dev.at = a_yard(rng), True, (4.0, 4.0, 1.2)
+    dev.go(0.5)
+    dev.first = (0.0, 0.0, 0.0)
+    round_the_yard(dev)
+    assert m.smoke is None and not m.sight.blind and dev.worst < 0.05
+
+
+def into_the_smoke(m, dev):
+    """Through the door. Returns where that was, and how many clouds and poses had gone out by then."""
+    door = dev.at
+    dev.blind = True
+    dev.go(0.4)
+    assert m.smoke is None                          # four scans of nothing are not yet smoke
+    dev.go(0.6, lio=False)
+    assert m.smoke and m.smoke["phase"] == "blind" and m.bridge and m.bridge["smoke"]
+    return door, len(m.pub_cloud.msgs), len(m.pub_odom.msgs)
+
+
+@contextlib.contextmanager
+def given(module, **values):
+    """The module's constants set otherwise, for as long as this lasts."""
+    was = {k: getattr(module, k) for k in values}
+    for k, v in values.items():
+        setattr(module, k, v)
+    try:
+        yield
+    finally:
+        for k, v in was.items():
+            setattr(module, k, v)
+
+
+def sight_says(m):
+    import json
+    return json.loads(m.pub_sight.msgs[-1].data)
+
+
+def test_in_smoke_the_pose_is_held_where_the_wearer_went_in_and_point_lio_is_left_alone():
+    with a_node() as (m, dev):
+        into_the_yard(m, dev, np.random.default_rng(31))
+        door, drawn, said = into_the_smoke(m, dev)
+        # Two minutes in there: Point-LIO silent, then saying what it likes, then gone and back.
+        dev.go(40.0, v=(0.3, 0.8), lio=False, turn=0.05)
+        dev.go(40.0, v=(-0.5, 0.2), pose=(300.0, -120.0, -8.0))
+        dev.restart(yaw0=1.0)
+        dev.go(40.0, v=(0.2, -1.0), turn=-0.03)
+        assert m.kills == [], m.kills                   # none was asked to go: the next would see no more
+        assert len(m.pub_cloud.msgs) == drawn           # and nothing was drawn
+        shown = m.pub_odom.msgs[said:]
+        assert len(shown) > 1190                        # a pose ten times a second all the while,
+        assert all(math.dist(p[1:4], door) < 0.3 for p in shown), max(math.dist(p[1:4], door) for p in shown)
+        assert {p[0] for p in shown} == {m.frame}       # in the same map
+        stamps = [p[5] for p in shown]
+        assert all(0.05 < b - a < 0.2 for a, b in zip(stamps, stamps[1:]))
+        # Turned as the gyro turned it: 40 s at 0.05 rad/s, then 40 s at -0.03.
+        assert abs((yaw_of(shown[-1][4]) - yaw_of(shown[0][4]) - 0.8 + math.pi) % (2 * math.pi) - math.pi) < 0.05
+        said = sight_says(m)
+        assert said["state"] == "blind" and 119 < said["seconds"] < 122 and said["steps"] > 150
+        assert math.dist(said["at"], door) < 0.3 and said["walked"] > 50 and said["frame"] == m.frame
+
+
+def test_out_of_smoke_point_lio_starts_afresh_and_its_map_is_found_in_the_one_drawn_before():
+    with a_node() as (m, dev):
+        into_the_yard(m, dev, np.random.default_rng(32))
+        door, drawn, _ = into_the_smoke(m, dev)
+        dev.go(60.0, v=(0.5, 0.3), lio=False)
+        # He comes out 12 m from where he went in, facing another way.
+        dev.at, dev.heading = (15.0, 4.0, 1.2), 2.0
+        dev.blind = False
+        dev.go(0.8, lio=False)
+        assert m.smoke["phase"] == "blind" and m.kills == []
+        dev.go(0.4, lio=False)
+        assert m.smoke["phase"] == "back" and len(m.kills) == 1      # a second of seeing, and Point-LIO is asked to go
+        assert sight_says(m)["state"] == "finding"
+        dev.go(3.0, lio=False)
+        dev.restart(yaw0=0.7)
+        dev.go(0.5, v=(0.5, 0.0))
+        assert m.smoke["phase"] == "join"
+        said = len(m.pub_odom.msgs)
+        dev.go(7.0, v=(0.5, 0.0))
+        assert m.smoke is not None and len(m.pub_cloud.msgs) == drawn     # not looked for yet, nothing drawn,
+        assert all(math.dist(p[1:4], door) < 0.3 for p in m.pub_odom.msgs[said:])   # and the pose still held
+        dev.go(2.0, v=(0.5, 0.0))
+        assert m.smoke is None and len(m.kills) == 1
+        assert math.dist(dev.shown()[1:3], dev.at[:2]) < 0.3, (dev.shown()[1:4], dev.at)
+        assert abs(dev.shown()[3] - 1.2) < 0.1
+        assert abs((yaw_of(dev.shown()[4]) - dev.heading + math.pi) % (2 * math.pi) - math.pi) < math.radians(2)
+        # What it saw meanwhile is drawn where it belongs, as one cloud.
+        assert drawn < len(m.pub_cloud.msgs) <= drawn + 25
+        got = cloud_xyz(m.pub_cloud.msgs[drawn])
+        truth = dev.world[np.hypot(dev.world[:, 0] - dev.at[0], dev.world[:, 1] - dev.at[1]) < 20]
+        far = [np.abs(truth - g).sum(axis=1).min() for g in got[::50]]
+        assert np.percentile(far, 95) < 0.4, np.percentile(far, 95)
+        said = sight_says(m)
+        assert said["state"] == "clear" and said["last"]["found"], said
+        assert abs(said["last"]["off"] - math.dist(dev.at[:2], door[:2])) < 1.0, (said, dev.at)   # how far from the door
+        assert 59 < said["last"]["seconds"] < 64
+        # And on it goes, in the same map.
+        dev.worst = 0.0
+        dev.go(10.0, v=(0.0, 1.0))
+        assert dev.worst < 0.3 and dev.shown()[0] == m.frame and len(m.pub_cloud.msgs) > drawn + 50
+
+
+def test_back_in_the_smoke_before_the_map_is_found_the_pose_stays_where_he_first_went_in():
+    with a_node() as (m, dev):
+        into_the_yard(m, dev, np.random.default_rng(33))
+        door, _, _ = into_the_smoke(m, dev)
+        dev.go(30.0, v=(0.3, 0.3), lio=False)
+        dev.at, dev.blind = (15.0, 4.0, 1.2), False        # a look out of another door,
+        dev.go(5.0, lio=False)
+        dev.restart(yaw0=-0.4)
+        dev.go(3.0)
+        assert m.smoke["phase"] == "join" and len(m.kills) == 1
+        dev.blind = True                                    # and back in
+        dev.go(20.0, v=(-0.3, 0.2), lio=False)
+        assert m.smoke["phase"] == "blind" and len(m.kills) == 1
+        assert math.dist(dev.shown()[1:4], door) < 0.3
+        assert 57 < sight_says(m)["seconds"] < 62           # one stay, counted from the first
+        dev.at, dev.blind = (24.0, 8.0, 1.2), False
+        dev.go(5.0, lio=False)
+        dev.restart(yaw0=2.5)
+        dev.go(12.0, v=(-0.4, 0.0))
+        assert m.smoke is None and len(m.kills) == 2
+        assert math.dist(dev.shown()[1:3], dev.at[:2]) < 0.3, (dev.shown()[1:4], dev.at)
+
+
+def test_a_point_lio_that_goes_again_before_its_map_is_found_is_not_gone_on_from():
+    with a_node() as (m, dev):
+        into_the_yard(m, dev, np.random.default_rng(34))
+        door, _, _ = into_the_smoke(m, dev)
+        dev.go(30.0, v=(0.3, 0.3), lio=False)
+        dev.at, dev.blind = (15.0, 4.0, 1.2), False
+        dev.go(5.0, lio=False)
+        dev.restart(yaw0=1.3)
+        dev.go(4.0, v=(0.5, 0.0))
+        assert m.smoke["phase"] == "join"
+        dev.go(3.0, v=(0.5, 0.0), lio=False)                # it crashed: the watchdog, the memory guard
+        assert m.smoke["phase"] == "back" and math.dist(dev.shown()[1:4], door) < 0.3
+        dev.restart(yaw0=-2.0)
+        dev.go(11.0, v=(0.5, 0.0))
+        assert m.smoke is None and math.dist(dev.shown()[1:3], dev.at[:2]) < 0.3, (dev.shown()[1:4], dev.at)
+
+
+def test_out_of_smoke_where_nothing_was_drawn_a_new_map_is_begun_in_the_end(give_up=60.0):
+    with a_node() as (m, dev), given(map_frame, SMOKE_GIVE_UP_S=give_up):
+        into_the_yard(m, dev, np.random.default_rng(35))
+        name = m.frame
+        door, drawn, _ = into_the_smoke(m, dev)
+        dev.go(40.0, v=(0.5, 0.5), lio=False)
+        # Out by another door, into a street that was never seen.
+        rng = np.random.default_rng(36)
+        street = np.stack([rng.uniform(200, 260, 20000), np.where(rng.random(20000) < 0.5, 96.0, 104.0)
+                           + rng.normal(0, 0.02, 20000), rng.random(20000) * 3.0], axis=1)
+        street[::7, 1] = rng.uniform(96, 104, len(street[::7]))
+        street[::7, 0] = np.round(street[::7, 0] / 7.0) * 7.0      # and walls across it here and there
+        dev.world = street.astype(np.float32)
+        dev.at, dev.blind = (210.0, 100.0, 1.2), False
+        dev.go(5.0, lio=False)
+        dev.restart(yaw0=0.3)
+        dev.go(40.0, v=(0.4, 0.0))
+        assert m.smoke and m.smoke["phase"] == "join" and m.frame == name
+        assert math.dist(dev.shown()[1:4], door) < 0.3 and len(m.pub_cloud.msgs) == drawn   # held, nothing drawn
+        assert sight_says(m)["state"] == "finding" and 40 < sight_says(m)["out"] < 48
+        dev.go(give_up - 30.0, v=(0.1, 0.0))
+        assert m.smoke is None and m.frame != name                 # so long of that: a new map
+        dev.go(5.0, v=(0.4, 0.0))
+        assert dev.shown()[0] == m.frame and len(m.pub_cloud.msgs) > drawn
+        assert sight_says(m)["state"] == "clear" and not sight_says(m)["last"]["found"]
+
+
+def test_a_place_like_another_is_not_taken_for_it():
+    # Two yards alike, 60 m apart, both walked about: what is seen in either fits both.
+    with a_node() as (m, dev):
+        rng = np.random.default_rng(37)
+        into_the_yard(m, dev, rng)
+        dev.world = np.concatenate([dev.world, a_yard(rng, (0.0, 60.0))])
+        dev.go(20.0, v=(0.0, 3.0))                          # from the door of the one over to the other,
+        dev.at = (dev.at[0], dev.at[1], 1.2)
+        dev.go(8.0, v=(0.0, -1.0))
+        dev.go(2.0, v=(-1.0, 0.0))
+        round_the_yard_from = dev.at
+        assert math.dist(round_the_yard_from[:2], (4.0, 64.0)) < 0.5
+        dev.go(14.0, v=(1.0, 0.0))
+        dev.go(8.0, v=(0.0, 1.0))
+        dev.go(12.0, v=(-1.0, 0.0))
+        dev.go(10.0, v=(0.0, -3.0))                         # and back to between the two
+        assert m.smoke is None and dev.worst < 0.05 and m.kills == []
+        door, drawn, _ = into_the_smoke(m, dev)
+        dev.go(60.0, v=(0.5, 0.5), lio=False)               # 60 m of smoke: either is within reach
+        dev.at, dev.blind = (15.0, 64.0, 1.2), False        # out in the second, at the place (15, 4) is in the first
+        dev.go(5.0, lio=False)
+        dev.restart(yaw0=0.9)
+        dev.go(30.0, v=(0.0, 0.0))
+        assert m.smoke and m.smoke["phase"] == "join"       # 30 s, three looks: not told apart, not laid on either
+        assert math.dist(dev.shown()[1:4], door) < 0.3 and len(m.pub_cloud.msgs) == drawn
+
+
+def test_without_the_smoke_switch_it_is_a_restart_like_any_other():
+    with a_node(smoke=False) as (m, dev):
+        into_the_yard(m, dev, np.random.default_rng(38))
+        dev.blind = True
+        dev.go(30.0, v=(0.3, 0.3), lio=False)
+        assert m.smoke is None and m.sight.blind and len(m.kills) >= 1
+        assert sight_says(m)["state"] == "blind"            # said all the same
+
+
+def test_blind_with_no_map_yet_holds_nothing():
+    with a_node() as (m, dev):
+        dev.scans, dev.blind, dev.world = True, True, a_yard(np.random.default_rng(39))
+        dev.go(10.0, lio=False)
+        assert m.sight.blind and m.smoke is None and m.pub_odom.msgs == []
+        assert sight_says(m)["state"] == "blind" and "at" not in sight_says(m)
 
 
 if __name__ == "__main__":

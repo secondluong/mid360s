@@ -56,6 +56,16 @@
 
   // The walls the device found, as slabs (walls.js).
   const wallLayer = new WallLayer(THREE, scene);
+  // Whether the lidar sees: in smoke, where the pose is held and how far from it at most (sight.js).
+  const sightLayer = new SightLayer(THREE, scene);
+  const elSight = document.getElementById("sight");
+
+  function showSight(say) {
+    elSight.hidden = !say;
+    if (!say) return;
+    elSight.className = "sight " + say.level;
+    elSight.textContent = say.text;
+  }
 
   const ICON_H = 1.7;
   const ICON_BASE = "/fireman/";
@@ -1125,6 +1135,8 @@
       cloudBounds.makeEmpty();
       liveChunks = [];
       wallLayer.clear();
+      sightLayer.clear();
+      showSight(null);
       ui.floors = [];
       ui.floor = -1;
       needFit = true;
@@ -1149,6 +1161,8 @@
       elReady.textContent = "坐标系已重置";
     } else if (msg.type === "walls") {
       wallLayer.apply(msg);
+    } else if (msg.type === "sight") {
+      showSight(sightLayer.apply(msg));
     } else if (msg.type === "pose" && msg.p) {
       appendTrajPoint(msg.p);
       pose = msg.p;
