@@ -249,6 +249,7 @@ def bare_node(z):
     m.q_hist, m.car, m.inst, m.det = collections.deque(), CarWalls(), 0, RideDetector()
     m.walls, m.runs, m.run_at, m.raw_mono = [], [], None, 0.0
     m.smoke, m.smoke_run = None, 0
+    m.stairs, m.imu_t = None, None
     m.last = {"x": 3.0, "y": 4.0, "z": z}
     return m
 
@@ -395,7 +396,7 @@ def test_the_node_counts_a_ride_from_the_landing_it_begins_at():
     m._ride_started(6.0)
     assert m.ride_z0 == -32.38 and m.bridge["z"] == -31.07 and len(m.landings) == 2
     # What is published goes from where it was to the ride's height in steps, not at once.
-    m.z_out, m.det = -31.07, collections.namedtuple("Det", "h v")(0.0, 0.0)
+    m.z_out, m.det = -31.07, collections.namedtuple("Det", "h v seen")(0.0, 0.0, 0.0)
     out = [m._height(-31.07) for _ in range(12)]
     assert max(abs(b - a) for a, b in zip([-31.07] + out, out)) <= 0.15 + 1e-9 and abs(out[-1] + 32.38) < 1e-9, out
     m._ride_ended(32.6)
@@ -501,6 +502,8 @@ def test_a_ride_from_the_floor_the_last_one_ended_on_is_counted_from_there_if_no
 
 
 class RideDetectorStub:
+    seen = 0.0
+
     def reset(self):
         pass
 
@@ -1631,6 +1634,215 @@ def test_a_point_lio_back_as_the_wearer_steps_into_a_lift_is_settled_once_out_of
         assert 1.4 < math.dist(dev.shown()[1:3], dev.off()[:2]) < 2.0, (dev.off(), dev.shown())
         assert abs(dev.shown()[3] - (dev.off()[2] - 3.3)) < 0.05, dev.shown()
         assert len(m.floors) == 2
+
+
+def behind_glass(dev, seconds, rise, part, since, x=0.0):
+    """In a lift car with glass walls for so long, going up at `rise` m/s:
+    the running Point-LIO has `part` of the height gained since the device
+    was at `since` (its truth and what Point-LIO said there), and is x m out
+    in plan."""
+    for _ in range(int(round(seconds * 10))):
+        at = dev.raw([dev.at], leaning=False)[0]
+        dev.go(0.1, rise=rise, pose=(at[0] + x, at[1], since[1] + part * (dev.at[2] - since[0])))
+
+
+def up_behind_glass(m, dev, rng, lean=None):
+    """Out of the lobby into a lift car with glass walls and up in it at 1 m/s,
+    until the ride is known and the Point-LIO started for it has come up and
+    left. lean: how Point-LIO's pose tips over as the shaft goes by. Returns
+    where the device stands, in the map."""
+    dev.world = room(rng, 60000)
+    dev.at = (1.5, 2.6, 1.2)
+    dev.restart()
+    dev.first = dev.origin
+    dev.go(20.0)
+    dev.go(5.0, v=(0.5, 0.0))
+    dev.world = a_car(rng, dev.at, half=1.3)
+    dev.go(6.0)
+    here, since = dev.off(), (dev.at[2], dev.raw([dev.at])[0][2])
+    m.stop = [here[0] + 6.0, here[1], -0.2]   # a ride ended over there, and Point-LIO's height has crept 0.2 m since
+    m.landings = [m.stop]
+    # The car sets off. For five seconds it is anything: stairs, by what Point-LIO's height does.
+    dev.lean, dev.bent_at = lean, dev.at
+    behind_glass(dev, 3.5, 1.0, 0.57, since)
+    assert not m.bridge and not m.kills and m.stop is None and 1.1 < dev.shown()[3] < 1.6, (m.stop, dev.shown())
+    behind_glass(dev, 1.5, 1.0, 0.57, since)
+    # A ride: Point-LIO is 1 m behind the accelerometer and the wearer stands still. Counted from the
+    # height before the push, on the floor the last ride ended on after all, and from where the push ended.
+    assert m.bridge and m.bridge["glass"] and len(m.kills) == 1 and m.ride_z0 == -0.2, (m.bridge, m.ride_z0)
+    assert len(m.landings) == 1 and m.stop is m.landings[0] and abs(m.det.seen - 1.5) < 0.2, (m.landings, m.det.seen)
+    assert all(abs(f.level) < 0.3 for f in m.floors), [f.level for f in m.floors]
+    dev.go(4.0, rise=1.0, lio=False)
+    assert abs(dev.shown()[3] - (dev.off()[2] - 0.2)) < 0.5, (dev.shown(), dev.off())   # a third of a second behind
+    # The next instance comes up in the car, sees the shaft go by like the last and leaves. Not heard.
+    dev.restart(yaw0=1.0)
+    behind_glass(dev, 2.0, 1.0, 0.5, (dev.at[2], 0.0))
+    for k in range(20):
+        behind_glass(dev, 0.1, 1.0, 0.5, (dev.at[2], 0.0), x=0.05 * k * k)
+    assert m.bridge and m.det.riding and len(m.kills) == 1 and m.gen == 0
+    assert close(dev.shown()[1:3], here[:2], 0.05) and abs(dev.shown()[3] - (dev.off()[2] - 0.2)) < 0.5, dev.shown()
+    return here
+
+
+def test_a_ride_in_a_car_the_lidar_sees_out_of_is_the_accelerometers_from_start_to_stop():
+    """A sightseeing lift, recorded: 13 m up at 1.06 m/s. Behind the glass
+    the lidar saw the shaft go by, Point-LIO's height went up with the car
+    but only 0.57 of the way, the push was "Point-LIO saw the height change",
+    and nine seconds on Point-LIO ran away at 11 m/s. The walk ended 7.5 m
+    under the floor it began on and 13.5 m to the side. The first version of
+    this let the instance started for the ride speak as in any car: it came
+    up seeing the shaft go by as well, was 3.5 m out in plan within 5 s (the
+    ride "dropped, walked away", the height back where it began) and gone at
+    10 m/s a second later."""
+    with a_node() as (m, dev):
+        rng = np.random.default_rng(9)
+        here = up_behind_glass(m, dev, rng)
+        lobby = room(np.random.default_rng(9), 60000)
+        # A tall building: held for as long as the car goes, and no word of Point-LIO being away.
+        behind_glass(dev, BRIDGE_MAX_S, 1.0, 0.5, (dev.at[2], 0.0), x=20.0)
+        assert m.bridge and not m.bridge["silent"] and dev.shown()[5] > dev.t - 0.2 and len(m.kills) == 1
+        # It slows: a Point-LIO is asked for, to come up where nothing moves. The one there talks on until it goes.
+        behind_glass(dev, 1.0, 0.0, 0.5, (dev.at[2], 0.0), x=20.0)
+        assert m.det.riding and len(m.kills) == 2 and m.bridge["slowing"], m.kills
+        behind_glass(dev, 2.0, 0.0, 0.5, (dev.at[2], 0.0), x=20.0)
+        assert not m.det.riding and m.ride_z0 is None and len(m.kills) == 2 and m.bridge, m.kills
+        up = dev.off()[2]
+        assert up > 30 and abs(dev.shown()[3] - (up - 0.2)) < 0.4, (dev.shown(), up)
+        dev.go(1.2, lio=False)
+        assert m.bridge and close(dev.shown()[1:3], here[:2], 0.05)
+        # That one is gone on from, tied where the pose has been held.
+        dev.restart(yaw0=2.0)
+        dev.go(3.0)
+        assert m.bridge is None and m.leaving and m.leaving["car"] and m.joins == 0 and m.gen == 0 and len(m.kills) == 2
+        assert m.leaving["shift"] == JOIN_SHIFT_M   # the wearer may have left the car before it spoke
+        assert close(dev.shown()[1:3], here[:2], 0.05) and abs(dev.shown()[3] - (up - 0.2)) < 0.4, dev.shown()
+        # Out on the floor up there, and the detector is fed again.
+        dev.world = lobby
+        dev.go(10.0, v=(-0.3, 0.1))
+        assert m.leaving is None and math.dist(dev.shown()[1:3], dev.off()[:2]) < 0.3, (dev.shown(), dev.off())
+        assert m.det._poses[-1][0] > dev.t - 0.3 and m.det._scans[-1][0] > dev.t - 0.3
+        assert len(m.floors) == 2 and abs(m.floors[1].level - (up - 0.2)) < 0.5, [f.level for f in m.floors]
+
+
+def test_a_point_lio_up_before_the_car_behind_glass_has_stopped_is_not_the_one_gone_on_from():
+    # The car slows for longer than Point-LIO takes to come up (it creeps the last of the way): that
+    # instance has seen the shaft go by too. Another is started when the car stands.
+    with a_node() as (m, dev):
+        here = up_behind_glass(m, dev, np.random.default_rng(9))
+        behind_glass(dev, 1.0, 0.3, 0.5, (dev.at[2], 0.0), x=20.0)
+        assert m.det.riding and len(m.kills) == 2 and m.bridge["slowing"], m.kills
+        dev.go(1.0, rise=0.3, lio=False)
+        dev.restart(yaw0=0.7)
+        behind_glass(dev, 2.0, 0.3, 0.5, (dev.at[2], 0.0), x=1.0)
+        assert m.det.riding and m.bridge and m.bridge["fresh"] and len(m.kills) == 2
+        behind_glass(dev, 3.0, 0.0, 0.5, (dev.at[2], 0.0), x=1.0)
+        assert not m.det.riding and m.bridge and not m.bridge["fresh"] and len(m.kills) == 3, m.kills
+        dev.go(1.0, lio=False)
+        dev.restart(yaw0=2.0)
+        dev.go(3.0)
+        assert m.bridge is None and m.leaving and m.gen == 0 and len(m.kills) == 3
+        assert close(dev.shown()[1:3], here[:2], 0.05) and abs(dev.shown()[3] - (dev.off()[2] - 0.2)) < 0.4, dev.shown()
+
+
+def test_a_floor_come_back_to_behind_glass_is_looked_for_as_far_as_the_wearer_may_have_walked():
+    # Recorded: the pose stood in the glass car until the next Point-LIO spoke, 4 s after the stop, the wearer
+    # out of the car by then. Looked for within 1.5 m, the floor's walls were "found" at the edge of that
+    # (-1.50, -1.50 m, 75%), and the walk ended 3.6 m off.
+    rng = np.random.default_rng(6)
+    floor = Floor(0.0)
+    floor.add(room(rng).astype(np.float32), 1.2)
+    _, off, _, was = seen_again(rng, math.radians(2.0), np.array([1.9, -1.7, 0.0]))
+    for shift, right in ((FLOOR_SHIFT_M, False), (JOIN_SHIFT_M, True)):
+        m = MapFrame.__new__(MapFrame)
+        m.T, m.landed, m.q_hist, m.inst, m.steps = IDENTITY, None, collections.deque(), 0, collections.deque()
+        m._back_on_floor([floor], off.astype(np.float32), tuple(was), shift)
+        out = np.abs(np.array(move_point(m.T, *was)) - (4.0, 3.0, 1.2)).max()
+        assert (out < 0.15) == right, (shift, out)
+
+
+def test_a_landing_walked_before_the_frame_is_level_again_is_no_stairs():
+    # Recorded: a frame tied 9° off level out of a lift car, and 6 m of the landing were 1.0 m of height
+    # before it was levelled outside the car: "stairs", the floor no longer the one the ride ended on.
+    with a_node() as (m, dev):
+        dev.world = room(np.random.default_rng(9), 60000)
+        dev.at = (1.5, 2.6, 1.2)
+        dev.restart()
+        dev.first = dev.origin
+        dev.go(20.0)
+        dev.go(5.0, v=(0.5, 0.0))
+        dev.lean, dev.bent_at = quat(0.0, math.radians(9.0), 0.0), dev.at   # Point-LIO tips over in the car
+        dev.go(3.0)
+        m._ride_started(dev.t)
+        dev.go(4.5, lio=False)
+        m._ride_ended(12.0)
+        landing = m.stop
+        dev.lean = dev.bent_at = None
+        dev.at = (dev.at[0], dev.at[1], dev.at[2] + 12.0)
+        dev.world = room(np.random.default_rng(5), 60000) + (0.0, 0.0, 12.0)
+        dev.restart(yaw0=2.0)
+        dev.go(7.0, v=(-1.2, 0.0))
+        assert m.leaving and m.leaving["car"] and abs(dev.shown()[3] - 12.0) > 1.1, dev.shown()
+        assert landing is not None and m.stop is landing
+        dev.go(10.0, v=(-0.5, 0.0))
+        assert m.leaving is None and m.stop is landing and abs(dev.shown()[3] - 12.0) < 0.3, dev.shown()
+
+
+def test_the_pose_held_behind_glass_is_set_upright_by_the_accelerometer():
+    """The pose held through a ride behind glass is one Point-LIO gave with the
+    shaft going by already: 7–8° tipped over where the first push ended, on
+    the ride recorded. The next instance was tied to it as it stood, 9.2°,
+    9.2° and 10.4° off level on three replays; the last is more than the
+    levelling outside the car believes, and 60 m on the walk ended 10.4 m
+    under the floor it began on."""
+    with a_node() as (m, dev):
+        up_behind_glass(m, dev, np.random.default_rng(9), lean=quat(0.0, math.radians(9.0), 0.0))
+        assert abs(tilt_of(dev.shown()[4]) - 9.0) < 0.5, tilt_of(dev.shown()[4])
+        behind_glass(dev, 3.0, 0.0, 0.5, (dev.at[2], 0.0), x=20.0)
+        assert not m.det.riding and m.ride_z0 is None and m.bridge
+        dev.go(1.2, lio=False)
+        dev.lean = dev.bent_at = None
+        dev.restart(yaw0=2.0)
+        dev.go(0.5)
+        assert m.bridge is None and m.leaving and tilt_of(m.T[0]) < 0.5, tilt_of(m.T[0])
+        assert tilt_of(dev.shown()[4]) < 0.5, tilt_of(dev.shown()[4])
+
+
+def test_what_looked_like_stairs_before_a_ride_was_known_was_none():
+    m = bare_node(-12.6)
+    m.stop = m._landing(3.0, 4.0, -13.06)
+    m.imu_t = 100.0
+    walked(m, room(np.random.default_rng(7), 4000).astype(np.float32) - (0, 0, 13.8), -12.6)
+    # Point-LIO's height going up with a car behind glass: every quarter metre a step of no length.
+    for k in range(1, 13):
+        m.imu_t = 100.0 + 0.4 * k
+        m._on_one_floor(3.0, 4.0, -12.6 + 0.25 * k)
+        walked(m, np.zeros((10, 3), np.float32), -12.6 + 0.25 * k)
+    assert m.stop is None and len(m.floors) == 2 and m.floors[1].since > 101.0
+    m._no_stairs(100.2)
+    assert m.stop == [3.0, 4.0, -13.06] and len(m.floors) == 1 and m.floors[0].since == 100.0
+    # Stairs walked before the ride began were stairs.
+    m.stop = [3.0, 4.0, -13.06]
+    for k in range(1, 13):
+        m.imu_t = 110.0 + 0.4 * k
+        m._on_one_floor(3.0 + 0.3 * k, 4.0, -12.6 - 0.25 * k)
+    assert m.stop is None
+    m._no_stairs(130.0)
+    assert m.stop is None
+
+
+def test_a_short_ride_behind_glass_seen_when_over_is_counted_from_where_it_began():
+    rng = np.random.default_rng(7)
+    m = bare_node(1.1)
+    m.imu_t = 50.0
+    walked(m, room(rng, 4000).astype(np.float32), 1.1)
+    # One storey up, 3.0 m; Point-LIO's height has 2.1 m of it, and a floor begun on the way.
+    m.imu_t = 61.0
+    walked(m, np.zeros((10, 3), np.float32), 2.6)
+    m.last["z"] = 3.2
+    m.det.seen, m.det.began = 2.1, 60.0
+    m._rode_unseen(3.0)
+    assert abs(m.last["z"] - 4.1) < 1e-9 and m.landings == [[3.0, 4.0, 1.1], [3.0, 4.0, 4.1]], (m.last, m.landings)
+    assert len(m.floors) == 1 and m.floors[0].lift_z == 1.1 and m.ride_z0 is None
 
 
 def back_up_the_stairs(rng, scans=WALKED_SEEN + 20):

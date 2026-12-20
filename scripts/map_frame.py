@@ -802,6 +802,7 @@ class Floor:
         self.at = None         # the last of them here: (x, y)
         self.lift_z = None     # and its height when it last stood in a lift car here
         self.seen = 0
+        self.since = None      # when it was begun, on the IMU's clock (MapFrame._no_stairs)
         self.inst = None       # the Point-LIO instance that last drew on it (MapFrame.inst),
         self.tried = None      # and the one whose frame was last laid on it, or was to be and would not fit
         self.cells = set()     # where its walls are
@@ -1120,6 +1121,7 @@ class MapFrame:
         self.landings = []     # [x, y, z] of the device wherever a lift ride began or ended (_landing)
         self.landed = None     # the one the last ride ended at, if it was not known before
         self.stop = None       # the one the last ride ended at, until stairs are walked (_on_one_floor)
+        self.stairs = None     # when they last were, and what self.stop was until then (_no_stairs)
         self.fresh = None      # a map just begun, until it has been levelled (_begun): when, where, scans kept
         self.fresh_due = LEVEL_NEW   # the next pose begins one
         self.steps = collections.deque()   # (path m, x, y, z) of the last STAIRS_RUN_M walked
@@ -1224,6 +1226,14 @@ class MapFrame:
                 else:
                     rospy.logwarn("[map-frame] lift ride dropped (%s) — height unchanged", val)
                     self._ride_ended(0.0)
+            b = self.bridge
+            if b and b.get("glass") and self.det.slowing and not b["slowing"]:
+                # Behind glass Point-LIO is of no use until the car stands still, and takes 4 s to come up. Asked
+                # for as the car slows, it is there as the doors open; asked for when the car has stopped, the
+                # wearer was 2 m out of the car by then, on the ride recorded, and the pose still in it.
+                rospy.loginfo("[map-frame] the car is slowing — Point-LIO is started again, to come up where it stands still")
+                b["slowing"], b["fresh"] = True, False
+                self._restart_for(b, time.monotonic())
 
     def on_scan(self, msg):
         """The lidar's own scans: whether it sees anything at all (Sight),
@@ -1291,6 +1301,16 @@ class MapFrame:
             return
         self._smoke_left("a lift ride began")
         self._car_seen()
+        last = self.last
+        glass = bool(self.det.seen)
+        if glass:
+            # Held from where the first push ended: Point-LIO's pose has been the car's and the shaft's
+            # since (27° off the vertical 2 s on, on the ride recorded), and goes on so in the next one.
+            rospy.logwarn("[map-frame] a lift car the lidar sees out of: Point-LIO's height had gone %+.2f m of the "
+                          "%+.2f m so far — the height is the accelerometer's, and the pose is held until the car "
+                          "has stopped", self.det.seen, self.det.h)
+            last = next((p for p in reversed(self.trail) if p["stamp"].to_sec() <= self.det.pushed), last)
+        self._no_stairs(t0)
         self.ride_z0 = next((z for t, z in reversed(self.z_hist) if t <= t0), self.last["z"])
         if self.late_step:
             # Still on its way to the floor the last ride ended at: from there.
@@ -1299,15 +1319,17 @@ class MapFrame:
         self.landed = None
         self._in_a_car_at(self.ride_z0)
         rospy.logwarn("[map-frame] lift ride — restarting Point-LIO, holding the pose meanwhile")
-        last = self.last
         q, since = self._orientation_for_ride(t0, last)
         self.bridge = {
             "x": last["x"], "y": last["y"], "z": last["z"],
             # Orientation = this, turned on by what the gyro has turned since: since when (_car_turned).
             "q": q, "q_t": since,
-            "stamp": last["stamp"], "child": last["child"], "mono": time.monotonic(),
+            "stamp": self.last["stamp"], "child": last["child"], "mono": time.monotonic(),
             "seq": self.raw_seq, "fresh": False, "old_seen": 0.0, "retried": False,
             "ride": True, "silent": False, "up": [0.0, 0.0, 0.0, 0.0, 0.0, 0],
+            # Behind glass: no instance is believed until the car has stopped, and one is started for then
+            # (on_imu, _ride_ended).
+            "glass": glass, "slowing": False,
         }
         self.bridge["killed"] = self.bridge["mono"]
         self.leaving = None
@@ -2001,8 +2023,26 @@ class MapFrame:
         if max(zs) - min(zs) > STAIRS_M:
             rospy.loginfo("[map-frame] %.1f m up or down within %.0f m walked: stairs — the floor is no longer "
                           "the one the last ride ended on", max(zs) - min(zs), STAIRS_RUN_M)
+            self.stairs = (self.imu_t, self.stop)
             self.stop = None
             w.clear()
+
+    def _no_stairs(self, t0):
+        """A lift ride is known to have begun at t0, some time ago (a car the
+        lidar sees out of: elevator.py): what Point-LIO's height did since
+        was the car's going, as far as it saw that, and no stairs walked.
+
+        So the floor the ride began on is still the one the last ride ended
+        on, if it was until then (_landing). And nothing was walked on since:
+        the car was drawn as it rose, and passing FLOOR_SAME_M that began a
+        floor, where a ride ending later would have looked for its walls.
+        """
+        if self.stairs and self.stop is None and self.imu_t is not None and self.stairs[0] >= t0:
+            rospy.loginfo("[map-frame] those were no stairs but the lift: the floor it began on is still the one "
+                          "the last ride ended on")
+            self.stop = self.stairs[1]
+        self.stairs = None
+        self.floors = [f for f in self.floors if f.since is None or f.since < t0]
 
     def _ride_ended(self, dh):
         if self.ride_z0 is None:
@@ -2019,8 +2059,16 @@ class MapFrame:
         self.arriving = near if near and near.cells else None
         self.beside = sorted((f for f in self.floors if f is not self.arriving and f.cells
                               and abs(f.level - z) < ARRIVE_M), key=lambda f: abs(f.level - z))
-        if self.bridge:
-            self.bridge["z"] = z
+        b = self.bridge
+        if b:
+            b["z"] = z
+            if b.get("glass") and (b["fresh"] or not b["slowing"]):
+                # The instance that came up in the car saw the shaft go by as the last did, and the one asked
+                # for as the car slowed has spoken before it stood. One more, now that nothing moves: the
+                # pose is held as it has been until that one speaks (on_odom).
+                rospy.loginfo("[map-frame] the car has stopped — Point-LIO is started again where it stands still")
+                b["fresh"] = False
+                self._restart_for(b, time.monotonic())
         else:
             self._pin_height(z)
 
@@ -2031,6 +2079,7 @@ class MapFrame:
             if not new:
                 return None
             near = Floor(z)
+            near.since = self.imu_t
             self.floors.append(near)
         return near
 
@@ -2060,15 +2109,19 @@ class MapFrame:
             return
         self._smoke_left("a lift was ridden")
         self._car_seen()
-        rospy.logwarn("[map-frame] a lift ride seen only now that it is over: %+.2f m — "
-                      "height moved, Point-LIO left running", dh)
+        seen = self.det.seen
+        rospy.logwarn("[map-frame] a lift ride seen only now that it is over: %+.2f m%s — "
+                      "height moved, Point-LIO left running", dh,
+                      ", %+.2f m of it in Point-LIO's height already (a car the lidar sees out of)" % seen if seen else "")
+        if seen:
+            self._no_stairs(self.det.began)
         if self.leaving and not self.leaving["car"]:
             # A new instance still settling (_hold): what it has seen so far is the car,
             # and the floor that was left. Nothing of that is fitted or drawn on this one.
             self.leaving["clouds"] = []
         if self.refit and self.refit.get("join"):
             self.refit = None
-        self.ride_z0 = self._landing(self.last["x"], self.last["y"], self.last["z"], True)[2]
+        self.ride_z0 = self._landing(self.last["x"], self.last["y"], self.last["z"] - seen, True)[2]
         self._in_a_car_at(self.ride_z0)
         self._ride_ended(dh)
         if self.arriving:
@@ -2170,14 +2223,20 @@ class MapFrame:
                     if sm:
                         sm["phase"] = "join"   # and its map is looked for as before (_smoke_held)
             if b:
-                if seq < SKIP_FIRST:
-                    return
+                if seq < SKIP_FIRST or (b.get("glass") and self.ride_z0 is not None):
+                    return   # settling; or in a car it sees out of, where what it says is no pose (_ride_started)
                 smoky = b.get("smoke")
                 self._walk_on(b, now)
                 self._climb(b, now)
                 held = (b["x"], b["y"], b["z"])
                 upright = None if smoky else self._held_up(b)   # minutes of the gyro alone say nothing of it
-                if upright and upright[1] > LEVEL_MAX_DEG:
+                # Behind glass the pose held is one Point-LIO gave with the shaft going by already, and that
+                # tips it over: 7–8° where the first push ended on the ride recorded, 15–25° three seconds on.
+                # Tied to as it stood, the frame lay 9.2°, 9.2° and 10.4° off on three replays, the last beyond
+                # what the levelling outside the car believes: left so, 60 m on the walk ended 10.4 m under the
+                # floor it began on. In a car nothing speeds up or slows but up and down, and the wearer
+                # stood still for the ride to be known: the accelerometer is right about it to a degree.
+                if upright and (upright[1] > LEVEL_MAX_DEG or (b.get("glass") and upright[1] > NEW_LEVEL_DEG)):
                     rospy.logwarn("[map-frame] the held pose stood %.1f° off the vertical by the accelerometer — "
                                   "set upright before Point-LIO is tied to it", upright[1])
                     b["q"] = q_mul(upright[0], b["q"])
@@ -2192,7 +2251,10 @@ class MapFrame:
                 self.T = (tie_heading if blind or smoky else tie_frames)(held, hold_q, (p.x, p.y, p.z), q)
                 self.bridge = None
                 self.leaving = {"q": b["q"], "q_t": b["q_t"], "poses": 0, "mono": None, "off": [], "clouds": [],
-                                "tied": (p.x, p.y, p.z), "car": b["ride"]}
+                                "tied": (p.x, p.y, p.z), "car": b["ride"],
+                                # Behind glass the pose stood in the car until this instance spoke, the wearer
+                                # perhaps not (_ride_started): the floor is looked for as far as after a _hold.
+                                "shift": JOIN_SHIFT_M if b.get("glass") else FLOOR_SHIFT_M}
                 self.inst += 1
                 self.walls = []   # those were the old instance's
                 self.up = Plumb(stamp)
@@ -2254,7 +2316,10 @@ class MapFrame:
                          "shake": self.shake.now, "stamp": msg.header.stamp, "child": msg.child_frame_id}
             self.trail.append(self.last)
             if self.ride_z0 is None:
-                self._on_one_floor(x, y, z)
+                if not (self.leaving and self.leaving["car"]):
+                    # Out of a car the frame is not level until the heading is taken again (_leave_car): one
+                    # tied 9° off after a ride behind glass, 6 m of the landing were 1.0 m of height, "stairs".
+                    self._on_one_floor(x, y, z)
                 self.climb.pose(stamp, z)
             else:
                 self.climb.forget()   # in a moving car the pose's height is not the device's
@@ -2333,9 +2398,10 @@ class MapFrame:
                 self._level(raw_xyz)
                 return self._joined(lv, raw_xyz)
             self._level(lv["tied"])
+            self.steps.clear()   # the frame was not level until now: no height for path in it (_on_one_floor)
             floors = ([self.arriving] if self.arriving else []) + self.beside
             if floors and lv["clouds"]:
-                self._back_on_floor(floors, np.concatenate(lv["clouds"][-FLOOR_CLOUDS:]), raw_xyz)
+                self._back_on_floor(floors, np.concatenate(lv["clouds"][-FLOOR_CLOUDS:]), raw_xyz, lv.get("shift", FLOOR_SHIFT_M))
             self.arriving, self.beside = None, []
             if ALONG_WALLS and self.refit is None and self._walls_run() is not None:
                 # No floor drawn before to lay the frame on: turned to the way the walls run (_along_walls).
@@ -2518,7 +2584,7 @@ class MapFrame:
                           "(%.1f° since the start)", said,
                           math.degrees(math.atan(math.hypot(self.leaned[0], self.leaned[1]))))
 
-    def _back_on_floor(self, floors, xyz, raw_xyz):
+    def _back_on_floor(self, floors, xyz, raw_xyz, shift_m=FLOOR_SHIFT_M):
         """A lift has brought the device to a floor it mapped before: lay the
         new instance's frame on that map. floors: the one at this height, and
         those it may be instead (_which_floor), nearest first.
@@ -2534,9 +2600,9 @@ class MapFrame:
         here = move_point(self.T, *raw_xyz)
         for floor in floors:
             floor.tried = self.inst   # here and in _fit_again, and no more (_drawn_before)
-        floor, found = self._which_floor(floors, xyz, here, FLOOR_SHIFT_M)
+        floor, found = self._which_floor(floors, xyz, here, shift_m)
         self.refit = {"floor": floor, "clouds": [], "pivot": here}
-        if self._lay_on(floor, xyz, here, None, FLOOR_SHIFT_M, False, found=found) is None:
+        if self._lay_on(floor, xyz, here, None, shift_m, False, found=found) is None:
             self.refit["floors"] = floors   # which of them it is, is still to be seen (_fit_again)
 
     def _which_floor(self, floors, xyz, here, shift_m):
@@ -2874,6 +2940,7 @@ class MapFrame:
         self.walls, self.runs, self.run_at = [], [], None
         self.inst += 1
         self.landings, self.landed, self.stop = [], None, None
+        self.stairs = None
         self.fresh, self.fresh_due = None, LEVEL_NEW
         self.steps.clear()
         self.up, self.raw_off = None, None
@@ -2901,7 +2968,8 @@ class MapFrame:
         reach = scan_reach(msg, *at) if at else None
         with self.lock:
             self.reach = reach
-            if reach is not None and self.imu_t is not None:
+            if reach is not None and self.imu_t is not None and not (self.bridge and self.bridge.get("glass")):
+                # (Not behind glass: the scans are laid where a Point-LIO has them that is not believed there.)
                 self.det.add_scan(self.imu_t, reach)
                 if self.log:
                     self.log.row("s", self.imu_t, reach)
@@ -3031,7 +3099,11 @@ class MapFrame:
             elif old_alive and now - b["killed"] > KILL_RETRY_S and not b["retried"]:
                 b["retried"] = True
                 self._kill_lio()
-            if not old_alive and age > BRIDGE_MAX_S and not smoky:
+            away = age
+            if b.get("glass"):
+                # Held for the ride, however long; Point-LIO is waited for from when the car stopped.
+                away = 0.0 if self.ride_z0 is not None else now - b["killed"]
+            if not old_alive and away > BRIDGE_MAX_S and not smoky:
                 if not KEEP_MAP:
                     rospy.logwarn("[map-frame] Point-LIO did not come back in %.0fs", age)
                     self.bridge = None

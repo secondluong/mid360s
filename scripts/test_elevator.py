@@ -29,7 +29,8 @@ def run(acc, seconds, lio_follows=False, shake=0.03, bias=(0.0, 0.0, 0.0),
 
     spin: rad/s the holder turns on the spot.
 
-    lio_follows: Point-LIO reports the true height (stairs) instead of none (lift).
+    lio_follows: Point-LIO reports the true height (stairs) instead of none (lift);
+    a number, that much of it (a lift car with glass walls).
     walk: (t_from, t_to, m/s) horizontal walking, with a walker's shake
     (shake_walk m/s² of noise; the 1.5 is far rougher than the walks recorded).
     reach: how far the lidar sees sideways, m (a lift car: about 1.3).
@@ -63,10 +64,10 @@ def run(acc, seconds, lio_follows=False, shake=0.03, bias=(0.0, 0.0, 0.0),
         if i % (HZ // 10) == 0:
             det.add_scan(t, reach(t))
             if lio:
-                det.add_pose(t, x, 0.0, h if lio_follows else 0.0)
+                det.add_pose(t, x, 0.0, h * lio_follows)
             if log:
                 log.write("s,%.4f,%.6g\n" % (t, reach(t)))
-                log.write("o,%.4f,%.6g,0,%.6g,0\n" % (t, x, h if lio_follows else 0.0))
+                log.write("o,%.4f,%.6g,0,%.6g,0\n" % (t, x, h * lio_follows))
         if log:
             log.write("i,%.4f,%s\n" % (t, ",".join("%.6g" % v for v in sample)))
         events += [(kind, val, t) for kind, val in det.add_imu(t, *sample)]
@@ -124,6 +125,95 @@ def test_height_point_lio_can_see_is_not_a_lift():
     # A platform lift with open sides, a ramp, being picked up.
     assert rejected(run(LIFT_UP, 20, lio_follows=True)[0], "height change")
     assert run(pushes((5, 0), (0.7, 1.5), (0.7, -1.5)), 12, lio_follows=True)[0] == []
+
+
+GLASS_UP = pushes((5, 0), (2.5, 0.42), (10, 0), (2.5, -0.42))   # as recorded: 1.06 m/s, 13 m
+
+
+def test_a_car_the_lidar_sees_out_of_is_a_lift():
+    # Recorded: a sightseeing lift. Behind its glass the lidar saw the shaft
+    # go by, and Point-LIO's height went up with the car: 1.05 m of the first
+    # 1.33 m, then 0.57 m/s of the 1.06 m/s. The push was turned down for it
+    # ("saw the height change +1.05 m"), the 13 m up came out as 5.3 m, and
+    # nine seconds on Point-LIO ran away at 11 m/s. The lidar reached 2.2 to
+    # 3.2 m in there, and the wearer stood still.
+    det = RideDetector()
+    events, h = run(GLASS_UP, 24, lio_follows=0.57, reach=lambda t: 2.7, det=det)
+    assert kinds(events) == ["reject", "start", "stop"] and "height change" in events[0][1], events
+    # Known within three seconds of the push, with most of the ride still to come,
+    assert events[1][2] < 5 + 2.5 + 3.0 and abs(events[1][1] - 5.0) < 0.5, events
+    assert abs(events[2][1] - h) < 0.4 and h > 13, (events, h)
+    assert det.car_reach == 2.7
+    # The wearer turning about as the car starts (0.56 rad/s of tipping on that ride) changes nothing,
+    sway = lambda t: 0.3 + (0.56 * math.sqrt(2) / (2 * math.pi) * math.sin(2 * math.pi * t) if t < 8 else 0.0)
+    events, h = run(GLASS_UP, 24, lio_follows=0.57, reach=lambda t: 2.7, pitch=sway)
+    assert kinds(events) == ["reject", "start", "stop"] and abs(events[2][1] - h) < 0.5, events
+    # nor does which way the car goes.
+    down = pushes((5, 0), (2.5, -0.42), (10, 0), (2.5, 0.42))
+    events, h = run(down, 24, lio_follows=0.4, reach=lambda t: 2.7)
+    assert kinds(events) == ["reject", "start", "stop"] and abs(events[2][1] - h) < 0.4 and h < -13, events
+    # The same recording replayed, Point-LIO went further with the car: 0.77 of the way for seconds on end.
+    events, h = run(GLASS_UP, 24, lio_follows=0.77, reach=lambda t: 2.7)
+    assert kinds(events) == ["reject", "start", "stop"] and events[1][2] < 5 + 2.5 + 5.0, events
+    assert abs(events[2][1] - h) < 0.4, (events, h)
+
+
+def test_a_car_behind_glass_that_gains_speed_twice_is_one_ride():
+    # Too soon after the first push for Point-LIO to be far enough behind; the second is the same ride.
+    twice = pushes((5, 0), (1.3, 0.4), (1.2, 0), (1.3, 0.4), (9, 0), (2.6, -0.4))
+    events, h = run(twice, 26, lio_follows=0.6, reach=lambda t: 2.7)
+    assert kinds(events) == ["reject", "reject", "start", "stop"], events
+    assert abs(events[2][1] - 5.0) < 0.5 and abs(events[3][1] - h) < 0.4 and h > 12, (events, h)
+
+
+def test_what_point_lio_saw_of_a_ride_behind_glass_is_told():
+    det = RideDetector()
+    events, _ = run(GLASS_UP, 10.6, lio_follows=0.57, reach=lambda t: 2.7, det=det)
+    assert kinds(events) == ["reject", "start"], events
+    # 0.57 of the height when the ride was known; the rest is what the map was out by, and growing.
+    h = 0.5 * 0.42 * 2.5 ** 2 + 0.42 * 2.5 * (events[1][2] - 7.5)
+    assert det.riding and abs(det.seen - 0.57 * h) < 0.15 and 1.0 < h - det.seen < 1.5, (det.seen, h)
+    # A ride in a car with walls has none of it.
+    det = RideDetector()
+    run(LIFT_UP, 8, det=det)
+    assert det.riding and det.seen == 0.0
+
+
+def test_height_point_lio_sees_all_of_is_still_not_a_lift():
+    # A platform with no walls, an escalator: the same speed, the wearer
+    # standing as still, and Point-LIO right about all of it. Left alone.
+    assert kinds(run(GLASS_UP, 24, lio_follows=1.0, reach=lambda t: 2.7)[0]) == ["reject", "reject"]
+    assert kinds(run(GLASS_UP, 24, lio_follows=0.92, reach=lambda t: 2.7)[0]) == ["reject", "reject"]
+    # Picked up and held: the speed does not stay, however little of it Point-LIO saw.
+    lifted = pushes((5, 0), (1.5, 0.6), (1.5, -0.6))
+    for part in (1.0, 0.5, 0.3):
+        assert "start" not in kinds(run(lifted, 20, lio_follows=part, reach=lambda t: 2.7)[0]), part
+    # Stairs in a narrow well: the speed stays, but nobody stands still on them.
+    stairs = pushes((5, 0), (1.5, 0.4))
+    events, _ = run(stairs, 20, lio_follows=0.5, reach=lambda t: 2.7, walk=(4, 20, 0.6))
+    assert "start" not in kinds(events), events
+    # And where the lidar then sees a room, it was no car.
+    events, _ = run(GLASS_UP, 24, lio_follows=0.57, reach=lambda t: 2.7 if t < 7.6 else 5.0)
+    assert "start" not in kinds(events) and "late" not in kinds(events), events
+
+
+def test_a_short_ride_behind_glass_is_caught_when_it_stops():
+    # One storey: the car slows before Point-LIO is far enough behind to tell.
+    # When it has stopped, 0.9 m of the 3 m are missing from Point-LIO's height.
+    hop = pushes((5, 0), (2, 0.5), (1, 0), (2, -0.5))
+    det = RideDetector()
+    events, h = run(hop, 16, lio_follows=0.7, reach=lambda t: 2.7, det=det)
+    assert kinds(events) == ["reject", "late"], events
+    assert abs(events[1][1] - h) < 0.3 and abs(det.seen - 0.7 * h) < 0.2, (events, h, det.seen)
+    assert abs(det.began - 5.0) < 0.5, det.began
+    # Seen all but whole, it is left as Point-LIO has it.
+    events, _ = run(hop, 16, lio_follows=0.9, reach=lambda t: 2.7)
+    assert kinds(events) == ["reject", "reject"], events
+    # In a car with walls the ride seen late has nothing of Point-LIO's in it.
+    pitch = lambda t: 0.1 + 0.5 * min(max((t - 5) / 1.5, 0.0), 1.0)
+    det = RideDetector()
+    events, _ = run(LIFT_UP, 20, pitch=pitch, det=det)
+    assert kinds(events) == ["reject", "late"] and det.seen == 0.0, events
 
 
 def test_the_same_push_in_a_room_is_not_a_lift():

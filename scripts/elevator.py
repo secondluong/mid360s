@@ -19,6 +19,16 @@ the lidar still sees a car and Point-LIO no change of height, the ride is
 reported then, as "late". Nor does moving about in the car end a ride that
 was seen to start: only leaving the car does.
 
+A car with glass walls is the other way about. The lidar sees out of it, the
+shaft and the floors going by, and Point-LIO's height goes with the car, but
+only part of the way: on the one recorded, 1.05 m of the first 1.33 m and
+0.57 m/s of the 1.06 m/s after, until nine seconds on it ran away. By the
+first push alone that is a device being picked up. It is a ride once the push
+has left a speed that stays, the wearer stands still, the lidar still sees no
+more than a car, and Point-LIO has fallen behind the accelerometer by more
+than it is out on stairs (_sees_out); or, in a ride too short for that, when
+the car stops and Point-LIO has seen only part of it (_rode_unseen).
+
 A push is measured from what the accelerometer reads at rest, and that level
 is only taken while the device is at rest: held still, or stood in a car. A
 walk shakes around it; a run reads 0.2 to 0.6 m/s² under it for as long as it
@@ -78,6 +88,15 @@ class RideDetector:
     OPEN_SCANS = 10      # this many scans in a row reaching past the car
     IMU_GAP_S = 0.2
 
+    # A car the lidar sees out of (_sees_out)
+    OUT_STEADY = 0.75    # of the speed the first push left is still there: picked up, it is gone again
+    OUT_QUIET_S = 1.0    # the wearer has stood still this long: on stairs nobody does
+    OUT_LAG = 0.15       # of the height by the accelerometer is missing from Point-LIO's,
+    OUT_LAG_M = 1.0      # and this much at least. Recorded: 40%, and 1.0 m two seconds after the push; the
+                         # same recording replayed, Point-LIO went with the car further, and 23% were missing
+                         # for seconds on end. The accelerometer alone is 4% out by then, 10% at the worst
+                         # by the end of a ride (what _height takes out).
+
     def __init__(self, car_max_m=3.5):
         # How far the lidar may reach sideways inside a car (see add_scan).
         # Not the size of the car: behind a wall that mirrors, the lidar sees
@@ -87,6 +106,9 @@ class RideDetector:
         # limit at all the strides of a run are followed into the next lift.
         self.car_max_m = car_max_m
         self.car_reach = None   # how far the lidar reached through the last push that it let pass
+        self.seen = 0.0         # of the ride last reported, how much Point-LIO's own height had gone with it, m
+        self.began = None       # and when it began, if that is known only later: the first push, and its end
+        self.pushed = None
         self._base = None    # the sensor's own, so it outlives reset()
         self._guess = True   # it was never yet taken with the device at rest
         self._poses = collections.deque()
@@ -107,11 +129,18 @@ class RideDetector:
         self._in_push = False
         self._unmatched = None   # a lift-like push that was turned down: when, its speed, where,
                                  # and the scans in a row since that reached past a car
-        self._shadow = None      # that push followed on, when only the hand was against it
+        self._shadow = None      # that push followed on, when only the hand was against it,
+                                 # or Point-LIO's height going the same way ("out": the speed it left)
+        self._went_with = None   # the push just judged: Point-LIO's height went with it, in what is a car otherwise
 
     @property
     def riding(self):
         return self.state == RIDE
+
+    @property
+    def slowing(self):
+        """In a ride, and a good part of its speed gone: the car is coming to its stop (or to one of two)."""
+        return self.state == RIDE and self.v * self._sign < self.OUT_STEADY * self._v_top
 
     def add_pose(self, t, x, y, z):
         """Point-LIO's pose, on the IMU clock, in a frame that survives restarts."""
@@ -182,6 +211,8 @@ class RideDetector:
             sh["h"] += sh["v"] * dt
             if t - sh["t0"] > self.RIDE_MAX_S:
                 self._shadow = None
+            elif "out" in sh and self.state != RIDE and self._sees_out(t, sh):
+                return [self._ride_known(t, sh)]
         if self.state == IDLE:
             if abs(u) <= self.A_GATE:
                 if quiet and not sh:   # not sh: as in a ride, the level it began with
@@ -229,6 +260,7 @@ class RideDetector:
                     self._xy = start[1:3]
                     self._in_push = False
                     self._t_fast, self._slowed = t, None
+                    self.seen = 0.0
                     events.append(("start", self._t0 - self.BOX_S / 2))
             elif t - self._t0 > self.PUSH_MAX_S:
                 # A step of the bias — if the device is at rest. On a run the
@@ -329,9 +361,14 @@ class RideDetector:
         if busy or lidar:
             at = self._poses[-1] if self._poses else None
             self._unmatched = {"t": t, "v": self.v, "xy": at and at[1:3], "open": 0}
-            if not lidar:
+            if lidar and self._went_with and sh and "out" in sh and sh["v"] * self.v > 0:
+                # The car behind glass gaining speed a second time: the same ride, followed on as it was.
+                self._shadow, sh["out"] = sh, abs(sh["v"])
+            elif not lidar or self._went_with:
                 self._shadow = {"t0": self._t0, "v": self._v_all, "h": self._h_all,
                                 "pose": self._pose_at(self._t0 - self.BOX_S / 2)}
+                if lidar:
+                    self._shadow["out"], self._shadow["t1"] = abs(self.v), t
             return None, lidar or busy
         return self._pose_at(self._t_open - self.BOX_S / 2), None
 
@@ -359,29 +396,89 @@ class RideDetector:
         lag = self.BOX_S / 2
         a = self._pose_at(self._t0 - lag)
         b = self._pose_at(self._t_open - lag)
+        self._went_with = None
         if a is None or b is None or b[0] - a[0] < 0.3 or self._pose_at(t) is None:
             return "no Point-LIO pose"
-        if abs(b[3] - a[3]) > max(0.1, 0.2 * abs(self._h_open)):
-            # Stairs, a ramp, being picked up.
-            return "Point-LIO saw the height change %+.2f m" % (b[3] - a[3])
-        if math.dist(a[1:3], b[1:3]) > self.car_max_m:
-            return "walking %.2f m" % math.dist(a[1:3], b[1:3])
         reach = [r for ts, r in self._scans if ts >= self._t0 - lag]
-        if len(reach) < self.SCANS_MIN:
-            return "no scans"
-        if max(reach) > self.car_max_m:
-            return "lidar reaches %.1f m — wider than a lift car" % max(reach)
-        self.car_reach = max(reach)
-        return None
+        room = ("walking %.2f m" % math.dist(a[1:3], b[1:3]) if math.dist(a[1:3], b[1:3]) > self.car_max_m
+                else "no scans" if len(reach) < self.SCANS_MIN
+                else "lidar reaches %.1f m — wider than a lift car" % max(reach) if max(reach) > self.car_max_m
+                else None)
+        if abs(b[3] - a[3]) > max(0.1, 0.2 * abs(self._h_open)):
+            # Stairs, a ramp, being picked up. Or a car the lidar sees out of: what follows will tell (_sees_out).
+            self._went_with = not room and (b[3] - a[3]) * self.v > 0
+            return "Point-LIO saw the height change %+.2f m" % (b[3] - a[3])
+        if not room:
+            self.car_reach = max(reach)
+        return room
+
+    def _sees_out(self, t, sh):
+        """Whether the push that shadow sh follows, turned down because
+        Point-LIO's height went with it, was a lift starting all the same: a
+        car the lidar sees out of.
+
+        Picked up, or stood up, the device stops again and Point-LIO has seen
+        all of it. On stairs, a ramp, an escalator or a platform with no
+        walls Point-LIO sees all of it too, and is right. Here the speed the
+        push left is still there with the wearer standing still, and
+        Point-LIO has seen only part of the height: it is held by the car,
+        which stands still around it, and pulled along by what goes by behind
+        the glass, and its height is neither's. (The lidar seeing a room, or
+        the device walked further than a car is wide, the shadow is no more.)
+        """
+        if t - self._t_rough < self.OUT_QUIET_S or sh["v"] * self._side(sh) < max(self.V_MIN, self.OUT_STEADY * sh["out"]):
+            return False
+        a, b = sh["pose"], self._pose_at(t)
+        if a is None or b is None:
+            return False
+        behind = (sh["h"] - (b[3] - a[3])) * self._side(sh)
+        return behind > max(self.OUT_LAG_M, self.OUT_LAG * abs(sh["h"]))
+
+    @staticmethod
+    def _side(sh):
+        return 1.0 if sh["h"] > 0 else -1.0
+
+    def _ride_known(self, t, sh):
+        """The ride that shadow sh has followed since its first push is
+        taken up as one seen to start (_sees_out)."""
+        b = self._pose_at(t)
+        self.seen, self.began, self.pushed = b[3] - sh["pose"][3], sh["t0"] - self.BOX_S / 2, sh["t1"]
+        self.car_reach = max(r for ts, r in self._scans if ts >= sh["t0"] - self.BOX_S / 2)
+        self._shadow = self._unmatched = None
+        self.state = RIDE
+        self._sign = self._side(sh)
+        self._t0, self._t_ride, self._t_open = sh["t0"], t, t
+        self.v = self._v_all = sh["v"]
+        self.h = self._h_all = sh["h"]
+        self._v_top = abs(self.v)
+        self._xy = b[1:3]
+        self._in_push = False
+        self._t_fast, self._slowed = t, None
+        return ("start", self._t0 - self.BOX_S / 2)
 
     def _rode_unseen(self, t, sh):
         """How far the ride went that shadow sh followed, now that the car has
         stopped; None if Point-LIO saw the height change with it. (A shadow
-        does not live to see the lidar reach past a car, or a walk.)"""
+        does not live to see the lidar reach past a car, or a walk.)
+
+        In a car the lidar sees out of, Point-LIO did see the height change,
+        but not all of it (_sees_out), in a ride over before that showed: it
+        was one if that much is still missing. self.seen is then what
+        Point-LIO has in its height already."""
         dh = self._height(sh["v"], sh["h"], t - sh["t0"])
         a, b = sh["pose"], self._pose_at(t)
-        if abs(dh) < self.MIN_DH or a is None or b is None or abs(b[3] - a[3]) > max(0.2, 0.1 * abs(dh)):
+        if abs(dh) < self.MIN_DH or a is None or b is None:
             return None
+        seen = b[3] - a[3]
+        if "out" in sh:
+            # Both pushes are in dh by now, so less will do than while the car was going.
+            if (dh - seen) * dh < 0 or abs(dh - seen) <= max(self.MIN_DH, self.OUT_LAG * abs(dh)):
+                return None
+        elif abs(seen) > max(0.2, 0.1 * abs(dh)):
+            return None
+        else:
+            seen = 0.0   # what a car with walls let through is no height
+        self.seen, self.began, self.pushed = seen, sh["t0"] - self.BOX_S / 2, sh.get("t1")
         return dh
 
     def _left_the_car(self, t):
