@@ -186,6 +186,7 @@ def test_a_floor_seen_again_turned_further_is_looked_for_further():
         assert fit > 0.8, fit
     # The node does look that far: its frame ends up turned by all of it.
     m = MapFrame.__new__(MapFrame)
+    m.tunnel = map_frame.Tunnel()
     m.T, m.landed, m.q_hist, m.inst, m.steps = IDENTITY, None, collections.deque(), 0, collections.deque()
     m._back_on_floor([floor], off.astype(np.float32), tuple(was))
     assert abs(math.degrees(turn_of(m.T[0])[2]) + 11.0) < 0.6 and m.refit["floor"] is floor
@@ -243,6 +244,7 @@ def test_another_place_does_not_fit():
 def bare_node(z):
     """A MapFrame without a node: only what a ride touches, the device at height z."""
     m = MapFrame.__new__(MapFrame)
+    m.tunnel = map_frame.Tunnel()
     m.T, m.bridge, m.ride_z0, m.arriving, m.beside, m.floors = IDENTITY, None, None, None, [], []
     m.landings, m.landed, m.stop, m.steps = [], None, None, collections.deque()
     m.z_out, m.late_step, m.leaving = None, 0.0, None
@@ -841,17 +843,17 @@ class Sent:
 
 
 @contextlib.contextmanager
-def a_node(keep=True, level_new=False, keep_level=False, along_walls=False, smoke=True, ride_wait=0.0):
+def a_node(keep=True, level_new=False, keep_level=False, along_walls=False, smoke=True, ride_wait=0.0, tunnel=True):
     """A MapFrame as main() makes it, acting on what it sees, with no ROS behind it.
     Whatever the board's own config/common.env says of these switches. ride_wait: how long after a lift ride is
     known Point-LIO is restarted for it (RIDE_RESTART_WAIT_S; at once, unless that is what is looked at)."""
     was = (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW,
-           map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS, map_frame.SMOKE)
+           map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS, map_frame.SMOKE, map_frame.TUNNEL_HOLD)
     waited, map_frame.RIDE_RESTART_WAIT_S = map_frame.RIDE_RESTART_WAIT_S, ride_wait
     clock = map_frame.time = Clock()
     rospy.Publisher, rospy.Subscriber = (lambda *a, **k: Sent()), (lambda *a, **k: None)
     map_frame.ACT, map_frame.KEEP_MAP, map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL = True, keep, level_new, keep_level
-    map_frame.ALONG_WALLS, map_frame.SMOKE = along_walls, keep and smoke
+    map_frame.ALONG_WALLS, map_frame.SMOKE, map_frame.TUNNEL_HOLD = along_walls, keep and smoke, tunnel
     try:
         m = MapFrame()
         m.in_thread = False   # the map is looked for out of smoke then and there
@@ -860,7 +862,7 @@ def a_node(keep=True, level_new=False, keep_level=False, along_walls=False, smok
         yield m, Carried(m, clock)
     finally:
         (map_frame.time, rospy.Publisher, rospy.Subscriber, map_frame.ACT, map_frame.KEEP_MAP,
-         map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS, map_frame.SMOKE) = was
+         map_frame.LEVEL_NEW, map_frame.KEEP_LEVEL, map_frame.ALONG_WALLS, map_frame.SMOKE, map_frame.TUNNEL_HOLD) = was
         map_frame.RIDE_RESTART_WAIT_S = waited
 
 
@@ -1780,6 +1782,7 @@ def test_a_floor_come_back_to_behind_glass_is_looked_for_as_far_as_the_wearer_ma
     _, off, _, was = seen_again(rng, math.radians(2.0), np.array([1.9, -1.7, 0.0]))
     for shift, right in ((FLOOR_SHIFT_M, False), (JOIN_SHIFT_M, True)):
         m = MapFrame.__new__(MapFrame)
+        m.tunnel = map_frame.Tunnel()
         m.T, m.landed, m.q_hist, m.inst, m.steps = IDENTITY, None, collections.deque(), 0, collections.deque()
         m._back_on_floor([floor], off.astype(np.float32), tuple(was), shift)
         out = np.abs(np.array(move_point(m.T, *was)) - (4.0, 3.0, 1.2)).max()
@@ -2665,6 +2668,7 @@ def test_what_point_lio_turned_before_a_ride_is_said_the_short_way_round():
     the log said "+358.3°"."""
     said = []
     m = MapFrame.__new__(MapFrame)
+    m.tunnel = map_frame.Tunnel()
     m.leaving, m.out_m = None, CAR_OUT_M
     now = quat(0.0, 0.0, 1.0)
     before = tuple(-c for c in quat(0.0, 0.0, 1.0 + math.radians(1.7)))
@@ -2677,6 +2681,161 @@ def test_what_point_lio_turned_before_a_ride_is_said_the_short_way_round():
         rospy.loginfo = old
     assert since == 10.0 and (close(q, before, 1e-6) or close(q, tuple(-c for c in before), 1e-6))
     assert len(said) == 1 and "turned -1.7°" in said[0], said
+
+
+
+# ── A tunnel: nothing the lidar sees says how far along it the device is ──────────
+
+def a_tunnel(rng, length=160.0, width=9.0, n=160000, niches=0.0):
+    """Points on the walls, floor and roof of a tunnel along x from x = -20, the floor at 0 and the roof at 5 m.
+    niches: every so many metres a wall 1.5 m out from either side, as a street has doorways."""
+    x = rng.uniform(-20.0, length - 20.0, n)
+    side = np.where(rng.random(n // 4) < 0.5, 0.5, -0.5) * width
+    parts = [np.column_stack([x[:n // 4], side, rng.uniform(0.0, 5.0, n // 4)]),
+             np.column_stack([x[n // 4:n // 2], -side, rng.uniform(0.0, 5.0, n // 4)]),
+             np.column_stack([x[n // 2:3 * n // 4], rng.uniform(-0.5, 0.5, n // 4) * width, np.zeros(n // 4)]),
+             np.column_stack([x[3 * n // 4:], rng.uniform(-0.5, 0.5, n - 3 * n // 4) * width, np.full(n - 3 * n // 4, 5.0)])]
+    if niches:
+        for at in np.arange(-20.0 + niches / 2, length - 20.0, niches):
+            for sign in (1.0, -1.0):
+                k = int(n * niches / length / 6)
+                parts.append(np.column_stack([np.full(k, at), sign * (0.5 * width - rng.uniform(0.0, 1.5, k)),
+                                              rng.uniform(0.0, 5.0, k)]))
+    return np.concatenate(parts)
+
+
+def paced(m, t, way, laid=2.0, v=(1.3, 0.0, 0.0)):
+    """Point-LIO on the scan it has just matched (tunnel_hold.hpp): what it laid, and which way it has the wearer going."""
+    said = map_frame.TwistStamped()
+    said.header.stamp = rospy.Time.from_sec(t)
+    said.twist.linear.x, said.twist.linear.y, said.twist.linear.z = v
+    said.twist.angular.x, said.twist.angular.y = laid, way
+    m.on_paced(said)
+
+
+def told(m):
+    """What Point-LIO was last told: (in a tunnel, the steps' speed, which way he was going or None)."""
+    said = m.pub_pace.msgs[-1].twist
+    return said.angular.x > 0.5, said.linear.x, said.angular.y if said.angular.y > -9.0 else None
+
+
+def test_in_a_tunnel_point_lio_is_told_what_the_steps_say():
+    with a_node() as (m, dev):
+        rng = np.random.default_rng(3)
+        dev.world, dev.scans = a_tunnel(rng), True
+        dev.go(1.0)
+        assert told(m)[0] is False and told(m)[1] == -1.0    # five scans looked at, two a second: not yet
+        dev.go(4.0)
+        tunnel, speed, hint = told(m)
+        assert tunnel and speed == 0.0 and hint is None and m.tunnel.median < 0.03, (told(m), m.tunnel.median)
+        assert m.pub_pace.msgs[-1].twist.linear.y == map_frame.Pace.STILL_SIGMA[0]
+        # Ten times a second, stamped as the IMU is.
+        assert 9 <= sum(1 for msg in m.pub_pace.msgs if msg.header.stamp.to_sec() > dev.t - 1.0) <= 11
+        # He walks: two steps a second, a stride each.
+        dev.go(6.0, v=(1.3, 0.0))
+        tunnel, speed, hint = told(m)
+        assert tunnel and abs(speed - map_frame.STRIDE_M / 0.5) < 0.05 and hint is None, told(m)
+        # Out into a street with doorways either side: the lidar holds the pose, and Point-LIO is left to it.
+        dev.world = a_tunnel(rng, niches=6.0)
+        dev.go(4.0, v=(1.3, 0.0))
+        assert told(m)[0] is False and m.tunnel.median > map_frame.Tunnel.OUT, m.tunnel.median
+    # MAP_TUNNEL_HOLD=false: it is told nothing.
+    with a_node(tunnel=False) as (m, dev):
+        dev.world, dev.scans = a_tunnel(np.random.default_rng(3)), True
+        dev.go(6.0)
+        assert m.pub_pace is None and not m.tunnel.inside
+
+
+def test_the_wearers_stride_is_learned_where_the_lidar_holds_the_pose_and_not_in_a_tunnel():
+    with a_node() as (m, dev):
+        rng = np.random.default_rng(4)
+        dev.world, dev.scans = a_tunnel(rng, niches=6.0), True
+        dev.go(5.0)
+        assert m.pace.stride == map_frame.STRIDE_M
+        dev.go(45.0, v=(1.0, 0.0))                 # two steps a second: half a metre each
+        assert abs(m.pace.stride - 0.5) < 0.03, m.pace.stride
+        # In the tunnel Point-LIO goes by the steps itself, and slides besides: nothing is learned of it.
+        dev.world = a_tunnel(rng)
+        dev.go(5.0, v=(1.0, 0.0))
+        assert m.tunnel.inside
+        found = len(m.stride.found)
+        dev.go(30.0, v=(1.6, 0.0))
+        assert len(m.stride.found) == found and abs(m.pace.stride - 0.5) < 0.03
+        assert abs(told(m)[1] - m.pace.stride / 0.5) < 0.05, told(m)
+
+
+def test_in_a_tunnel_a_held_pose_is_walked_on_by_the_steps_the_way_the_wearer_was_going():
+    with a_node() as (m, dev):
+        dev.world, dev.scans = a_tunnel(np.random.default_rng(5)), True
+        dev.go(20.0)
+        dev.go(10.0, v=(1.3, 0.0))
+        assert m.tunnel.inside and close(dev.shown()[1:3], (13.0, 0.0), 1e-6)
+        # Point-LIO's pose slides back under him at 2.5 m/s, as it did on the walk recorded, then leaves.
+        # It still has him going the way he went in (tunnel_hold.hpp, Way).
+        slid = [13.0, 0.0, 1.2]
+        for i in range(30):
+            slid[0] -= 0.25
+            paced(m, dev.t, 0.0)
+            dev.go(0.1, v=(1.3, 0.0), pose=tuple(slid))
+        assert m.bridge is None
+        for i in range(8):
+            slid[0] -= 30.0
+            paced(m, dev.t, 0.0)
+            dev.go(0.1, v=(1.3, 0.0), pose=tuple(slid))
+        b = m.bridge
+        assert b and m.kills and b["tunnel"]
+        # Carried on forwards at the steps' speed: not backwards at 2.5 m/s, which is what the poses said.
+        assert abs(b["v"][0] - map_frame.STRIDE_M / 0.5) < 0.05 and abs(b["v"][1]) < 1e-6, b["v"]
+        x0 = dev.shown()[1]
+        dev.go(2.5, v=(1.3, 0.0), lio=False)
+        assert 2.8 < dev.shown()[1] - x0 < 3.6 and m.tunnel.inside, (x0, dev.shown())   # still a tunnel meanwhile
+        # The new Point-LIO has him standing, and nothing it sees says which way he goes: it is told, in its own frame.
+        dev.restart(yaw0=2.0)
+        dev.go(0.5, v=(1.3, 0.0))
+        assert m.bridge is None and m.joins == 1
+        tunnel, speed, hint = told(m)
+        assert tunnel and speed > 1.2 and hint is not None, told(m)
+        assert abs((hint + 2.0 + math.pi) % (2 * math.pi) - math.pi) < 0.02, hint
+        dev.go(map_frame.WAY_HINT_S, v=(1.3, 0.0))
+        assert told(m)[2] is None and told(m)[0]
+
+
+def test_one_standing_in_a_tunnel_is_held_where_he_stands():
+    with a_node() as (m, dev):
+        dev.world, dev.scans = a_tunnel(np.random.default_rng(6)), True
+        dev.go(20.0)
+        dev.go(10.0, v=(1.3, 0.0))
+        dev.go(5.0)                                   # at his work
+        assert told(m)[:2] == (True, 0.0)
+        # Point-LIO's pose leaves all the same.
+        far = [13.0, 0.0, 1.2]
+        for i in range(10):
+            far[0] += 30.0
+            paced(m, dev.t, map_frame.NO_HINT, laid=1.0)
+            dev.go(0.1, pose=tuple(far))
+        assert m.bridge and m.bridge["v"] is None
+        dev.go(3.0, lio=False)
+        assert close(dev.shown()[1:3], (13.0, 0.0), 0.3), dev.shown()
+        dev.restart(yaw0=1.0)
+        dev.go(2.0)
+        assert m.bridge is None and told(m)[2] is None   # and the new one is told no way: he may set off either
+
+
+def test_in_a_tunnel_the_walls_drawn_before_are_not_fitted_to():
+    # As test_the_walls_drawn_before_put_right_what_the_walking_on_got_wrong, but the scans are a tunnel's:
+    # its walls fit as well anywhere along it, and the frame is left where the steps have it.
+    with a_node() as (m, dev):
+        in_the_lobby(m, dev, np.random.default_rng(9))
+        dev.restart(yaw0=0.4)
+        dev.go(0.5, v=(-0.2, 0.1))
+        off = math.dist(dev.shown()[1:3], dev.off()[:2])
+        assert m.joins == 1 and 1.4 < off < 2.0, off
+        m.tunnel.inside = True
+        dev.go(9.0, v=(-0.2, 0.1))
+        assert m.leaving is None
+        assert abs(math.dist(dev.shown()[1:3], dev.off()[:2]) - off) < 0.1, (off, dev.off(), dev.shown())
+        dev.go(25.0, v=(0.0, 0.0))
+        assert m.refit is None and abs(math.dist(dev.shown()[1:3], dev.off()[:2]) - off) < 0.1
 
 
 if __name__ == "__main__":

@@ -62,6 +62,7 @@ while :; do
   ROS_NAMESPACE=/replay taskset -c "${LIO_CPUS:-4-7}" ${REPLAY_LIO_BIN:-rosrun point_lio pointlio_mapping} __name:=lio \
     /aft_mapped_to_init:=/replay/raw/odom /Odometry:=/replay/raw/odom /cloud_registered:=/replay/raw/cloud \
     /cloud_registered_body:=/replay/cloud_body /Laser_map:=/replay/map /path:=/replay/path /tf:=/replay/tf \
+    /pointlio/pace:=/replay/pace /pointlio/paced:=/replay/paced \
     >/dev/null 2>&1
   sleep "${LIO_RESPAWN_S:-0.3}"
 done &
@@ -69,7 +70,7 @@ LIO_LOOP=$!
 
 LIO_NODE="${NODE}" LIO_ODOM_OUT=/replay/raw/odom LIO_CLOUD_OUT=/replay/raw/cloud \
   RELAY_ODOM_TOPIC=/replay/odom RELAY_CLOUD_TOPIC=/replay/cloud RELAY_IMU_TOPIC=/replay/imu \
-  DRIVER_CLOUD_TOPIC=/replay/lidar SIGHT_TOPIC=/replay/sight \
+  DRIVER_CLOUD_TOPIC=/replay/lidar SIGHT_TOPIC=/replay/sight LIO_PACE_TOPIC=/replay/pace LIO_PACED_TOPIC=/replay/paced \
   ELEVATOR_GUARD="${REPLAY_GUARD:-true}" ELEVATOR_LOG_DIR="${REPLAY_LOG_DIR:-}" \
   python3 -u "${SCRIPTS}/map_frame.py" __name:=replay_map_frame 2>&1 | grep --line-buffered -a "map-frame" &
 

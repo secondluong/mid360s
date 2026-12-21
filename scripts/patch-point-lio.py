@@ -337,6 +337,117 @@ def patch_buffer_lock(root: Path) -> None:
     print("patched", init, mapping, "buffers under their lock")
 
 
+def patch_tunnel_hold(root: Path) -> None:
+    """In a tunnel the filter's speed along it is held by the wearer's steps.
+
+    What it is for, and the arithmetic, are in tunnel_hold.hpp beside this
+    script, which is put in Point-LIO's include/. Here it is wired in:
+    laserMapping.cpp hears map_frame.py on /pointlio/pace (twist.linear: the
+    wearer's speed by his steps in m/s or -1, how good that is, the most it
+    can be; twist.angular: x 1 in a tunnel, y which way he was going when
+    this Point-LIO was started, rad in its frame, or -10) and lays it on the
+    filter after each scan's points, before the pose goes out. What it did goes out on
+    /pointlio/paced for the ride log: twist.linear the filter's velocity
+    after; twist.angular which was laid (tunnel_hold::Kind), which way it
+    has the wearer going (rad in its frame, -10: not known), and how far
+    from its frame's own it has "down" (rad).
+
+    With nobody on /pointlio/pace, or out of a tunnel, nothing is laid:
+    Point-LIO as it was. Only with the IMU as an output of the filter
+    (use_imu_as_input: false), as it is run here.
+    """
+    ours = Path(__file__).with_name("tunnel_hold.hpp")
+    if not ours.is_file():
+        raise SystemExit(f"patch-point-lio: {ours} is not there: it goes with this script")
+    (root / "include" / "tunnel_hold.hpp").write_text(ours.read_text(encoding="utf-8"), encoding="utf-8")
+    mapping = root / "src" / "laserMapping.cpp"
+    if "tunnel_hold" in mapping.read_text(encoding="utf-8"):
+        return
+    replace_once(
+        mapping,
+        '#include "li_initialization.h"\n',
+        '#include "li_initialization.h"\n'
+        "#include <geometry_msgs/TwistStamped.h>\n"
+        '#include "tunnel_hold.hpp"\n',
+    )
+    replace_once(
+        mapping,
+        "int main(int argc, char** argv)\n",
+        "// Held along a tunnel by the wearer's steps (tunnel_hold.hpp).\n"
+        "tunnel_hold::Pace pace_said;\n"
+        "tunnel_hold::Way way_kept;\n"
+        "double held_last = -1.0;\n"
+        "\n"
+        "void pace_cbk(const geometry_msgs::TwistStamped::ConstPtr &msg)\n"
+        "{\n"
+        "    std::lock_guard<std::mutex> buffers(mtx_buffer);   // the loop reads it under this\n"
+        "    pace_said.t = msg->header.stamp.toSec();\n"
+        "    pace_said.speed = msg->twist.linear.x;\n"
+        "    pace_said.sigma = msg->twist.linear.y;\n"
+        "    pace_said.most = msg->twist.linear.z;\n"
+        "    pace_said.tunnel = msg->twist.angular.x > 0.5;\n"
+        "    pace_said.hint = msg->twist.angular.y;\n"
+        "}\n"
+        "\n"
+        "void hold_in_tunnel(const ros::Publisher &pubPaced, double now)\n"
+        "{\n"
+        "    Eigen::Vector3d v = kf_output.x_.vel, down = kf_output.x_.gravity;\n"
+        "    Eigen::Matrix3d turned = kf_output.x_.rot;\n"
+        "    way_kept.see(pace_said, now, v, down, atan2(turned(1, 0), turned(0, 0)));\n"
+        "    Eigen::Matrix3d h;\n"
+        "    Eigen::Vector3d z;\n"
+        "    int rows = 0;\n"
+        "    double sigma = 0.0;\n"
+        "    int kind = tunnel_hold::measure(pace_said, now, v, down, way_kept, h, z, rows, sigma);\n"
+        "    if (kind != tunnel_hold::NONE)\n"
+        "    {\n"
+        "        if (kind != tunnel_hold::MOST && held_last > 0.0 && now > held_last && now - held_last < 1.0)\n"
+        "        {\n"
+        "            tunnel_hold::loosen<30>(kf_output.P_, down, now - held_last);\n"
+        "        }\n"
+        "        Eigen::Matrix<double, 30, 1> dx;\n"
+        "        tunnel_hold::lay<30>(kf_output.P_, h, z, rows, sigma, dx);\n"
+        "        kf_output.x_.boxplus(dx);\n"
+        "        Eigen::Vector3d g = kf_output.x_.gravity;\n"
+        "        kf_output.x_.gravity = g * (G_m_s2 / g.norm());   // its length is known\n"
+        "    }\n"
+        "    held_last = now;\n"
+        "    if (fabs(now - pace_said.t) > tunnel_hold::STALE_S)\n"
+        "    {\n"
+        "        return;   // nobody is saying anything: nothing to report\n"
+        "    }\n"
+        "    geometry_msgs::TwistStamped said;\n"
+        "    said.header.stamp = ros::Time().fromSec(now);\n"
+        "    said.twist.linear.x = kf_output.x_.vel(0);\n"
+        "    said.twist.linear.y = kf_output.x_.vel(1);\n"
+        "    said.twist.linear.z = kf_output.x_.vel(2);\n"
+        "    said.twist.angular.x = kind;\n"
+        "    said.twist.angular.y = way_kept.known ? atan2(way_kept.d(1), way_kept.d(0)) : -10.0;\n"
+        "    said.twist.angular.z = acos(std::min(1.0, -kf_output.x_.gravity(2) / G_m_s2));\n"
+        "    pubPaced.publish(said);\n"
+        "}\n"
+        "\n"
+        "int main(int argc, char** argv)\n",
+    )
+    replace_once(
+        mapping,
+        "    ros::Subscriber sub_imu = nh.subscribe(imu_topic, 400, imu_cbk);\n",
+        "    ros::Subscriber sub_imu = nh.subscribe(imu_topic, 400, imu_cbk);\n"
+        '    ros::Subscriber sub_pace = nh.subscribe("/pointlio/pace", 5, pace_cbk);\n'
+        '    ros::Publisher pubPaced = nh.advertise<geometry_msgs::TwistStamped>("/pointlio/paced", 5);\n',
+    )
+    replace_once(
+        mapping,
+        "            /******* Publish odometry downsample *******/\n",
+        "            if (!use_imu_as_input)\n"
+        "            {\n"
+        "                hold_in_tunnel(pubPaced, lidar_end_time);   // before the pose goes out\n"
+        "            }\n"
+        "            /******* Publish odometry downsample *******/\n",
+    )
+    print("patched", mapping, "held along a tunnel by the steps")
+
+
 def patch_cmake(root: Path) -> None:
     cmake = root / "CMakeLists.txt"
     text = cmake.read_text(encoding="utf-8")
@@ -362,6 +473,7 @@ def main() -> int:
     patch_live_queues(root)
     patch_start_in_motion(root)
     patch_buffer_lock(root)
+    patch_tunnel_hold(root)
     return 0
 
 

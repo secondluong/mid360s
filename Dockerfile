@@ -96,9 +96,9 @@ RUN if [ "${GIT_SSL_NO_VERIFY}" = "1" ]; then git config --global http.sslVerify
 # Official Point-LIO still depends on livox_ros_driver (SDK1). Mid-360
 # needs livox_ros_driver2; rewrite package/message names only.
 # Force Release and enable OpenMP on aarch64 (RK3588 4×A76).
-COPY scripts/patch-point-lio.py /tmp/patch-point-lio.py
+COPY scripts/patch-point-lio.py scripts/tunnel_hold.hpp /tmp/
 RUN python3 /tmp/patch-point-lio.py ${CATKIN_WS}/src/point_lio \
-    && rm -f /tmp/patch-point-lio.py
+    && rm -f /tmp/patch-point-lio.py /tmp/tunnel_hold.hpp
 
 WORKDIR ${CATKIN_WS}
 SHELL ["/bin/bash", "-c"]

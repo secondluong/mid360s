@@ -83,13 +83,16 @@ import time
 
 import numpy as np
 import rospy
+from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, PointCloud2, PointField
 from std_msgs.msg import Bool, Header, String
 
 from elevator import G, RideDetector
 from node_kill import kill_node
+from pace import STRIDE_M, Pace, Stride
 from sight import BLIND_M, Paces, Sight, far_points, find_wide
+from tunnel import Tunnel, scan_held
 
 RAW_ODOM = os.environ.get("LIO_ODOM_OUT", "/pointlio/raw/odom")
 RAW_CLOUD = os.environ.get("LIO_CLOUD_OUT", "/pointlio/raw/cloud_registered")
@@ -99,7 +102,18 @@ IMU_TOPIC = os.environ.get("RELAY_IMU_TOPIC", "/livox/imu")
 SCAN_TOPIC = os.environ.get("DRIVER_CLOUD_TOPIC", "/livox/lidar")   # the lidar's own scans (CarWalls)
 SIGHT_TOPIC = os.environ.get("SIGHT_TOPIC", "/pointlio/sight")   # whether the lidar sees, as JSON (_sight_said)
 LIO_NODE = os.environ.get("LIO_NODE", "/laserMapping")
+# In a tunnel Point-LIO is told what the wearer's steps say of his speed (on_scan, on_imu; tunnel.py, pace.py).
+PACE_TOPIC = os.environ.get("LIO_PACE_TOPIC", "/pointlio/pace")
+PACED_TOPIC = os.environ.get("LIO_PACED_TOPIC", "/pointlio/paced")   # what Point-LIO did with it, for the log
+STRIDE_FIRST_M = float(os.environ.get("MAP_STRIDE_M", "%g" % STRIDE_M))   # a step, until this walk's own is known
+STRIDE_HELD = 0.15     # tunnel.held's ratio over which a pose is held well enough to learn a stride from
+STRIDE_SAID_M = 0.03   # the stride is logged again when it has changed by this
+TUNNEL_EVERY = 5       # scans between two looked at for a tunnel: two a second, 18 ms each
+PACE_EVERY = 20        # IMU samples between two words to Point-LIO: ten a second
+WAY_HINT_S = 6.0       # a Point-LIO started in a tunnel is told for this long which way the wearer was going
+NO_HINT = -10.0        # as tunnel_hold.hpp
 ACT = os.environ.get("ELEVATOR_GUARD", "watch") == "true"
+TUNNEL_HOLD = ACT and os.environ.get("MAP_TUNNEL_HOLD", "true") != "false"   # false: Point-LIO is told nothing
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
 ALONG_WALLS = ACT and os.environ.get("MAP_ALONG_WALLS", "false") == "true"   # off: see _along_walls
 LEVEL_NEW = ACT and os.environ.get("MAP_LEVEL_NEW", "false") == "true"     # off: see _begun
@@ -1119,6 +1133,17 @@ class MapFrame:
         self.bridge = None     # held pose while Point-LIO restarts
         self.sight = Sight()   # whether the lidar sees anything (on_scan)
         self.paces = Paces()   # the wearer's steps (on_imu)
+        self.pace = Pace(STRIDE_FIRST_M)   # and what they say of his speed, for Point-LIO in a tunnel
+        self.stride = Stride()   # how long they are, learned where the lidar holds the pose
+        self.stride.m = STRIDE_FIRST_M
+        self.stride_said = STRIDE_FIRST_M   # as last logged
+        self.pace_due = 0      # IMU samples until Point-LIO is told again
+        self.tunnel = Tunnel()   # whether the scans are a tunnel's (on_scan)
+        self.tunnel_t = None   # the stamp of the last scan looked at for it
+        self.scans = 0         # counted, for looking at every TUNNEL_EVERY-th
+        self.raw_q = None      # Point-LIO's last orientation, its own frame: levels a scan
+        self.way = None        # which way Point-LIO has the wearer going in a tunnel: (stamp, rad in its frame)
+        self.way_hint = None   # and which way a Point-LIO started in one is told he goes: (until, rad in its frame)
         self.smoke = None      # from the lidar going blind until the map is found again: the pose held, … (_into_smoke)
         self.smoke_run = 0     # counted up whenever a search for the map then under way is no longer wanted
         self.smoke_was = None  # how the last such stay ended, for /pointlio/sight
@@ -1168,6 +1193,8 @@ class MapFrame:
         self.pub_odom = rospy.Publisher(OUT_ODOM, Odometry, queue_size=20, tcp_nodelay=True)
         self.pub_cloud = rospy.Publisher(OUT_CLOUD, PointCloud2, queue_size=4)
         self.pub_sight = rospy.Publisher(SIGHT_TOPIC, String, queue_size=2, latch=True)
+        self.pub_pace = rospy.Publisher(PACE_TOPIC, TwistStamped, queue_size=5, tcp_nodelay=True) if TUNNEL_HOLD else None
+        rospy.Subscriber(PACED_TOPIC, TwistStamped, self.on_paced, queue_size=20, tcp_nodelay=True)
         rospy.Subscriber(IMU_TOPIC, Imu, self.on_imu, queue_size=400, tcp_nodelay=True)
         rospy.Subscriber(RAW_ODOM, Odometry, self.on_odom, queue_size=50, tcp_nodelay=True)
         rospy.Subscriber(RAW_CLOUD, PointCloud2, self.on_cloud, queue_size=4, buff_size=1 << 22)
@@ -1195,7 +1222,24 @@ class MapFrame:
             self.gyro.add(t, w.x, w.y, w.z)
             k = self.imu_scale
             self.shake.add(k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
+            steps = self.paces.n
             self.paces.add(t, k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
+            if self.paces.n != steps:
+                self.pace.step(t)
+            self.pace_due -= 1
+            if self.pace_due <= 0 and self.pub_pace:
+                # Ten times a second, in a tunnel or not: Point-LIO lays nothing it has not just been told, and
+                # out of a tunnel keeps which way the wearer goes by it (tunnel_hold.hpp).
+                self.pace_due = PACE_EVERY
+                said = TwistStamped()
+                said.header.stamp = msg.header.stamp
+                said.twist.linear.x, said.twist.linear.y, said.twist.linear.z = self.pace.say(t, self.shake.now)
+                said.twist.angular.x = 1.0 if self._in_tunnel(t) else 0.0
+                hint = self.way_hint
+                if hint and not t < hint[0]:
+                    self.way_hint = hint = None
+                said.twist.angular.y = hint[1] if hint else NO_HINT
+                self.pub_pace.publish(said)
             self.car.add_imu(a.x * k, a.y * k, a.z * k)
             if self.up and self.raw_off and 0.0 <= t - self.raw_off[0] < 0.4:
                 # The latest pose, turned on by the gyro to this sample.
@@ -1242,6 +1286,70 @@ class MapFrame:
                 b["slowing"], b["fresh"], b["stood"] = True, False, False
                 self._restart_for(b, time.monotonic())
 
+    def _in_tunnel(self, t):
+        """Whether Point-LIO is to go by the steps at t (the sensors' clock): the scans are a tunnel's, and
+        were looked at within the last two seconds."""
+        return self.tunnel.inside and self.tunnel_t is not None and abs(t - self.tunnel_t) < 2.0
+
+    def on_paced(self, msg):
+        """What Point-LIO did with the steps' word on the scan it has just matched: what it laid (0 nothing,
+        1 standing, 2 walking, 3 no faster than a wearer on foot), its velocity after, which way it has the
+        wearer going (rad in its frame, NO_HINT: not known) and how far from its frame's own it has "down"
+        (rad). Into the log; and the way is kept for when this Point-LIO is no longer to be believed (_hold)."""
+        v, a = msg.twist.linear, msg.twist.angular
+        t = msg.header.stamp.to_sec()
+        with self.lock:
+            self.way = (t, a.y) if a.y > NO_HINT / 2 else None
+            if self.log:
+                self.log.row("h", t, a.x, v.x, v.y, v.z, a.y, a.z)
+
+    def _by_steps(self, last, v):
+        """In a tunnel, the velocity (x, y; map frame) to carry a held pose on at, or None to leave it standing:
+        the steps' speed, the way Point-LIO had the wearer going there. v: as the poses before `last` had it,
+        which in a tunnel is Point-LIO's slide as much as the wearer's walk: gone by only for want of better."""
+        speed = self.pace.say(self.imu_t, self.shake.now)[0] if self.imu_t is not None else -1.0
+        if speed == 0.0:
+            return None   # he stands
+        way = self.way
+        if way is not None and abs(last["stamp"].to_sec() - way[0]) < 5.0:
+            x, y, _ = move_point((self.T[0], (0.0, 0.0, 0.0)), math.cos(way[1]), math.sin(way[1]), 0.0)
+        elif v is not None:
+            x, y = v
+        else:
+            return None
+        flat = math.hypot(x, y)
+        if flat < 1e-6:
+            return None
+        if speed < 0.0:
+            speed = min(math.hypot(*v), self.pace.stride * 2.0) if v is not None else 0.0   # no walk: no faster than one
+        return (x / flat * speed, y / flat * speed) if speed > WALK_ON_MPS[0] else None
+
+    def _look_for_tunnel(self, stamp, xyz):
+        """Every TUNNEL_EVERY-th scan: whether what the lidar sees holds the pose across and not along
+        (tunnel.py). Point-LIO is then told what the wearer's steps say of his speed (on_imu).
+
+        While Point-LIO is away or the lidar blind there is no pose to level a scan by: it stays as it was,
+        a tunnel or not, for the Point-LIO that comes up to be told at once."""
+        self.scans += 1
+        if not TUNNEL_HOLD or self.scans % TUNNEL_EVERY:
+            return
+        with self.lock:
+            q = self.raw_q if self.bridge is None and self.smoke is None else None
+        ratio, axis = scan_held(xyz, q_matrix(q)) if q is not None else (None, 0.0)
+        with self.lock:
+            was = self.tunnel.inside
+            if q is not None:
+                self.tunnel.add(ratio)
+            self.tunnel_t = stamp
+            if self.log:
+                self.log.row("t", stamp, -1.0 if ratio is None else ratio, axis, float(self.tunnel.inside),
+                             self.pace.stride, self.paces.n)
+            if self.tunnel.inside and not was:
+                rospy.logwarn("[map-frame] a tunnel: the lidar does not hold the pose along it — Point-LIO goes by "
+                              "the wearer's steps that way (%.2f m a step)", self.pace.stride)
+            elif was and not self.tunnel.inside:
+                rospy.loginfo("[map-frame] out of the tunnel: the lidar holds the pose all round again")
+
     def on_scan(self, msg):
         """The lidar's own scans: whether it sees anything at all (Sight),
         and the walls of a lift car (CarWalls), Point-LIO's being no use
@@ -1258,6 +1366,7 @@ class MapFrame:
         except (struct.error, ValueError):
             return
         far = far_points(xyz)
+        self._look_for_tunnel(stamp, xyz)
         with self.lock:
             if self.sight.add(stamp, far):
                 self._sight_changed(time.monotonic())
@@ -1390,6 +1499,9 @@ class MapFrame:
             v = ((last["x"] - back[0]["x"]) / dt, (last["y"] - back[0]["y"]) / dt)
             if not WALK_ON_MPS[0] < math.hypot(*v) < WALK_ON_MPS[1]:
                 v = None
+        tunnel = self.tunnel.inside
+        if tunnel:
+            v = self._by_steps(last, v)
         self.bridge = {
             "x": last["x"], "y": last["y"], "z": last["z"],
             "q": last["off"], "q_t": None,
@@ -1400,10 +1512,11 @@ class MapFrame:
             # Up or down by the accelerometer (_climb), if it is to be gone by: not from a pose gone back to.
             "z0": last["z"], "climb": last is self.last and self.climb.sure(), "climbing": False,
             "up": [0.0, 0.0, 0.0, 0.0, 0.0, 0],   # the accelerometer as the held pose turns it: first and last t, sums, samples
+            "tunnel": tunnel,   # the new instance is told which way the wearer goes (on_odom)
         }
         self.fast_t = None
         rospy.logwarn("[map-frame] %s — the pose is carried on%s until Point-LIO is back, the map is kept", why,
-                      " at %.1f m/s" % math.hypot(*v) if v else "")
+                      " at %.1f m/s%s" % (math.hypot(*v), " by the steps" if tunnel else "") if v else "")
         if kill:
             self._restart_for(self.bridge, now)
         return self.bridge
@@ -1454,8 +1567,9 @@ class MapFrame:
         yaw = 2.0 * math.atan2(z, w)
         k = dt * (min(1.0, self.shake.now / b["shake"]) if b["shake"] > 0.5 else 1.0)
         c, s = math.cos(yaw), math.sin(yaw)
-        b["x"] += (c * b["v"][0] - s * b["v"][1]) * k
-        b["y"] += (s * b["v"][0] + c * b["v"][1]) * k
+        b["going"] = (c * b["v"][0] - s * b["v"][1], s * b["v"][0] + c * b["v"][1])   # which way, as the device has turned
+        b["x"] += b["going"][0] * k
+        b["y"] += b["going"][1] * k
 
     def _climb(self, b, now):
         """Move the held pose up or down as far as the accelerometer says the
@@ -2217,6 +2331,17 @@ class MapFrame:
             fast = self._ran_away(stamp, p)
             self.raw_seq, self.raw_mono = seq, now
             self.raw_xy = (p.x, p.y)
+            self.raw_q = q
+            # A stride is learned of a pose the lidar holds all round, and of Point-LIO's own: not of one it was told.
+            self.stride.add(stamp, p.x, p.y, self.paces.n,
+                            self.tunnel_t is not None and abs(stamp - self.tunnel_t) < 2.0 and not self.tunnel.inside
+                            and self.tunnel.sure and self.tunnel.median > STRIDE_HELD and not fast
+                            and self.bridge is None and self.smoke is None and self.ride_z0 is None)
+            self.pace.stride = self.stride.m
+            if abs(self.stride.m - self.stride_said) >= STRIDE_SAID_M:
+                rospy.loginfo("[map-frame] the wearer's step: %.2f m by the lidar (taken for %.2f m until now)",
+                              self.stride.m, self.stride_said)
+                self.stride_said = self.stride.m
             sm = self.smoke
             if sm and sm["phase"] == "blind":
                 return   # what Point-LIO says in smoke is no pose: the one held goes out instead (tick)
@@ -2276,6 +2401,13 @@ class MapFrame:
                 # is up is the new instance's own.
                 self.T = (tie_heading if blind or smoky else tie_frames)(held, hold_q, (p.x, p.y, p.z), q)
                 self.bridge = None
+                self.way = self.way_hint = None
+                going = b.get("tunnel") and (b.get("going") or b.get("v"))
+                if going and not b["ride"] and not smoky:
+                    # Started under a wearer walking down a tunnel, it has him standing, and nothing it sees
+                    # says otherwise: it is told which way he was being walked on (tunnel_hold.hpp, Way).
+                    gx, gy, _ = move_point((q_inv(self.T[0]), (0.0, 0.0, 0.0)), going[0], going[1], 0.0)
+                    self.way_hint = (stamp + WAY_HINT_S, math.atan2(gy, gx))
                 self.leaving = {"q": b["q"], "q_t": b["q_t"], "poses": 0, "mono": None, "off": [], "clouds": [],
                                 "tied": (p.x, p.y, p.z), "car": b["ride"],
                                 # Behind glass the pose stood in the car until this instance spoke, the wearer
@@ -2872,6 +3004,8 @@ class MapFrame:
         The height stays the one held unless the ceiling says otherwise: the
         device may be on the stairs yet, or on its way past."""
         rf["near"] = near = self._drawn_before(here[2])
+        if self.tunnel.inside:
+            return None   # its walls fit anywhere along it (_lay_on)
         walls = xyz[(xyz[:, 2] > here[2] + 0.2) & (xyz[:, 2] < here[2] + 1.5), :2].astype(np.float64)
         reach = REFIT_SHIFT_M + math.radians(REFIT_WIDE_DEG) * 0.5 * FLOOR_HALF_M
         for floor in near:
@@ -2919,6 +3053,12 @@ class MapFrame:
         (after a lift; without one the height held is the better, and a
         ceiling 1.5 m off is the next storey's). found: what find_floor has
         said already (_which_floor)."""
+        if self.tunnel.inside:
+            # Its walls fit as well anywhere along it: on the walk recorded in one, fitted 2.5 m along, as
+            # far as was looked, three times of four.
+            rospy.loginfo("[map-frame] in a tunnel the walls drawn before fit anywhere along it — the frame is left "
+                          "as the steps have it")
+            return None
         if found is None:
             turn_deg, wide_deg, step_deg = turns
             walls = xyz[(xyz[:, 2] > here[2] + 0.2) & (xyz[:, 2] < here[2] + 1.5), :2].astype(np.float64)
@@ -2970,6 +3110,7 @@ class MapFrame:
         self.fresh, self.fresh_due = None, LEVEL_NEW
         self.steps.clear()
         self.up, self.raw_off = None, None
+        self.way = self.way_hint = None
         self.leaned = [0.0, 0.0, 0.0, 0.0]
         self.lost = False
         self.last, self.z_out = None, None   # of the map that was

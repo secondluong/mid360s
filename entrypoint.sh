@@ -96,7 +96,8 @@ fi
 # What this container was started with: config/common.env comes with the code,
 # and a board whose lifts or walls do nothing mostly has these otherwise.
 echo "[entrypoint] settings: ELEVATOR_GUARD=${ELEVATOR_GUARD} MAP_KEEP_ON_RESTART=${MAP_KEEP_ON_RESTART}" \
-  "LIO_SEED_GRAVITY=${LIO_SEED_GRAVITY} WALL_MAP=${WALL_MAP:-true} WALLS_TO_MYVIEW=${WALLS_TO_MYVIEW:-false}"
+  "LIO_SEED_GRAVITY=${LIO_SEED_GRAVITY} WALL_MAP=${WALL_MAP:-true} WALLS_TO_MYVIEW=${WALLS_TO_MYVIEW:-false}" \
+  "MAP_TUNNEL_HOLD=${MAP_TUNNEL_HOLD:-true} MAP_STRIDE_M=${MAP_STRIDE_M:-0.70}"
 
 LIDAR_WAIT_TIMEOUT_S="${LIDAR_WAIT_TIMEOUT_S:-0}"
 LAN_WAIT_TIMEOUT_S="${LAN_WAIT_TIMEOUT_S:-30}"
