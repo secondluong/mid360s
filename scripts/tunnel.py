@@ -32,6 +32,7 @@ filter the lidar does hold, it is outweighed.
 
 import collections
 import math
+from statistics import median
 
 import numpy as np
 
@@ -120,6 +121,79 @@ class Tunnel:
         return self.inside
 
 
+class ReturnHeight:
+    """Limit differential levelling drift on a sustained reverse traversal.
+
+    Only compare points of the SAME Point-LIO instance. Its raw map may
+    curl through many degrees, but nearby points share the same local up.
+    Project the separation onto that up, rather than imposing a flat floor
+    or assuming the two sides of the tunnel are at the same height.
+    """
+    def __init__(self):
+        self.track = collections.deque(maxlen=1800)  # ~30 min at 1 Hz
+        self.matches = collections.deque(maxlen=6)
+        self.since = None
+        self.last = None
+        self.rate = 0.0
+
+    def add(self, t, point, up, height):
+        """Return a small vertical translation for the entire map transform."""
+        dt = t-self.last if self.last is not None else 0.0
+        self.last = t
+        if not 0 < dt < 0.5:
+            self.matches.clear()
+            self.rate = 0.0
+            self.since = t
+            # The far end can widen briefly, interrupting tunnel mode.
+            # Beyond a minute only keep a turn near where we lost it.
+            if dt <= 0 or dt > 90 or (dt > 60 and math.dist(point, self.track[-1][1:4]) > 15):
+                self.track.clear()
+        if not self.track or t-self.track[-1][0] >= 1.0:
+            xyz = np.asarray(point)
+            self.rate = self._rate(t, xyz, np.asarray(up), height)
+            self.track.append((t, *point, *up, height))
+        return self.rate * dt if 0 < dt < 0.5 else 0.0
+
+    def _rate(self, t, xyz, up, height):
+        if not self.track or t-self.since < 4 or t-self.track[0][0] < 35:
+            return 0.0
+        history = np.asarray(self.track)
+        past = history[(history[:, 0] < t-30) & (history[:, 0] >= t-1800)]
+        if len(past) < 5:
+            return 0.0
+        delta = xyz-past[:, 1:4]
+        dist2 = np.einsum('ij,ij->i', delta, delta)
+        j = int(dist2.argmin())
+        if j < 3 or dist2[j] > 6**2:
+            return 0.0
+        ref = past[j]
+        a, b = ref[1:4]-past[j-3, 1:4], xyz-history[-3, 1:4]
+        la, lb = np.linalg.norm(a), np.linalg.norm(b)
+        if (ref[0]-past[j-3, 0] > 4.5 or t-history[-3, 0] > 4.5 or
+                min(la, lb) < 2 or a @ b > -0.94*la*lb):
+            return 0.0
+        # Reject stacked passages, different local verticals and approaches
+        # to a dead end (closest point is along rather than across the way).
+        dz = delta[j] @ ref[4:7]
+        error = ref[7] + dz - height
+        if (abs(dz) > 0.7 or abs(error) > 3.5 or abs(delta[j] @ a) > 1.5*la
+                or up @ ref[4:7] < math.cos(math.radians(2.0))):
+            return 0.0
+        hits = self.matches
+        if hits and (t-hits[-1][0] > 2.5 or not -5 <= ref[0]-hits[-1][1] <= 0.1):
+            hits.clear()
+        hits.append((t, ref[0], error))
+        if len(hits) < 5 or hits[0][1]-ref[0] < 3:
+            return 0.0
+        errors = [h[2] for h in hits]
+        if max(errors)-min(errors) > 0.55:
+            return 0.0
+        residual = median(errors)
+        if abs(residual) < 0.10:
+            return 0.0
+        return max(-0.04, min(0.04, residual/10))
+
+
 # Along an otherwise featureless tube, paint, joints and reflectors can
 # distinguish one stretch from the next. Never use Point-LIO's translation
 # to find them: it already includes the very steps we are checking.
@@ -166,9 +240,8 @@ def _profiles(xyz, r, axis):
     return marks.astype(float), distant, contrast
 
 
-def _shift(old, new, threshold, gap):
-    """Magnitude of a unique shift in metres. A weak/repeated pattern is
-    unknown, NOT evidence for zero travel."""
+def _peak(old, new):
+    """Shift magnitude, peak strength and margin over the next plausible shift."""
     x = old[:, SEARCH:-SEARCH]
     energy = (x*x).sum()
     if energy < 1:
@@ -179,9 +252,15 @@ def _shift(old, new, threshold, gap):
     scores = dot / np.sqrt(energy * (sums[n:] - sums[:-n]).clip(min=0) + 1e-6)
     peak = int(scores.argmax())
     other = scores[np.abs(np.arange(len(scores)) - peak) > 4]
-    if peak in (0, len(scores)-1) or scores[peak] < threshold or scores[peak] - other.max() < gap:
+    if peak in (0, len(scores)-1):
         return None
-    return abs(peak - SEARCH) * BIN_M
+    return abs(peak - SEARCH) * BIN_M, scores[peak], scores[peak] - other.max()
+
+
+def _shift(old, new, threshold, gap):
+    """A weak/repeated pattern is unknown, NOT evidence for zero travel."""
+    peak = _peak(old, new)
+    return peak[0] if peak and peak[1] >= threshold and peak[2] >= gap else None
 
 
 class Motion:
@@ -191,17 +270,24 @@ class Motion:
     def __init__(self):
         self.scans = collections.deque(maxlen=6)
         self.stationary = collections.deque(maxlen=5)
+        self.trial = StopTrial()
+        self.trial_still = None
 
-    def add(self, t, xyz, r, normals):
+    def _release(self):
+        self.stationary.clear()
+        self.trial = StopTrial()
+
+    def add(self, t, xyz, r, normals, record=False):
         """Return (in place, measured axial speed or None) for this scan."""
+        self.trial_still = None
         if self.scans and not 0 < t - self.scans[-1][0] < 0.85:
             self.scans.clear()
-            self.stationary.clear()
+            self._release()
         eig, vectors = np.linalg.eigh(normals.T @ normals)
         u = vectors[:, 0]
         if eig[1] < WALLS or eig[0] > 0.2 * eig[1] or abs(u[2]) > 0.7:
             self.scans.clear()
-            self.stationary.clear()
+            self._release()
             return False, None
         while self.scans and t - self.scans[0][0] > LAG_S + 0.25:
             self.scans.popleft()
@@ -209,28 +295,28 @@ class Motion:
         before, points, reflectivity, v = self.scans[0]
         dt = t - before
         if dt < LAG_S - 0.25 or abs(u @ v) < 0.97:
-            self.stationary.clear()
+            self._release()
             return False, None
         axis = u + v if u @ v > 0 else u - v
         axis /= np.linalg.norm(axis)
         a, x, full_x = _profiles(points, reflectivity, axis)
         b, y, full_y = _profiles(xyz, r, axis)
         marks = _shift(a, b, 0.60, 0.25) if min(a.sum(), b.sum()) >= 20 else None
-        texture = _shift(x, y, 0.25, 0.12)
-        if texture is None and (marks is None or marks <= 0.2):
-            # A strong whole-wall match can confirm a stop only when
-            # off-centre texture independently supports zero shift.
+        off = _peak(x, y)
+        texture = off[0] if off and off[1] >= 0.25 and off[2] >= 0.12 else None
+        if record or (texture is None and (marks is None or marks <= 0.2)):
             xf, yf = x[:, SEARCH:-SEARCH], y[:, SEARCH:-SEARCH]
             agreement = (xf * yf).sum() / math.sqrt((xf*xf).sum() * (yf*yf).sum() + 1e-6)
-            if agreement > 0.08:
-                near = _shift(full_x, full_y, 0.32, 0.15)
-                if near is not None and near <= 0.2:
-                    texture = near
+            wall = _peak(full_x, full_y) if record or agreement > 0.08 else None
+            if (texture is None and (marks is None or marks <= 0.2) and agreement > 0.08
+                    and wall and wall[0] <= 0.2 and wall[1] >= 0.32 and wall[2] >= 0.15):
+                texture = wall[0]
+            if record:
+                self.trial_still = self.trial.vote(t, marks, texture, off, wall, agreement)
         if marks is not None and texture is not None and abs(marks - texture) > 0.4:
             self.stationary.clear()
             return False, None
-        # A reflector alone can be on the wearer or a vehicle. Require
-        # persistent wall agreement to veto steps, release on movement.
+        # Only the established detector drives the velocity filter.
         dist = marks if marks is not None else texture
         if dist is not None and dist > 0.4:
             self.stationary.clear()
@@ -238,3 +324,47 @@ class Motion:
             self.stationary.append(t)
         still = len(self.stationary) >= 3 and t - self.stationary[-3] <= 2.1 and t - self.stationary[-1] < 0.8
         return still, dist / dt if dist is not None else None
+
+
+class StopTrial:
+    """Diagnostic only: compare wall peaks on exactly the same scan pairs.
+
+    The December 22 replay was sensitive to which scan in five was used.
+    Do not use these votes to suppress movement or calibrate a stride.
+    """
+    def __init__(self):
+        self.stationary = collections.deque(maxlen=6)
+        self.confirmed = self.travel = self.last = None
+
+    def vote(self, t, marks, texture, off, wall, agreement):
+        if self.last is not None and not 0 < t-self.last < 0.85:
+            self.stationary.clear()
+            self.confirmed = self.travel = None
+        self.last = t
+        if any(v is not None and v > 0.2 for v in (marks, texture)):
+            self.stationary.clear()
+            self.confirmed = None
+            self.travel = t
+            return False
+        # A specular spot follows a moving scanner. A real stop needs
+        # distinct off-centre peaks too. Allow one bin of bobbing: a
+        # displaced peak may have little correlation at exactly zero.
+        supporting = wall is not None and wall[0] <= 0.2 and wall[1] >= 0.21 and wall[2] >= 0.10
+        both = bool(supporting and off and off[0] <= BIN_M and off[1] >= 0.18 and off[2] >= 0.08)
+        if texture is not None or both or (supporting and agreement > 0.08):
+            self.stationary.append((t, both, texture is not None, both and agreement > 0.08))
+            recent = [v for v in self.stationary if t-v[0] <= 2.6]
+            distinct = sum(v[1] for v in recent)
+            strong = sum(v[2] for v in recent)
+            # After recent travel require a full set of strong matches.
+            # Never let peaks all displaced from zero establish a stop.
+            moving = self.travel is not None and t-self.travel < 6.0
+            if (len(recent) >= 3 and distinct >= 2 and any(v[3] for v in recent)
+                    and strong >= (3 if moving else 1)):
+                self.confirmed = t
+        # Bridge one poor match. Once released, a weak peak alone must
+        # not bring back an old stop.
+        if self.confirmed is not None and (t-self.confirmed > 4.0 or t-self.stationary[-1][0] >= 0.8):
+            self.stationary.clear()
+            self.confirmed = None
+        return self.confirmed is not None

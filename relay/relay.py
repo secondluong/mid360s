@@ -1000,6 +1000,8 @@ class Relay:
                 out[k] = said[k]
         if said.get("frame") != self._odom_frame:
             out.pop("at", None)       # a place in a map that is not the one the poses are of
+        elif "at" in out and said.get("state") == "blind" and "pdr" in said:
+            out["pdr"] = said["pdr"]  # training overlay, never a pose
         return json.dumps(out, separators=(",", ":"))
 
     def sight_now(self) -> list:

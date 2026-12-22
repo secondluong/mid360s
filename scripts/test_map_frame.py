@@ -2432,6 +2432,90 @@ def sight_says(m):
     return json.loads(m.pub_sight.msgs[-1].data)
 
 
+def test_smoke_pdr_is_a_separate_trace_and_disappears_on_loss_or_exit():
+    with given(map_frame, SMOKE_PDR=True), a_node() as (m, dev):
+        dev.scans, dev.world = True, a_yard(np.random.default_rng(45))
+        dev.at = (2.0, 4.0, 1.2)
+        dev.go(1.0)
+        dev.go(9.0, v=(1.1, 0))
+        door, _, said = into_the_smoke(m, dev)
+        dev.go(5.0, v=(1.1, 0), lio=False)
+        msg = sight_says(m)
+        assert msg["pdr"]["status"] == "estimate", msg
+        path = msg["pdr"]["path"]
+        assert len(path) >= 6 and 3 < path[-1][0] - door[0] < 7, path
+        assert all(math.dist(p[1:4], door) < 0.3 for p in m.pub_odom.msgs[said:])
+        dev.go(2.0, imu=False, lio=False)
+        assert sight_says(m)["pdr"] == {"status": "imu"}
+        dev.go(1.5, lio=False)
+        assert sight_says(m)["pdr"] == {"status": "imu"}
+        dev.blind = False
+        dev.go(1.2, lio=False)
+        assert sight_says(m)["state"] == "finding" and "pdr" not in sight_says(m)
+        dev.blind = True
+        dev.go(1.0, lio=False)
+        assert sight_says(m)["pdr"] == {"status": "unanchored"}
+
+
+def test_smoke_vertical_is_only_a_warning_and_a_log_even_after_90_seconds():
+    from test_smoke_stairs import walk
+    from unittest.mock import Mock
+
+    fit = ((1, 0, 0, 0, 1, 0), 1.0)
+    def trial(enabled):
+        with given(map_frame, SMOKE_STAIRS=enabled):
+            p = map_frame.SmokePDR(0, quat(0, 0, 0), (0, 0, 0), fit, (1, 2, 3))
+        for i in range(1, 9001):
+            p.add(i/100, (0, 0, 9.81), (0, 0, 0), 0)
+        for t, up, step in walk(1):
+            p.add(90+t, (0, 0, up), (0, 0, 0), 0.3 if step else 0)
+        return p
+
+    p, original = trial(True), trial(False)
+    assert original.vertical is None and original.report(125) == {"status": "drift"}
+    assert (p.x, p.y, p.z, p.q, p.distance) == (original.x, original.y, 3, original.q, original.distance)
+    assert p.report(125) == {"status": "vertical"}
+    event, = p.vertical.events
+    assert event["start"] > 90 and abs(event["dz"] - 3) < 0.25
+    with a_node() as (m, dev):
+        m.imu_t, m.log, sm = 125, Mock(), {}
+        m._log_vertical(sm, p)
+        m._log_vertical(sm, p)
+        m.log.row.assert_called_once_with("pdr_vertical", 125, event["start"], event["end"],
+                                          event["dz"], event["low"], event["high"], event["steps"])
+
+
+def test_smoke_pdr_no_guess_without_calibration_and_optional_switch():
+    for enabled in (True, False):
+        with given(map_frame, SMOKE_PDR=enabled), a_node() as (m, dev):
+            dev.scans, dev.world = True, a_yard(np.random.default_rng(46))
+            dev.go(1.5)
+            into_the_smoke(m, dev)
+            msg = sight_says(m)
+            assert msg["state"] == "blind" and msg.get("pdr") == ({"status": "uncalibrated"} if enabled else None)
+
+
+def test_smoke_pdr_ignores_a_jolt_tracks_a_bend_and_retires_the_trace():
+    fit = ((1, 0, 0, 0, 1, 0), 1.0)
+    def trial(tilt):
+        return map_frame.SmokePDR(0, quat(0, tilt, math.pi/2), (0, 0, 0.02), fit, (1, 2, 3))
+    p = trial(math.radians(80))
+    for i in range(1, 21):
+        p.add(i/10, (0, 0, 0), (0, 0, 0.02), 0.55 if i == 1 else 0)
+    assert p.distance == 0
+    for i in range(21, 41):
+        p.add(i/10, (0, 0, 0), (0, 0, 0.02), 0.55 if i % 5 == 0 else 0)
+    assert abs(p.x - 1) < 0.01 and p.y > 3 and p.z == 3 and p.stop is None
+    assert p.report(91) == {"status": "drift"}
+    p.distance = 36
+    assert p.report(45) == {"status": "drift"}
+    p.add(5, (0, 0, 0), (0, 0, 0), 0.55)
+    assert p.report(46) == {"status": "imu"}
+    p = trial(math.pi)
+    p.add(0.1, (0, 0, 0), (0, 0, 0.02), 0.55)
+    assert p.report(1) == {"status": "tilt"}
+
+
 def test_in_smoke_the_pose_is_held_where_the_wearer_went_in_and_point_lio_is_left_alone():
     with a_node() as (m, dev):
         into_the_yard(m, dev, np.random.default_rng(31))
@@ -2457,10 +2541,18 @@ def test_in_smoke_the_pose_is_held_where_the_wearer_went_in_and_point_lio_is_lef
 
 
 def test_out_of_smoke_point_lio_starts_afresh_and_its_map_is_found_in_the_one_drawn_before():
-    with a_node() as (m, dev):
+    from unittest.mock import Mock
+    with given(map_frame, SMOKE_PDR=True, SMOKE_STAIRS=True), a_node() as (m, dev):
         into_the_yard(m, dev, np.random.default_rng(32))
         door, drawn, _ = into_the_smoke(m, dev)
+        # The yard circuit has no straight calibration walk. Supply an
+        # independent trace here to test what gets logged when it ends.
+        m.smoke["pdr"] = map_frame.SmokePDR(m.imu_t, quat(0, 0, 0), (0, 0, 0),
+                                            ((1, 0, 0, 0, 1, 0), 1.0), door)
         dev.go(60.0, v=(0.5, 0.3), lio=False)
+        rows = []
+        m.log = Mock(t0=0, **{"flush.return_value": None})
+        m.log.row = lambda *row: rows.append(row) if row[0].startswith("pdr") else None
         # He comes out 12 m from where he went in, facing another way.
         dev.at, dev.heading = (15.0, 4.0, 1.2), 2.0
         dev.blind = False
@@ -2479,6 +2571,11 @@ def test_out_of_smoke_point_lio_starts_afresh_and_its_map_is_found_in_the_one_dr
         assert all(math.dist(p[1:4], door) < 0.3 for p in m.pub_odom.msgs[said:])   # and the pose still held
         dev.go(2.0, v=(0.5, 0.0))
         assert m.smoke is None and len(m.kills) == 1
+        assert len([r for r in rows if r[0] == "pdr_end"]) == 1, rows
+        anchor, = [r for r in rows if r[0] == "pdr_anchor"]
+        # First new pose, not the current position, now 4+ m further on.
+        assert 2 < anchor[2] < 5 and math.dist(anchor[3:5], (15.0, 4.0)) < 0.6, anchor
+        m.log = None
         assert math.dist(dev.shown()[1:3], dev.at[:2]) < 0.3, (dev.shown()[1:4], dev.at)
         assert abs(dev.shown()[3] - 1.2) < 0.1
         assert abs((yaw_of(dev.shown()[4]) - dev.heading + math.pi) % (2 * math.pi) - math.pi) < math.radians(2)
@@ -2748,6 +2845,31 @@ def test_in_a_tunnel_point_lio_is_told_what_the_steps_say():
         dev.world, dev.scans = a_tunnel(np.random.default_rng(3)), True
         dev.go(6.0)
         assert m.pub_pace is None and not m.tunnel.inside
+
+
+def test_tunnel_height_moves_the_frame_only_on_a_supported_return():
+    with given(map_frame, TUNNEL_RETURN=True), a_node(keep_level=True) as (m, dev):
+        m.tunnel.inside = True
+        for i in range(601):
+            m.tunnel_t = i/10
+            m._tunnel_height(i/10, (i/10, 0, 0))
+        assert m.T == IDENTITY
+        m.T = (IDENTITY[0], (8, 7, -0.8))
+        for i in range(501):
+            m.tunnel_t = 70+i/10
+            m._tunnel_height(70+i/10, (60-i/10, 1, 0))
+        assert m.T[0] == IDENTITY[0] and m.T[1][:2] == (8, 7) and abs(m.T[1][2]) < 0.15
+        previous = m.T
+        m.tunnel.inside = False
+        m._tunnel_height(120.1, (9.9, 1, 0))
+        assert m.T == previous
+        m._new_map("new raw coordinate system")
+        assert not m.return_height.track and not m.return_height.matches
+    for enabled, level in [(True, False), (False, True)]:
+        with given(map_frame, TUNNEL_RETURN=enabled), a_node(keep_level=level) as (m, dev):
+            m.tunnel.inside, m.tunnel_t = True, 50
+            m._tunnel_height(50, (5, 0, 0))
+            assert not m.return_height.track
 
 
 def test_marching_in_place_in_a_tunnel_does_not_push_the_filter_or_the_restart():

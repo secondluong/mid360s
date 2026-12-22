@@ -65,15 +65,19 @@ def test_smoke_is_told_as_it_comes_every_second_while_it_lasts_and_as_it_goes():
 def test_a_myview_that_connects_is_told_how_it_is_now():
     r, sent = a_relay()
     assert r.sender.greeting() == []                          # nothing said yet, nothing to tell
-    r.on_sight(Said(state="blind", frame="map-1-0", t=6.0, far=0, at=[1.0, 2.0, 0.5], seconds=40, steps=50, walked=30.0))
+    pdr = {"status": "estimate", "path": [[1, 2, 0.5], [4, 2, 0.5]]}
+    r.on_sight(Said(state="blind", frame="map-1-0", t=6.0, far=0, at=[1.0, 2.0, 0.5], seconds=40,
+                    steps=50, walked=30.0, pdr=pdr))
     (told,) = [json.loads(t) for t in r.sender.greeting()]
     assert told["type"] == "sight" and told["state"] == "blind" and told["seconds"] == 40
+    assert told["pdr"] == pdr and told["at"] == [1.0, 2.0, 0.5]
 
 
 def test_a_place_in_another_map_is_not_passed_on():
     r, sent = a_relay(frame="map-2-0")
-    r.on_sight(Said(state="blind", frame="map-1-0", t=6.0, far=0, at=[1.0, 2.0, 0.5], seconds=1, steps=0, walked=0.0))
-    assert sent[-1]["state"] == "blind" and "at" not in sent[-1]
+    r.on_sight(Said(state="blind", frame="map-1-0", t=6.0, far=0, at=[1.0, 2.0, 0.5], seconds=1, steps=0,
+                    walked=0.0, pdr={"status": "estimate", "path": [[1, 2, 0.5]]}))
+    assert sent[-1]["state"] == "blind" and "at" not in sent[-1] and "pdr" not in sent[-1]
 
 
 def test_what_is_not_a_sight_is_left_and_the_switch_keeps_it_from_myview():

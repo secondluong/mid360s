@@ -56,9 +56,10 @@
 
   // The walls the device found, as slabs (walls.js).
   const wallLayer = new WallLayer(THREE, scene);
-  // Whether the lidar sees: in smoke, where the pose is held and how far from it at most (sight.js).
+  // A training trace must never enter the measured trajectory or remain live after a dropout.
   const sightLayer = new SightLayer(THREE, scene);
   const elSight = document.getElementById("sight");
+  let sightExpiry;
 
   function showSight(say) {
     elSight.hidden = !say;
@@ -1135,6 +1136,7 @@
       cloudBounds.makeEmpty();
       liveChunks = [];
       wallLayer.clear();
+      clearTimeout(sightExpiry);
       sightLayer.clear();
       showSight(null);
       ui.floors = [];
@@ -1162,7 +1164,14 @@
     } else if (msg.type === "walls") {
       wallLayer.apply(msg);
     } else if (msg.type === "sight") {
+      clearTimeout(sightExpiry);
       showSight(sightLayer.apply(msg));
+      if (msg.state === "blind" || msg.state === "finding") {
+        sightExpiry = setTimeout(() => {
+          sightLayer.clear();
+          showSight({level: "blind", text: "定位状态未更新 · 实际位置未知"});
+        }, 3500);
+      }
     } else if (msg.type === "pose" && msg.p) {
       appendTrajPoint(msg.p);
       pose = msg.p;

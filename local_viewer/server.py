@@ -262,6 +262,10 @@ class Hub:
         if said.get("at") and said.get("frame") == self._odom_frame:
             at, rb = said["at"], self._rebase
             out["at"] = [round(float(v), 2) for v in (rb.points(np.asarray(at, dtype=np.float64))[0] if rb else at)]
+            if said["state"] == "blind" and isinstance(said.get("pdr"), dict):
+                pdr = out["pdr"] = dict(said["pdr"])
+                if rb and pdr.get("path"):
+                    pdr["path"] = rb.points(pdr["path"]).astype(float).round(2).tolist()
         return out
 
     def add_client(self, ws: web.WebSocketResponse) -> None:

@@ -92,7 +92,8 @@ from elevator import G, RideDetector
 from node_kill import kill_node
 from pace import STRIDE_M, Pace, Stride
 from sight import BLIND_M, Paces, Sight, far_points, find_wide
-from tunnel import Motion, Tunnel, held, scan_faces
+from smoke_stairs import StairEvidence
+from tunnel import Motion, ReturnHeight, Tunnel, held, scan_faces
 
 RAW_ODOM = os.environ.get("LIO_ODOM_OUT", "/pointlio/raw/odom")
 RAW_CLOUD = os.environ.get("LIO_CLOUD_OUT", "/pointlio/raw/cloud_registered")
@@ -114,11 +115,14 @@ WAY_HINT_S = 6.0       # a Point-LIO started in a tunnel is told for this long w
 NO_HINT = -10.0        # as tunnel_hold.hpp
 ACT = os.environ.get("ELEVATOR_GUARD", "watch") == "true"
 TUNNEL_HOLD = ACT and os.environ.get("MAP_TUNNEL_HOLD", "true") != "false"   # false: Point-LIO is told nothing
+TUNNEL_RETURN = os.environ.get("MAP_TUNNEL_RETURN", "true") != "false"
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
 ALONG_WALLS = ACT and os.environ.get("MAP_ALONG_WALLS", "false") == "true"   # off: see _along_walls
 LEVEL_NEW = ACT and os.environ.get("MAP_LEVEL_NEW", "false") == "true"     # off: see _begun
 KEEP_MAP = ACT and os.environ.get("MAP_KEEP_ON_RESTART", "true") != "false"   # see _hold
 SMOKE = KEEP_MAP and os.environ.get("MAP_SMOKE", "true") != "false"          # see _into_smoke
+SMOKE_PDR = os.environ.get("MAP_SMOKE_PDR", "true") != "false"  # training overlay only, never a pose
+SMOKE_STAIRS = os.environ.get("MAP_SMOKE_STAIRS", "true") != "false"
 SMOKE_GIVE_UP_S = float(os.environ.get("MAP_SMOKE_GIVE_UP_S", "180"))   # out of the smoke this long and the map drawn
                        # before not found again: a new one is begun (_find_the_map). 0: never, the pose stays held
 SMOKE_DUMP = os.environ.get("MAP_SMOKE_DUMP", "")   # a folder: what each search for the map was given, to look at after
@@ -350,6 +354,140 @@ class Gyro:
     def forget(self):
         """Point-LIO restarted: its next orientation is in another frame."""
         self.ref = None
+
+
+class WalkingAxis:
+    """How this device is worn. Learn from straight walks in sight, not from
+    which way a firefighter happens to face when the smoke closes in."""
+
+    def __init__(self):
+        self.start = None
+        self.samples = collections.deque(maxlen=15)
+
+    def see(self, t, x, y, z, q, paces, good):
+        if not good:
+            self.start = None
+            return
+        here = (t, x, y, z, q, paces.n, paces.m)
+        prev = self.start
+        if prev is None or t < prev[0]:
+            self.start = here
+            return
+        if t - prev[0] < 2.0:
+            return
+        self.start = here
+        t0, x0, y0, z0, q0, n0, m0 = prev
+        dx, dy = x - x0, y - y0
+        d = math.hypot(dx, dy)
+        if not (t - t0 < 2.3 and 1.5 <= d <= 3.6 and abs(z - z0) < 0.4
+                and 3 <= paces.n - n0 <= 5 and paces.m > m0
+                and abs(sum(a*b for a, b in zip(q, q0))) > math.cos(math.radians(12))):
+            return
+        # Map travel direction expressed in the sensor's axes, averaged over the endpoints.
+        r, s = q_matrix(q0), q_matrix(q)
+        axis = tuple(((r[0][i] + s[0][i])*x + (r[1][i] + s[1][i])*y) / (2*d)
+                     for x, y in ((dx, dy), (-dy, dx)) for i in range(3))
+        self.samples.append((t, axis, d / (paces.m - m0)))
+
+    def fit(self, t):
+        recent = [(v, k) for ts, v, k in self.samples if 0 <= t - ts < 180]
+        if len(recent) < 2:
+            return None
+        mean = tuple(sum(a) / len(recent) for a in zip(*(v for v, k in recent)))
+        norm = math.sqrt(sum(a*a for a in mean) / 2)
+        if norm < 0.9 or sum(a*b for a, b in zip(mean, recent[-1][0])) < 1.5:
+            return None
+        return tuple(a / norm for a in mean), min(1.25, max(0.75, float(np.median([k for v, k in recent]))))
+
+
+class SmokePDR:
+    """An independent, horizontal training trace. Never used by Point-LIO,
+    the map search, lift detector, or /odom. No assumed mounting direction."""
+
+    def __init__(self, t, q, bias, fit, origin):
+        self.t, self.q, self.bias = t, q, tuple(bias)
+        self.start = t
+        self.axis, self.scale = fit
+        self.x, self.y, self.z = origin
+        self.path = [list(origin)]
+        self.distance = 0.0
+        self.previous = None
+        self.intervals = collections.deque(maxlen=4)
+        self.stop = None
+        self.vertical = StairEvidence(t) if SMOKE_STAIRS else None
+
+    def add(self, t, a, w, length):
+        """One IMU sample (m/s², rad/s); length is zero except at a step."""
+        if self.stop:
+            return
+        dt, self.t = t - self.t, t
+        if not 0 <= dt <= 0.2 or not all(map(math.isfinite, (*a, *w, length, *self.q, *self.bias))):
+            self.stop = "imu"
+            return
+        # Carry the last lidar attitude, bias frozen at entry. Gravity corrects
+        # roll and pitch slowly; it cannot correct heading.
+        q = q_mul(self.q, q_turn(tuple((v - b)*dt for v, b in zip(w, self.bias))))
+        g = math.sqrt(sum(v*v for v in a))
+        x, y, up = move_point((q, (0, 0, 0)), *a)
+        if self.vertical is not None:
+            self.vertical.add(t, up, length > 0)
+        if 0.8*G < g < 1.2*G:
+            q = q_mul(q_turn((y*dt/(5*g), -x*dt/(5*g), 0)), q)
+        self.q = q
+        if not length:
+            return
+        # Best planar rotation of both forward and left: forward alone
+        # points almost straight down when bending over in the fire drill.
+        fx, fy, _ = move_point((q, (0, 0, 0)), *self.axis[:3])
+        lx, ly, _ = move_point((q, (0, 0, 0)), *self.axis[3:])
+        x, y = fx + ly, fy - lx
+        alignment = math.hypot(x, y)  # 1 + cos(tilt from the learned walking frame)
+        if alignment < 0.5:
+            self.stop = "tilt"
+            return
+        h = math.atan2(y, x)
+        prev, self.previous = self.previous, (t, h, length, alignment)
+        if not prev or t - prev[0] > 1.2:
+            self.intervals.clear()
+            return   # an isolated jolt is not evidence of travel
+        self.intervals.append(t - prev[0])
+        turn = abs(math.atan2(math.sin(h - prev[1]), math.cos(h - prev[1])))
+        # A regular upright walk resembles the calibration. In a crouch,
+        # shuffling or handling equipment, a swing is much less informative.
+        steady = (min(alignment, prev[3]) > 1.85 and 0.4 <= self.intervals[-1] <= 0.8
+                  and (len(self.intervals) >= 3 or min(length, prev[2]) >= 0.45)
+                  and max(self.intervals) - min(self.intervals) <= 0.25)
+        if steady:
+            # A second regular step confirms the first. Don't lose a full
+            # stride at every start; don't restore an isolated turn.
+            if len(self.intervals) == 1 and turn < math.radians(15):
+                self.advance(prev[1], min(0.85, prev[2] * self.scale))
+            d = min(0.85, length * self.scale) * min(1.0, max(0.0, (math.radians(60) - turn) / math.radians(40)))
+        else:
+            d = min(0.8, 1.1 * (length / 0.97)**(1/0.6) * self.scale)
+            d *= max(0.0, 1.0 - turn / math.radians(35))
+        self.advance(h, d)
+
+    def advance(self, h, d):
+        self.x += d * math.cos(h)
+        self.y += d * math.sin(h)
+        self.distance += d
+        if not self.drifted() and d > 0:
+            self.path.append([round(self.x, 2), round(self.y, 2), self.z])
+
+    def drifted(self):
+        return self.t - self.start > 90 or self.distance > 35
+
+    def report(self, seconds):
+        # Operational display limits, not a statistical accuracy guarantee.
+        if self.stop:
+            return {"status": self.stop}
+        if self.vertical and self.vertical.events:
+            # A horizontal trace on the entry floor would now be misleading.
+            return {"status": "vertical"}
+        if seconds > 90 or self.drifted():
+            return {"status": "drift"}
+        return {"status": "estimate", "path": self.path}
 
 
 LIVOX_POINT = np.dtype([("dt", "<u4"), ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
@@ -1134,12 +1272,14 @@ class MapFrame:
         self.bridge = None     # held pose while Point-LIO restarts
         self.sight = Sight()   # whether the lidar sees anything (on_scan)
         self.paces = Paces()   # the wearer's steps (on_imu)
+        self.walk_axis = WalkingAxis()
         self.pace = Pace(STRIDE_FIRST_M)   # and what they say of his speed, for Point-LIO in a tunnel
         self.stride = Stride()   # how long they are, learned where the lidar holds the pose
         self.stride.m = STRIDE_FIRST_M
         self.stride_said = STRIDE_FIRST_M   # as last logged
         self.pace_due = 0      # IMU samples until Point-LIO is told again
         self.tunnel = Tunnel()   # whether the scans are a tunnel's (on_scan)
+        self.return_height = ReturnHeight()
         self.tunnel_t = None   # the stamp of the last scan looked at for it
         self.motion = Motion()
         self.in_place = None   # last scan confirming no longitudinal travel
@@ -1225,10 +1365,13 @@ class MapFrame:
             self.gyro.add(t, w.x, w.y, w.z)
             k = self.imu_scale
             self.shake.add(k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
-            steps = self.paces.n
+            steps, walked = self.paces.n, self.paces.m
             self.paces.add(t, k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
+            if self.smoke and self.smoke["phase"] == "blind" and self.smoke.get("pdr"):
+                pdr = self.smoke["pdr"]
+                pdr.add(t, (a.x*k, a.y*k, a.z*k), (w.x, w.y, w.z), self.paces.m - walked)
             if self.paces.n != steps:
-                self.pace.step(t)
+                self.pace.step(t, self.shake.now if self.log and self._in_tunnel(t) else 0.0)
             self.pace_due -= 1
             if self.pace_due <= 0 and self.pub_pace:
                 # Ten times a second, in a tunnel or not: Point-LIO lays nothing it has not just been told, and
@@ -1299,6 +1442,21 @@ class MapFrame:
             return 0.0, Pace.STILL_SIGMA[0], Pace.MOST
         return self.pace.say(t, self.shake.now)
 
+    def _tunnel_height(self, stamp, raw):
+        """Translate poses and clouds together. Never feed the correction
+        to the speed filter or associate raw coordinates across restarts."""
+        if not (KEEP_LEVEL and TUNNEL_HOLD and TUNNEL_RETURN and self._in_tunnel(stamp)):
+            return
+        if self.smoke or self.ride_z0 is not None or self.leaving or self.refit or self.fresh:
+            return
+        q, (x, y, z) = self.T
+        height = move_point(self.T, *raw)[2]
+        change = self.return_height.add(stamp, raw, q_matrix(q)[2], height)
+        if change:
+            self.T = (q, (x, y, z + change))
+            if self.log:
+                self.log.row("tunnel_z", stamp, height, change)
+
     def on_paced(self, msg):
         """What Point-LIO did with the steps' word on the scan it has just matched: what it laid (0 nothing,
         1 standing, 2 walking, 3 no faster than a wearer on foot), its velocity after, which way it has the
@@ -1351,15 +1509,17 @@ class MapFrame:
             if match:
                 turn = q_mul(self.raw_off[1], self.gyro.at(stamp + 0.05))
                 motion = self.motion
+                record = self.log is not None
         ratio, axis = None, 0.0
-        still, speed = False, None
+        still, speed, trial = False, None, None
         if q is not None:
             normals = scan_faces(xyz, q_matrix(q))
             ratio, axis = held(normals)
             if match and ratio is not None and ratio < Tunnel.OUT:
                 rot = np.asarray(q_matrix(turn))
                 turned = normals @ np.asarray(q_matrix(q)) @ rot.T
-                still, speed = motion.add(stamp, xyz @ rot.T, reflectivity, turned)
+                still, speed = motion.add(stamp, xyz @ rot.T, reflectivity, turned, record=record)
+                trial = motion.trial_still
         with self.lock:
             if inst != self.inst:
                 return
@@ -1376,6 +1536,8 @@ class MapFrame:
                     self.stride.match(stamp, speed, self.pace.period(self.imu_t))
                 if self.log:
                     self.log.row("m", stamp, -1 if speed is None else speed, int(still))
+                    self.log.row("tunnel_trial", stamp, -1 if trial is None else int(trial),
+                                 int(self.pace.possible_run(stamp)))
             if self.log:
                 self.log.row("t", stamp, -1.0 if ratio is None else ratio, axis, float(self.tunnel.inside),
                              self.pace.stride, self.paces.n)
@@ -1450,6 +1612,7 @@ class MapFrame:
     def _ride_started(self, t0):
         if self.last is None or self.bridge:
             return
+        self.return_height = ReturnHeight()
         self._smoke_left("a lift ride began")
         self._car_seen()
         last = self.last
@@ -1769,6 +1932,8 @@ class MapFrame:
         if sm:
             # Out of it and in again before the map was found: still where it went in the first time.
             sm.update(phase="blind", left=None, job=None, clouds=[], seen=0)
+            if sm.get("pdr"):
+                sm["pdr"].stop = "unanchored"  # no continuous trace through the search
             self.smoke_run += 1
         else:
             if b:
@@ -1788,6 +1953,16 @@ class MapFrame:
                 "left": None,          # once the lidar sees again: when, and how long and how far that was
                 "job": None, "clouds": [], "seen": 0,
             }
+            self.walk_axis.start = None
+            if SMOKE_PDR and not b and self.imu_t is not None and self.gyro.windows >= 3:
+                fit = self.walk_axis.fit(self.imu_t)
+                stamp = held["stamp"].to_sec()
+                if (fit and 0 <= self.imu_t - stamp < 2.0 and
+                        (self.gyro.lost_t is None or self.gyro.lost_t < stamp)):
+                    origin = (held["x"], held["y"], held["z"])
+                    sm["pdr"] = SmokePDR(self.imu_t, q_mul(q, self.gyro.q), self.gyro.bias, fit, origin)
+                    if self.log:
+                        self.log.row("pdr_start", self.imu_t, *origin, *fit[0], fit[1], *self.gyro.bias)
         self._smoke_bridge(now)
         self.leaving = self.refit = self.fresh = None
         self.arriving, self.beside = None, []
@@ -1811,6 +1986,16 @@ class MapFrame:
         self.fast_t = None
         return self.bridge
 
+    def _log_vertical(self, sm, pdr):
+        if pdr.vertical is None or not self.log:
+            return
+        # Window edges are IMU seconds since entry, not the later decision time.
+        events = pdr.vertical.events
+        for e in events[sm.get("logged_vertical", 0):]:
+            self.log.row("pdr_vertical", self.imu_t, e["start"], e["end"], e["dz"],
+                         e["low"], e["high"], e["steps"])
+        sm["logged_vertical"] = len(events)
+
     def _out_of_smoke(self, now):
         """The lidar sees again: Point-LIO is started afresh, and the
         instance that then comes up is tied to the pose held (on_odom) and its
@@ -1821,6 +2006,14 @@ class MapFrame:
         12–36° off the vertical when it next spoke.
         """
         sm = self.smoke
+        pdr = sm.get("pdr")
+        if pdr and pdr.vertical is not None and pdr.stop != "unanchored":
+            if not pdr.stop:
+                pdr.vertical.flush()
+            self._log_vertical(sm, pdr)
+            if self.log:
+                self.log.row("pdr_end", self.imu_t, pdr.t-pdr.start, pdr.x, pdr.y, pdr.distance,
+                             pdr.stop or ("gap" if pdr.vertical.lost else "complete"))
         sm["phase"] = "back"
         sm["left"] = {"mono": now, "seconds": now - sm["began"], "steps": self.paces.n - sm["n0"],
                       "walked": self.paces.m - sm["m0"]}
@@ -1843,12 +2036,12 @@ class MapFrame:
             self._restart_for(b, now)
         return b
 
-    def _out_in_the_clear(self, now, raw):
+    def _out_in_the_clear(self, now, raw, stamp):
         """A Point-LIO started after the smoke is up, its frame tied to the
         pose held, at raw in its own frame: from here its map is looked for
         in the one drawn before (_find_the_map)."""
         sm = self.smoke
-        sm.update(phase="join", tied=raw, at=raw, path=0.0, poses=0, due=EXIT_POSES, clouds=[], seen=0, job=None,
+        sm.update(phase="join", tied=raw, tied_stamp=stamp, at=raw, path=0.0, poses=0, due=EXIT_POSES, clouds=[], seen=0, job=None,
                   levelled=False)
         rospy.logwarn("[map-frame] Point-LIO is back %.1f s after the lidar saw again — what it sees is looked for "
                       "in the map drawn before the smoke, the pose held until then", now - sm["left"]["mono"])
@@ -2003,6 +2196,12 @@ class MapFrame:
             return None
         at = move_point(self.T, *raw)
         left = sm["left"]
+        pdr = sm.get("pdr")
+        if self.log and pdr and pdr.vertical is not None and not pdr.stop:
+            # The wearer may have walked many metres while the map was
+            # sought. Transform the *first* returning pose, not the latest.
+            anchor = move_point(self.T, *sm["tied"])
+            self.log.row("pdr_anchor", self.imu_t, sm["tied_stamp"]-pdr.t, *anchor, fit, int(same))
         self.smoke_was = {"mono": now, "found": True, "seconds": left["seconds"], "steps": left["steps"],
                           "walked": left["walked"], "off": math.hypot(at[0] - sm["x"], at[1] - sm["y"])}
         self.smoke = None
@@ -2040,7 +2239,7 @@ class MapFrame:
          "t": s, "far": points of the last scan from 0.5 m on}, and from the
         lidar going blind until the map is found again: "at": [x, y, z] where
         the pose is held, "seconds" blind so far, "steps" and "walked" (m)
-        in that time — no further from "at" than that — and, seeing again
+        in that time (not a bound), optional training-only "pdr", and, seeing again
         ("finding"), "out": s since. "last": how the last stay ended, for
         ten minutes after: {"found", "seconds", "steps", "walked", "off": m
         from where the device went in to where it was found, "ago": s}.
@@ -2058,6 +2257,18 @@ class MapFrame:
                         walked=round(left["walked"], 1))
             if sm["left"]:
                 said["out"] = round(now - sm["left"]["mono"], 1)
+            elif SMOKE_PDR:
+                pdr = sm.get("pdr")
+                if pdr:
+                    if now - self.imu_mono > 0.3:
+                        pdr.stop = "imu"
+                    said["pdr"] = pdr.report(left["seconds"])
+                    if self.log:
+                        self._log_vertical(sm, pdr)
+                        self.log.row("pdr", self.imu_t, left["seconds"], pdr.x, pdr.y, pdr.distance,
+                                     said["pdr"]["status"], left["steps"])
+                else:
+                    said["pdr"] = {"status": "uncalibrated"}
         was = self.smoke_was
         if was and now - was["mono"] < 600.0:
             said["last"] = {"found": was["found"], "seconds": round(was["seconds"], 1), "steps": was["steps"],
@@ -2438,6 +2649,7 @@ class MapFrame:
                 self.bridge = None
                 self.way = self.way_hint = None
                 self.motion, self.in_place = Motion(), None
+                self.return_height = ReturnHeight()
                 going = b.get("tunnel") and (b.get("going") or b.get("v"))
                 if going and not b["ride"] and not smoky:
                     # Started under a wearer walking down a tunnel, it has him standing, and nothing it sees
@@ -2457,7 +2669,7 @@ class MapFrame:
                     self.joins += 1
                     self.refit = None
                     self.arriving, self.beside = None, []
-                    self._out_in_the_clear(now, (p.x, p.y, p.z))
+                    self._out_in_the_clear(now, (p.x, p.y, p.z), stamp)
                 elif b["ride"]:
                     rospy.loginfo("[map-frame] Point-LIO is back after %.1fs — same map continues",
                                   now - b["mono"])
@@ -2500,6 +2712,7 @@ class MapFrame:
                 # While scans are held back to be fitted too (self.refit): see _keep_level.
                 self.level_t = stamp
                 self._keep_level()
+            self._tunnel_height(stamp, (p.x, p.y, p.z))
             x, y, z = move_point(self.T, p.x, p.y, p.z)
             q = q_mul(self.T[0], q)
             off = q_mul(q, q_inv(self.gyro.at(stamp)))   # now, while the gyro's sample of then is still kept
@@ -2509,6 +2722,10 @@ class MapFrame:
             self.last = {"x": x, "y": y, "z": z, "q": q, "off": off, "mono": now, "speed": self.raw_speed,
                          "shake": self.shake.now, "stamp": msg.header.stamp, "child": msg.child_frame_id}
             self.trail.append(self.last)
+            if SMOKE and SMOKE_PDR:
+                self.walk_axis.see(stamp, x, y, z, q, self.paces,
+                                   not (fast or restarted or b or self.smoke or self.leaving or self.ride_z0 is not None)
+                                   and (self.sight.far or 0) >= Sight.HIGH and not self._in_tunnel(stamp))
             if self.ride_z0 is None:
                 if not (self.leaving and self.leaving["car"]):
                     # Out of a car the frame is not level until the heading is taken again (_leave_car): one
@@ -3148,6 +3365,7 @@ class MapFrame:
         self.up, self.raw_off = None, None
         self.way = self.way_hint = None
         self.motion, self.in_place = Motion(), None
+        self.return_height = ReturnHeight()
         self.pace = Pace(STRIDE_FIRST_M)
         self.stride = Stride()
         self.stride.m = self.stride_said = STRIDE_FIRST_M
@@ -3155,6 +3373,7 @@ class MapFrame:
         self.lost = False
         self.last, self.z_out = None, None   # of the map that was
         self.trail.clear()
+        self.walk_axis = WalkingAxis()
         self.z_hist.clear()
         self.det.reset()
         self.q_hist.clear()

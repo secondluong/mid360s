@@ -102,6 +102,24 @@ def test_a_run_and_a_shuffle_are_not_taken_for_a_walk():
     assert speed == -1.0 and most < 1.3, most
 
 
+def test_run_impact_is_logged_without_changing_the_speed():
+    p = Pace()
+    t = walk(p, 0, 9, 0.53)
+    p.step(t + 0.53, 3.0)   # impact without rapid steps
+    assert not p.possible_run(t + 0.53)
+    t += 0.53
+    for _ in range(3):
+        t += 0.35
+        p.step(t, 3.0)
+    # Most samples in the median are still from the walk.
+    assert p.possible_run(t) and p.period(t) is not None and p.say(t, 3.0)[0] > 0
+    t = walk(p, t, 6, 0.53)
+    assert not p.possible_run(t)
+    assert abs(p.say(t, 1.5)[0] - p.stride/0.53) < 1e-6
+    p.step(0)
+    assert p.run_at is None
+
+
 def test_a_clock_that_goes_back_starts_it_over():
     p = Pace()
     t = walk(p, 500.0, 6, 0.5)

@@ -61,13 +61,16 @@ def test_where_the_pose_is_held_is_turned_into_the_page_s_frame():
     # Facing +y at (2, 3, 1): a metre ahead is +x on the page.
     hub._raw_pose = {"p": [2.0, 3.0, 1.0], "q": [0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4)]}
     hub.reset_map()
-    hub.on_sight(blind(7))
+    pdr = {"status": "estimate", "path": [[2, 4, 1], [3, 6, 1]]}
+    hub.on_sight(blind(7, pdr=pdr))
     (page,) = sent(hub)
     assert all(abs(g - w) < 0.011 for g, w in zip(page["at"], [1.0, 0.0, 0.0])), page
+    assert page["pdr"]["path"] == [[1, 0, 0], [3, -1, 0]] and pdr["path"][0] == [2, 4, 1]
     # Of a map that is not the one being drawn, no place is given.
     hub._odom_frame = "map-2"
-    hub.on_sight(blind(8))
-    assert "at" not in sent(hub)[0]
+    hub.on_sight(blind(8, pdr=pdr))
+    other = sent(hub)[0]
+    assert "at" not in other and "pdr" not in other
 
 
 def test_what_the_page_says_of_it():
@@ -77,26 +80,25 @@ def test_what_the_page_says_of_it():
     said = [
         {"type": "sight", "state": "clear", "far": 9000},
         {"type": "sight", "state": "blind", "far": 0},
-        {"type": "sight", "state": "blind", "at": [1, 2, 0], "seconds": 83.4, "steps": 65, "walked": 28.3},
+        {"type": "sight", "state": "blind", "at": [1, 2, 0], "seconds": 83.4, "steps": 65, "walked": 28.3,
+         "pdr": {"status": "estimate", "path": [[1, 2, 0], [3, 5, 0]]}},
         {"type": "sight", "state": "finding", "at": [1, 2, 0], "seconds": 508, "steps": 594, "walked": 237, "out": 6.2},
         {"type": "sight", "state": "clear", "last": {"found": True, "seconds": 88, "off": 1.44, "ago": 3}},
         {"type": "sight", "state": "clear", "last": {"found": False, "seconds": 66, "off": 0, "ago": 3}},
         {"type": "sight", "state": "clear", "last": {"found": True, "seconds": 88, "off": 1.44, "ago": 61}},
         {"type": "walls"},
+        {"type": "sight", "state": "blind", "at": [1, 2, 0], "seconds": 110, "pdr": {"status": "drift"}},
+        {"type": "sight", "state": "blind", "at": [1, 2, 0], "seconds": 205, "pdr": {"status": "vertical"}},
     ]
     js = """
-      const made = [];
-      class Thing { constructor() { this.position = { set: (...p) => { this.at = p; } }; this.kids = []; made.push(this); }
-                    add(k) { this.kids.push(k); } remove(k) { this.kids = this.kids.filter((x) => x !== k); } }
-      class Geo { constructor(...a) { this.args = a; } dispose() {} }
-      const THREE = { Group: Thing, Mesh: class extends Thing { constructor(g) { super(); this.geometry = g; } },
-                      MeshBasicMaterial: class {}, CircleGeometry: Geo, RingGeometry: Geo, DoubleSide: 2 };
+      const THREE = require(require('path').join(require('path').dirname(process.argv[1]), 'three.min.js'));
       require(process.argv[1]);
-      const scene = new Thing();
+      const scene = new THREE.Scene();
       const layer = new SightLayer(THREE, scene);
       const out = JSON.parse(process.argv[2]).map((m) => {
         const say = layer.apply(m);
-        return { say, shown: layer.group.visible, at: layer.group.at || null, r: layer.r };
+        return { say, shown: layer.group.visible, at: layer.group.position.toArray(), line: layer.trace.visible,
+                 coords: layer.trace.visible && Array.from(layer.trace.geometry.attributes.position.array) };
       });
       console.log(JSON.stringify(out));
     """
@@ -107,13 +109,14 @@ def test_what_the_page_says_of_it():
     texts = [g["say"] and (g["say"]["level"], g["say"]["text"]) for g in got]
     assert texts[0] is None and texts[6] is None and texts[7] is None, texts
     assert texts[1] == ("blind", "激光看不见（浓烟或被遮住），还没有地图，位置无法给出"), texts[1]
-    assert texts[2] == ("blind", "烟中：激光看不见，已 1 分 23 秒 · 位置停在进烟处 · 约走了 65 步，离进烟处不超过 28 m"), texts[2]
+    assert texts[2][0] == "blind" and "实际位置未知" in texts[2][1] and "黄虚线仅为惯导推算" in texts[2][1]
     assert texts[3] == ("finding", "已出烟，正在对回原图（6 秒）· 位置仍停在进烟处（烟中 8 分 28 秒）"), texts[3]
-    assert texts[4] == ("found", "已出烟，已对回原图：现在的位置是准的（烟中 1 分 28 秒，出来时离进烟处 1.4 m）"), texts[4]
+    assert texts[4] == ("found", "已出烟，已对回原图（烟中 1 分 28 秒，对回时离进烟处 1.4 m）"), texts[4]
     assert texts[5] == ("new", "已出烟，周围和原图对不上：已另起一张新图（烟中 1 分 6 秒）"), texts[5]
-    # The ring: where the pose is held, as wide as he can have walked; gone when he is out.
-    assert [g["shown"] for g in got] == [False, False, True, True, False, False, False, False]
-    assert got[2]["at"] == [1, 2, 0] and abs(got[2]["r"] - 28.3) < 1e-6 and abs(got[3]["r"] - 237) < 1e-6
+    assert [g["shown"] for g in got] == [False, False, True, True, False, False, False, False, True, True]
+    assert got[2]["at"] == [1, 2, 0] and got[2]["coords"] == [0, 0, 0, 2, 3, 0]
+    assert [i for i, g in enumerate(got) if g["line"]] == [2] and "漂移" in texts[8][1]
+    assert "楼层未知" in texts[9][1] and got[9]["at"] == [1, 2, 0]
 
 
 if __name__ == "__main__":

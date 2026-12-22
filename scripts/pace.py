@@ -67,11 +67,21 @@ class Pace:
         self.stride = stride
         self.at = collections.deque(maxlen=self.KEPT_STEPS)
         self.t0 = None
+        self.run_at = None
 
-    def step(self, t):
+    def step(self, t, shake=0.0):
         if self.at and not 0.0 <= t - self.at[-1] <= self.PAUSE_S:
             self.at.clear()
+            self.run_at = None
         self.at.append(t)
+        # Trial flag only: missed steps can bring the median period back
+        # into walking range. Impact alone is not a run.
+        if len(self.at) >= 4 and t-self.at[-4] < 1.26 and shake > 2.4:
+            self.run_at = t
+
+    def possible_run(self, t):
+        """For the ride log only. Never changes period(), say() or stride."""
+        return self.run_at is not None and 0 <= t-self.run_at < 1.5
 
     def period(self, t):
         """Recent seconds per step, independent of any assumed stride."""

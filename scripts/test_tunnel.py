@@ -8,7 +8,7 @@ import math
 
 import numpy as np
 
-from tunnel import Motion, Tunnel, _shift, faces, held, scan_held
+from tunnel import Motion, ReturnHeight, StopTrial, Tunnel, _shift, faces, held, scan_held
 
 
 def wall(rng, a, b, z0, z1, n):
@@ -122,6 +122,91 @@ def test_scans_that_say_nothing_are_no_tunnel():
     for k in range(5):
         t.add(0.5)
     assert t.sure and t.median == 0.5
+
+
+def test_reverse_traversal_preserves_grade_and_lateral_height():
+    # A 3% downhill grade, the return sidewalk 30 cm higher. Raw coordinates
+    # tilted 10 degrees and the levelled map accumulating 1 m of drift.
+    rot = np.array([[1, 0, 0], [0, math.cos(0.175), -math.sin(0.175)],
+                    [0, math.sin(0.175), math.cos(0.175)]])
+    up = rot[:, 2]
+    height = ReturnHeight()
+    for i in range(1001):
+        x = i/10
+        assert height.add(x, rot @ [x, 0, -0.03*x], up, -0.03*x) == 0
+    correction = 0
+    for i in range(1001):
+        x = 100-i/10
+        truth = -0.03*x + 0.3
+        dz = height.add(170+i/10, rot @ [x, 4, truth], up, truth-1+correction)
+        assert abs(dz) <= 0.00401
+        correction += dz
+    assert 0.85 < correction < 1.1, correction
+
+
+def test_do_not_match_different_levels_or_unrelated_tracks():
+    for y, z, gap, reverse in [(0, 2.5, 10, True), (8, 0, 10, True), (1, 0, 95, True), (1, 0, 10, False)]:
+        height = ReturnHeight()
+        for i in range(501):
+            height.add(i/10, (i/10, 0, 0), (0, 0, 1), 0)
+        for i in range(501):
+            x = 50-i/10 if reverse else i/10
+            assert height.add(50+gap+i/10, (x, y, z), (0, 0, 1), 1.5) == 0
+
+
+def test_no_height_correction_while_stationary_or_across_a_time_reset():
+    h = ReturnHeight()
+    for i in range(601):
+        h.add(i/10, (i/10, 0, 0), (0, 0, 1), 0)
+    for i in range(301):
+        h.add(70+i/10, (60-i/10, 0, 0), (0, 0, 1), -1.0)
+    assert h.rate > 0
+    for i in range(1, 101):
+        dz = h.add(100+i/10, (30, 0, 0), (0, 0, 1), -1.0)
+        if i >= 40:
+            assert dz == 0
+    assert h.add(0, (30, 0, 0), (0, 0, 1), -1.0) == 0
+    assert len(h.track) == 1 and not h.matches
+
+
+def test_weak_wall_peaks_can_only_bridge_a_confirmed_stop():
+    trial = StopTrial()
+    strong = (0.1, 0.4, 0.2)
+    weak = (0.1, 0.24, 0.11)
+    # A bright patch moving with the scanner, no unique off-centre peak.
+    for k in range(8):
+        assert not trial.vote(k/2, None, 0.1, None, strong, 0.10)
+    trial = StopTrial()
+    assert not trial.vote(0, None, 0.1, strong, strong, 0.3)
+    assert not trial.vote(0.5, None, None, weak, weak, 0.1)
+    assert trial.vote(1, None, 0.1, strong, strong, 0.3)
+    assert trial.vote(1.5, None, None, weak, weak, 0.1)
+    assert trial.vote(2, None, None, None, weak, 0.1)
+    assert trial.vote(2.5, None, None, None, None, 0.0)  # one missed pair
+    assert not trial.vote(3, None, None, None, None, 0.0)
+    assert not trial.vote(3.5, None, None, None, weak, 0.1)
+    assert not trial.vote(5.5, None, None, None, weak, 0.1)
+    for k in range(3):
+        stopped = trial.vote(6+k/2, None, 0.1, strong, strong, 0.3)
+    assert stopped
+    assert not trial.vote(7.5, 1.5, 0.1, strong, strong, 0.3)
+    assert trial.confirmed is None
+
+
+def test_trial_does_not_change_the_motion_measurement():
+    rng = np.random.default_rng(22)
+    xyz = tunnel(rng)
+    normals = faces(xyz)
+    r = rng.integers(5, 100, len(xyz), dtype=np.uint8)
+    original, recording = Motion(), Motion()
+    for i in range(18):
+        points = xyz - (max(i-9, 0)*0.6, 0, 0.04*(-1)**i)
+        result = original.add(i/2, points, r, normals)
+        assert result == recording.add(i/2, points, r, normals, record=True)
+        assert original.trial_still is None
+        if i == 9:
+            assert recording.trial_still
+    assert not recording.trial_still
 
 
 def test_texture_confirms_in_place_then_releases_on_travel_in_either_direction():

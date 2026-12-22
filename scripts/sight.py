@@ -24,9 +24,9 @@ wherever within reach that fits (find_wide).
 What cannot be had from this lidar and its IMU is where in the smoke the wearer
 is. Steps counted off the accelerometer and turned by the gyro came out 6.5 m,
 10 m and 15 m from where the wearer did, after 31 m, 240 m and 31 m walked, and
-the gyro's own bias changed by 0.3 °/s in the long stay (100° by its end). So
-only how far has been walked is said (Paces), which is how far from the door at
-the very most.
+the gyro's own bias changed by 0.3 °/s in the long stay (100° by its end).
+Paces estimates path length, not a bound. The separate training trace in
+map_frame.SmokePDR is not used to position the device or to fit the map.
 """
 
 import math
@@ -107,8 +107,7 @@ class Paces:
     Good for how far was walked, not for where to (see the module).
     Against the lidar in the clear air of that day: 40 m for 37 m at a
     walk; 77 m for 62 m and 14 m for 8 m with much standing about and
-    turning on the spot. More, not less: as the most the wearer can be
-    from where he went into the smoke it errs the safe way. In the three
+    turning on the spot. It can also miss crawling or being carried. In the three
     stays it made 65, 78 and 594 steps, 28 m, 30 m and 237 m.
     """
 
