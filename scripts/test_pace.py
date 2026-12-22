@@ -175,6 +175,47 @@ def test_a_gap_in_the_poses_ends_the_stretch():
     assert not s.found
 
 
+def test_wall_matches_calibrate_different_walkers_not_the_assumed_speed():
+    for length in (0.50, 0.62, 0.80):
+        s, p = Stride(), Pace()
+        for k in range(15):
+            t = walk(p, k * 3.0, 6, 0.5)
+            s.match(t, (length if k != 3 else 0.71) / 0.5, p.period(t))
+            if k < 14:
+                assert s.m == STRIDE_M
+        assert s.calibrated and abs(s.m - length) < 1e-6
+        for k in range(20):
+            s.match(80 + k * 2, 1.2, 0.5)
+        assert abs(s.m - length) < 1e-6       # no second calibration after a pause
+        stretch(s, 130., 0., 0., 0., 35., 1.3, 0., 2.)
+        assert abs(s.m - 0.65) < 0.03        # ordinary geometry still takes precedence
+
+
+def test_small_or_noisy_changes_do_not_change_the_scale_mid_walk():
+    for samples in [(0.66,), (0.58, 0.62, 0.66)]:
+        s = Stride()
+        for k in range(15):
+            s.match(k * 2, samples[k % len(samples)] * 2, 0.5)
+        assert s.m == STRIDE_M
+
+
+def test_do_not_learn_from_still_ambiguous_overlapping_or_inconsistent_pairs():
+    s = Stride()
+    for k in range(20):
+        s.match(k * 2, 0, 0.5)
+        s.match(k * 2, None, 0.5)
+        s.match(k * 2, 1.2, None)
+    assert not s.matches
+    for k in range(8):
+        s.match(40 + k * 0.5, 1.0, 0.5)
+    assert len(s.matches) == 2
+    for k in range(12):
+        s.match(120 + k * 2, (1.0, 1.25, 1.6)[k % 3], 0.5)
+    assert len(s.matches) == 12 and s.m == STRIDE_M
+    s.match(2, 1.0, 0.5)
+    assert len(s.matches) == 1
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

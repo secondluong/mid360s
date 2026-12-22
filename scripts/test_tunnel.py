@@ -8,7 +8,7 @@ import math
 
 import numpy as np
 
-from tunnel import Tunnel, faces, held, scan_held
+from tunnel import Motion, Tunnel, _shift, faces, held, scan_held
 
 
 def wall(rng, a, b, z0, z1, n):
@@ -122,6 +122,68 @@ def test_scans_that_say_nothing_are_no_tunnel():
     for k in range(5):
         t.add(0.5)
     assert t.sure and t.median == 0.5
+
+
+def test_texture_confirms_in_place_then_releases_on_travel_in_either_direction():
+    rng = np.random.default_rng(11)
+    points = tunnel(rng)
+    normals = faces(points)
+    r = rng.integers(5, 100, len(points), dtype=np.uint8)
+    for sign in (1, -1):
+        motion = Motion()
+        for i in range(10):
+            # A periodic vertical bob, without any longitudinal travel.
+            still, speed = motion.add(i * 0.5, points + (0, 0, 0.05 * (-1)**i), r, normals)
+            assert still == (i >= 6)
+            if i >= 4:
+                assert speed == 0
+        for i in range(1, 8):
+            still, speed = motion.add(4.5 + 0.5 * i, points - (sign * i * 0.6, 0, 0), r, normals)
+            assert not still
+        assert speed is not None and abs(speed - 1.2) < 0.1
+
+
+def test_missing_or_repeating_texture_does_not_mean_still():
+    rng = np.random.default_rng(12)
+    points = tunnel(rng)
+    normals = faces(points)
+    motion = Motion()
+    for i in range(10):
+        assert motion.add(i * 0.5, points, np.full(len(points), 33, np.uint8), normals) == (False, None)
+    repeats = np.tile([0., 0., 0., 1.], (16, 70))
+    assert _shift(repeats, repeats, 0.25, 0.12) is None
+
+
+def test_reflectors_can_measure_motion_but_not_prove_a_stop_alone():
+    rng = np.random.default_rng(13)
+    points = tunnel(rng)
+    normals = faces(points)
+    reflectors = np.repeat([[5., 4.5, 1.], [-6., -4.5, 1.5], [9., -4.5, 2.]], 12, axis=0)
+    points = np.vstack([points, reflectors])
+    r = np.zeros(len(points), np.uint8)
+    r[-len(reflectors):] = 255
+    motion = Motion()
+    for i in range(10):
+        still, speed = motion.add(i * 0.5, points, r, normals)
+        assert not still
+    for i in range(1, 5):
+        still, speed = motion.add(4.5 + i * 0.5, points - (0.5*i, 0., 0.), r, normals)
+    assert not still and abs(speed - 1.0) < 0.1
+
+
+def test_scan_gaps_and_lost_geometry_clear_the_motion_history():
+    rng = np.random.default_rng(14)
+    points = tunnel(rng)
+    normals = faces(points)
+    r = rng.integers(5, 100, len(points), dtype=np.uint8)
+    motion = Motion()
+    for i in range(10):
+        still, _ = motion.add(i * 0.5, points, r, normals)
+    assert still
+    for t in (10., 2.):
+        assert motion.add(t, points, r, normals) == (False, None)
+    assert motion.add(2.5, points, r, np.empty((0, 3))) == (False, None)
+    assert not motion.scans
 
 
 if __name__ == "__main__":

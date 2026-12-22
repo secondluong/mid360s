@@ -80,11 +80,14 @@ def held(normals):
     return max(0.0, float(w[0] / w[1])), math.atan2(v[1, 0], v[0, 0])
 
 
-def scan_held(xyz, rot):
-    """held() of a scan's points (n, 3) in the lidar's frame, `rot` (3×3)
-    turning that frame level."""
+def scan_faces(xyz, rot):
+    """Normals in Point-LIO's frame, without the wearer."""
     far = xyz[np.einsum("ij,ij->i", xyz, xyz) > NEAR_M ** 2]
-    return held(faces(far @ np.asarray(rot).T))
+    return faces(far @ np.asarray(rot).T)
+
+
+def scan_held(xyz, rot):
+    return held(scan_faces(xyz, rot))
 
 
 class Tunnel:
@@ -115,3 +118,123 @@ class Tunnel:
             elif self.median > self.OUT:
                 self.inside = False
         return self.inside
+
+
+# Along an otherwise featureless tube, paint, joints and reflectors can
+# distinguish one stretch from the next. Never use Point-LIO's translation
+# to find them: it already includes the very steps we are checking.
+BIN_M = 0.10
+SEARCH = 40                    # ±4 m in two seconds
+LAG_S = 2.0
+
+
+def _profiles(xyz, r, axis):
+    """Unroll the tunnel into strips, indexed by distance down its axis.
+
+    Separate very bright returns from ordinary wall texture. In the latter
+    subtract the local mean (angle of incidence). Keep a second copy
+    without the patch abreast of the scanner: a bright spot follows it.
+    """
+    across = np.cross([0., 0., 1.], axis)
+    across /= np.linalg.norm(across)
+    along, y, z = (xyz @ np.stack((axis, across, np.cross(axis, across))).T).T
+    radius2 = y*y + z*z
+    wall = (radius2 > 1.5**2) & (radius2 < 12**2)
+    angle = (np.arctan2(z, y) + np.pi) / (2 * np.pi)
+
+    def cells(mask, strips, half, weights=None):
+        i = (angle[mask] * strips).astype(int) % strips
+        j = np.floor(along[mask] / BIN_M).astype(int) + half
+        return np.bincount(i * (2 * half) + j, weights, minlength=strips * 2 * half).reshape(strips, -1)
+
+    bright = cells(wall & (np.abs(along) < 24) & (r > 165), 8, 240).clip(0, 5)
+    marks = 2 * bright + np.roll(bright, 1, 1) + np.roll(bright, -1, 1)
+    # Do not let the same bright marks also count as independent wall
+    # evidence. Even one reflector otherwise suffices on a uniform wall.
+    use = wall & (np.abs(along) < 14) & (r <= 130)
+    count = cells(use, 16, 140)
+    total = cells(use, 16, 140, r[use])
+
+    def local(a):
+        sums = np.pad(a, ((0, 0), (7, 6))).cumsum(axis=1)
+        return sums[:, 13:] - sums[:, :-13]
+
+    mean = local(total) / np.maximum(1, local(count))
+    contrast = ((total - count * mean) / np.maximum(2, count)).clip(-24, 24)
+    distant = contrast.copy()
+    distant[:, 120:160] = 0
+    return marks.astype(float), distant, contrast
+
+
+def _shift(old, new, threshold, gap):
+    """Magnitude of a unique shift in metres. A weak/repeated pattern is
+    unknown, NOT evidence for zero travel."""
+    x = old[:, SEARCH:-SEARCH]
+    energy = (x*x).sum()
+    if energy < 1:
+        return None
+    dot = sum(np.correlate(a, b, 'valid') for a, b in zip(new, x))
+    sums = np.r_[0., (new*new).sum(axis=0).cumsum()]
+    n = x.shape[1]
+    scores = dot / np.sqrt(energy * (sums[n:] - sums[:-n]).clip(min=0) + 1e-6)
+    peak = int(scores.argmax())
+    other = scores[np.abs(np.arange(len(scores)) - peak) > 4]
+    if peak in (0, len(scores)-1) or scores[peak] < threshold or scores[peak] - other.max() < gap:
+        return None
+    return abs(peak - SEARCH) * BIN_M
+
+
+class Motion:
+    """Two-second scan pairs, sampled twice a second. No signed direction
+    inferred from a single reflector, which could itself be moving."""
+
+    def __init__(self):
+        self.scans = collections.deque(maxlen=6)
+        self.stationary = collections.deque(maxlen=5)
+
+    def add(self, t, xyz, r, normals):
+        """Return (in place, measured axial speed or None) for this scan."""
+        if self.scans and not 0 < t - self.scans[-1][0] < 0.85:
+            self.scans.clear()
+            self.stationary.clear()
+        eig, vectors = np.linalg.eigh(normals.T @ normals)
+        u = vectors[:, 0]
+        if eig[1] < WALLS or eig[0] > 0.2 * eig[1] or abs(u[2]) > 0.7:
+            self.scans.clear()
+            self.stationary.clear()
+            return False, None
+        while self.scans and t - self.scans[0][0] > LAG_S + 0.25:
+            self.scans.popleft()
+        self.scans.append((t, xyz, r, u))
+        before, points, reflectivity, v = self.scans[0]
+        dt = t - before
+        if dt < LAG_S - 0.25 or abs(u @ v) < 0.97:
+            self.stationary.clear()
+            return False, None
+        axis = u + v if u @ v > 0 else u - v
+        axis /= np.linalg.norm(axis)
+        a, x, full_x = _profiles(points, reflectivity, axis)
+        b, y, full_y = _profiles(xyz, r, axis)
+        marks = _shift(a, b, 0.60, 0.25) if min(a.sum(), b.sum()) >= 20 else None
+        texture = _shift(x, y, 0.25, 0.12)
+        if texture is None and (marks is None or marks <= 0.2):
+            # A strong whole-wall match can confirm a stop only when
+            # off-centre texture independently supports zero shift.
+            xf, yf = x[:, SEARCH:-SEARCH], y[:, SEARCH:-SEARCH]
+            agreement = (xf * yf).sum() / math.sqrt((xf*xf).sum() * (yf*yf).sum() + 1e-6)
+            if agreement > 0.08:
+                near = _shift(full_x, full_y, 0.32, 0.15)
+                if near is not None and near <= 0.2:
+                    texture = near
+        if marks is not None and texture is not None and abs(marks - texture) > 0.4:
+            self.stationary.clear()
+            return False, None
+        # A reflector alone can be on the wearer or a vehicle. Require
+        # persistent wall agreement to veto steps, release on movement.
+        dist = marks if marks is not None else texture
+        if dist is not None and dist > 0.4:
+            self.stationary.clear()
+        if texture is not None and texture <= 0.2 and (marks is None or marks <= 0.2):
+            self.stationary.append(t)
+        still = len(self.stationary) >= 3 and t - self.stationary[-3] <= 2.1 and t - self.stationary[-1] < 0.8
+        return still, dist / dt if dist is not None else None

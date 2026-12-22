@@ -92,7 +92,7 @@ from elevator import G, RideDetector
 from node_kill import kill_node
 from pace import STRIDE_M, Pace, Stride
 from sight import BLIND_M, Paces, Sight, far_points, find_wide
-from tunnel import Tunnel, scan_held
+from tunnel import Motion, Tunnel, held, scan_faces
 
 RAW_ODOM = os.environ.get("LIO_ODOM_OUT", "/pointlio/raw/odom")
 RAW_CLOUD = os.environ.get("LIO_CLOUD_OUT", "/pointlio/raw/cloud_registered")
@@ -356,7 +356,7 @@ LIVOX_POINT = np.dtype([("dt", "<u4"), ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
                         ("r", "u1"), ("tag", "u1"), ("line", "u1")])
 
 
-def livox_xyz(buff):
+def livox_xyz(buff, reflectivity=False):
     """A livox CustomMsg as it came off the wire: (stamp, its points' x, y, z
     as an (n, 3) float32 array, the lidar's own frame). Taken apart here:
     rospy makes an object of every point, 20000 of them ten times a second."""
@@ -364,7 +364,8 @@ def livox_xyz(buff):
     at = 16 + name + 16   # header; then timebase, point_num, lidar_id, rsvd[3]
     (count,) = struct.unpack_from("<I", buff, at)
     pts = np.frombuffer(buff, dtype=LIVOX_POINT, count=count, offset=at + 4)
-    return sec + nsec * 1e-9, np.stack([pts["x"], pts["y"], pts["z"]], axis=1)
+    scan = sec + nsec * 1e-9, np.stack([pts["x"], pts["y"], pts["z"]], axis=1)
+    return (*scan, pts["r"]) if reflectivity else scan
 
 
 def bunched(xy, angles, cell, far):
@@ -1140,6 +1141,8 @@ class MapFrame:
         self.pace_due = 0      # IMU samples until Point-LIO is told again
         self.tunnel = Tunnel()   # whether the scans are a tunnel's (on_scan)
         self.tunnel_t = None   # the stamp of the last scan looked at for it
+        self.motion = Motion()
+        self.in_place = None   # last scan confirming no longitudinal travel
         self.scans = 0         # counted, for looking at every TUNNEL_EVERY-th
         self.raw_q = None      # Point-LIO's last orientation, its own frame: levels a scan
         self.way = None        # which way Point-LIO has the wearer going in a tunnel: (stamp, rad in its frame)
@@ -1233,7 +1236,7 @@ class MapFrame:
                 self.pace_due = PACE_EVERY
                 said = TwistStamped()
                 said.header.stamp = msg.header.stamp
-                said.twist.linear.x, said.twist.linear.y, said.twist.linear.z = self.pace.say(t, self.shake.now)
+                said.twist.linear.x, said.twist.linear.y, said.twist.linear.z = self._pace_at(t)
                 said.twist.angular.x = 1.0 if self._in_tunnel(t) else 0.0
                 hint = self.way_hint
                 if hint and not t < hint[0]:
@@ -1291,6 +1294,11 @@ class MapFrame:
         were looked at within the last two seconds."""
         return self.tunnel.inside and self.tunnel_t is not None and abs(t - self.tunnel_t) < 2.0
 
+    def _pace_at(self, t):
+        if self.in_place is not None and self._in_tunnel(t) and 0 <= t - self.in_place < 1.0:
+            return 0.0, Pace.STILL_SIGMA[0], Pace.MOST
+        return self.pace.say(t, self.shake.now)
+
     def on_paced(self, msg):
         """What Point-LIO did with the steps' word on the scan it has just matched: what it laid (0 nothing,
         1 standing, 2 walking, 3 no faster than a wearer on foot), its velocity after, which way it has the
@@ -1307,7 +1315,7 @@ class MapFrame:
         """In a tunnel, the velocity (x, y; map frame) to carry a held pose on at, or None to leave it standing:
         the steps' speed, the way Point-LIO had the wearer going there. v: as the poses before `last` had it,
         which in a tunnel is Point-LIO's slide as much as the wearer's walk: gone by only for want of better."""
-        speed = self.pace.say(self.imu_t, self.shake.now)[0] if self.imu_t is not None else -1.0
+        speed = self._pace_at(self.imu_t)[0] if self.imu_t is not None else -1.0
         if speed == 0.0:
             return None   # he stands
         way = self.way
@@ -1324,7 +1332,7 @@ class MapFrame:
             speed = min(math.hypot(*v), self.pace.stride * 2.0) if v is not None else 0.0   # no walk: no faster than one
         return (x / flat * speed, y / flat * speed) if speed > WALK_ON_MPS[0] else None
 
-    def _look_for_tunnel(self, stamp, xyz):
+    def _look_for_tunnel(self, stamp, xyz, reflectivity):
         """Every TUNNEL_EVERY-th scan: whether what the lidar sees holds the pose across and not along
         (tunnel.py). Point-LIO is then told what the wearer's steps say of his speed (on_imu).
 
@@ -1335,12 +1343,39 @@ class MapFrame:
             return
         with self.lock:
             q = self.raw_q if self.bridge is None and self.smoke is None else None
-        ratio, axis = scan_held(xyz, q_matrix(q)) if q is not None else (None, 0.0)
+            inst = self.inst
+            # Match at mid-scan; use only rotation, not the position
+            # estimated using the very steps we are checking.
+            match = (q is not None and self.tunnel.inside and self.ride_z0 is None
+                     and self.raw_off and abs(stamp - self.raw_off[0]) < 0.4)
+            if match:
+                turn = q_mul(self.raw_off[1], self.gyro.at(stamp + 0.05))
+                motion = self.motion
+        ratio, axis = None, 0.0
+        still, speed = False, None
+        if q is not None:
+            normals = scan_faces(xyz, q_matrix(q))
+            ratio, axis = held(normals)
+            if match and ratio is not None and ratio < Tunnel.OUT:
+                rot = np.asarray(q_matrix(turn))
+                turned = normals @ np.asarray(q_matrix(q)) @ rot.T
+                still, speed = motion.add(stamp, xyz @ rot.T, reflectivity, turned)
         with self.lock:
+            if inst != self.inst:
+                return
             was = self.tunnel.inside
             if q is not None:
                 self.tunnel.add(ratio)
             self.tunnel_t = stamp
+            if not match or not self.tunnel.inside or self.bridge or self.smoke or self.ride_z0 is not None:
+                self.motion = Motion()
+                self.in_place = None
+            else:
+                self.in_place = stamp if still else None
+                if not still and self.imu_t is not None and abs(self.imu_t - stamp) < 0.5:
+                    self.stride.match(stamp, speed, self.pace.period(self.imu_t))
+                if self.log:
+                    self.log.row("m", stamp, -1 if speed is None else speed, int(still))
             if self.log:
                 self.log.row("t", stamp, -1.0 if ratio is None else ratio, axis, float(self.tunnel.inside),
                              self.pace.stride, self.paces.n)
@@ -1362,11 +1397,11 @@ class MapFrame:
         if not self.scan_type.endswith("/CustomMsg"):
             return
         try:
-            stamp, xyz = livox_xyz(msg._buff)
+            stamp, xyz, reflectivity = livox_xyz(msg._buff, reflectivity=True)
         except (struct.error, ValueError):
             return
         far = far_points(xyz)
-        self._look_for_tunnel(stamp, xyz)
+        self._look_for_tunnel(stamp, xyz, reflectivity)
         with self.lock:
             if self.sight.add(stamp, far):
                 self._sight_changed(time.monotonic())
@@ -2402,6 +2437,7 @@ class MapFrame:
                 self.T = (tie_heading if blind or smoky else tie_frames)(held, hold_q, (p.x, p.y, p.z), q)
                 self.bridge = None
                 self.way = self.way_hint = None
+                self.motion, self.in_place = Motion(), None
                 going = b.get("tunnel") and (b.get("going") or b.get("v"))
                 if going and not b["ride"] and not smoky:
                     # Started under a wearer walking down a tunnel, it has him standing, and nothing it sees
@@ -3111,6 +3147,10 @@ class MapFrame:
         self.steps.clear()
         self.up, self.raw_off = None, None
         self.way = self.way_hint = None
+        self.motion, self.in_place = Motion(), None
+        self.pace = Pace(STRIDE_FIRST_M)
+        self.stride = Stride()
+        self.stride.m = self.stride_said = STRIDE_FIRST_M
         self.leaned = [0.0, 0.0, 0.0, 0.0]
         self.lost = False
         self.last, self.z_out = None, None   # of the map that was

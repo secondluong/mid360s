@@ -11,8 +11,8 @@ scans are a tunnel's (tunnel.py).
            STILL_S), walking (steps one after another at a walk's rate: a
            stride each), or neither, when all that is said is the most a
            wearer on foot can make.
-  Stride   how long his steps are: learned from Point-LIO's own pose while the
-           lidar holds it all round, STRIDE_M until then.
+  Stride   learned from Point-LIO where geometry holds the pose, or from
+           independent reflectivity matches in a tunnel. STRIDE_M until then.
 
 What it is not: a wearer carried (a vehicle, a trolley) takes no steps and
 goes; in a tunnel he is then held where he was. And a stride is a stride of
@@ -73,6 +73,15 @@ class Pace:
             self.at.clear()
         self.at.append(t)
 
+    def period(self, t):
+        """Recent seconds per step, independent of any assumed stride."""
+        at = list(self.at)
+        if len(at) >= self.WALK_STEPS:
+            each = _median([b - a for a, b in zip(at, at[2:])]) / 2.0
+            if self.STEP_S[0] <= each <= self.STEP_S[1] and 0 <= t - at[-1] <= self.LATE * each:
+                return each
+        return None
+
     def say(self, t, shake):
         if self.t0 is None:
             self.t0 = t
@@ -82,12 +91,10 @@ class Pace:
             self.t0, since = t, 0.0
         if since > self.STILL_S:
             return 0.0, self.STILL_SIGMA[0 if shake < self.STILL_SHAKE else 1], self.MOST
-        at = list(self.at)
-        if len(at) >= self.WALK_STEPS:
-            each = _median([b - a for a, b in zip(at, at[2:])]) / 2.0
-            if self.STEP_S[0] <= each <= self.STEP_S[1] and since <= self.LATE * each:
-                return self.stride / each, self.WALK_SIGMA, self.MOST
-        lately = sum(1 for a in at if t - a <= self.MOST_OVER_S)
+        each = self.period(t)
+        if each is not None:
+            return self.stride / each, self.WALK_SIGMA, self.MOST
+        lately = sum(1 for a in self.at if t - a <= self.MOST_OVER_S)
         return -1.0, self.LOOSE_SIGMA, min(self.MOST, self.MOST_STRIDE * lately / self.MOST_OVER_S + self.MOST_SPARE)
 
 
@@ -111,6 +118,33 @@ class Stride:
         self.m = STRIDE_M
         self.found = collections.deque(maxlen=self.KEPT)
         self.w = None
+        self.matches = collections.deque(maxlen=15)
+        self.calibrated = False
+
+    def match(self, t, speed, period):
+        """Independent wall travel / cadence. Count each two-second
+        interval at most once; a few false matches must not set a stride."""
+        # The markers are a fallback for starting inside a tunnel. Do not
+        # replace an already measured stride at every change of scenery.
+        if self.calibrated or len(self.found) >= self.FIRST:
+            return
+        if self.matches and (t < self.matches[-1][0] or t - self.matches[-1][0] > 60):
+            self.matches.clear()
+        if speed is None or period is None or (self.matches and t - self.matches[-1][0] < 2.0):
+            return
+        each = speed * period
+        if not STRIDE_RANGE_M[0] <= each <= STRIDE_RANGE_M[1]:
+            return
+        self.matches.append((t, each))
+        # A few cm of natural variation between stretches must not change
+        # the distance scale halfway through a walk. Allow for scatter too.
+        if len(self.matches) == self.matches.maxlen:
+            mid = _median([m for _, m in self.matches])
+            mad = _median([abs(m - mid) for _, m in self.matches])
+            if mad <= 0.05:
+                self.calibrated = True
+                if abs(self.m - mid) >= max(0.05, 2.5 * mad):
+                    self.m = mid
 
     def add(self, t, x, y, steps, held):
         w = self.w
@@ -129,3 +163,4 @@ class Stride:
                 self.found.append(each)
                 if len(self.found) >= self.FIRST:
                     self.m = _median(self.found)
+                    self.matches.clear()

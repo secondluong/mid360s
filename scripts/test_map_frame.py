@@ -883,6 +883,7 @@ class Carried:
         self.sway = 0.0                  # rad: how far the wearer's trunk rolls to either side, once a second
         self.vz = 0.0                    # m/s: up or down the stairs
         self.scans = False               # the lidar's own scans of `world` are fed as well (on_scan)
+        self.texture = False             # fixed reflectivity patches on the walls
         self.blind = False               # in smoke: those scans hold the smoke about the lidar and nothing else
         self.gyro_off = 0.0              # rad/s the gyro reads about the vertical with the device at rest
         self.lean = None                 # how the running instance's frame is tilted in the world, a quaternion,
@@ -901,12 +902,12 @@ class Carried:
         about = 0.0 if self.bent_at is None else self.raw([self.bent_at], leaning=False)[0]
         return (d - about) @ np.asarray(map_frame.q_matrix(self.lean)) + about   # its inverse, by rows
 
-    def go(self, seconds, v=(0.0, 0.0), lio=True, imu=True, turn=0.0, pose=None, rise=0.0):
+    def go(self, seconds, v=(0.0, 0.0), lio=True, imu=True, turn=0.0, pose=None, rise=0.0, march=False):
         """Carry on for so long at v m/s, turning at `turn` rad/s, the way walked
         turning too, and going up at `rise` m/s. lio: Point-LIO is speaking.
         pose: what it says instead of the truth, (x, y, z) in its frame."""
         vx, vy = v
-        walking = math.hypot(vx, vy) > 0.05
+        walking = march or math.hypot(vx, vy) > 0.05
         for _ in range(int(round(seconds * 10))):
             for i in range(20):
                 self.heading += turn / 200
@@ -938,8 +939,9 @@ class Carried:
                 near = self.world[np.hypot(self.world[:, 0] - self.at[0], self.world[:, 1] - self.at[1]) < 14]
                 c, s = math.cos(turn * 0.05 - self.heading), math.sin(turn * 0.05 - self.heading)
                 d = near - self.at
+                r = (near[:, 0] * 713 % 90).astype(np.uint8) if self.texture else None
                 self.m.on_scan(wire(self.t - 0.1, np.stack([c * d[:, 0] - s * d[:, 1], s * d[:, 0] + c * d[:, 1],
-                                                            d[:, 2]], axis=1)))
+                                                            d[:, 2]], axis=1), reflectivity=r))
             if lio:
                 x, y, z = pose or self.raw([self.at])[0]
                 if self.world is not None:
@@ -973,10 +975,12 @@ class Carried:
         return self.m.pub_odom.msgs[-1]
 
 
-def wire(stamp, xyz, name=b"livox_frame"):
+def wire(stamp, xyz, name=b"livox_frame", reflectivity=None):
     """A livox CustomMsg of these points as rospy hands one on unread (AnyMsg)."""
     pts = np.zeros(len(xyz), map_frame.LIVOX_POINT)
     pts["x"], pts["y"], pts["z"] = np.asarray(xyz, np.float32).T
+    if reflectivity is not None:
+        pts["r"] = reflectivity
     sec = int(stamp)
     msg = rospy.AnyMsg()
     msg._buff = (struct.pack("<IIII", 7, sec, int(round((stamp - sec) * 1e9)), len(name)) + name
@@ -2746,7 +2750,22 @@ def test_in_a_tunnel_point_lio_is_told_what_the_steps_say():
         assert m.pub_pace is None and not m.tunnel.inside
 
 
-def test_the_wearers_stride_is_learned_where_the_lidar_holds_the_pose_and_not_in_a_tunnel():
+def test_marching_in_place_in_a_tunnel_does_not_push_the_filter_or_the_restart():
+    with a_node() as (m, dev):
+        dev.world = a_tunnel(np.random.default_rng(27))
+        dev.scans = dev.texture = True
+        dev.go(8.0, march=True)
+        assert m.paces.n >= 12 and m.pace.say(dev.t, m.shake.now)[0] > 1.2
+        assert told(m) == (True, 0.0, None), told(m)
+        assert m._by_steps(m.last, (1.4, 0.0)) is None
+        assert not m.stride.matches
+        dev.go(5.0, v=(1.2, 0.0))
+        assert told(m)[1] > 1.0
+        m._new_map("change wearer")
+        assert not m.motion.scans and m.in_place is None and not m.stride.matches
+
+
+def test_the_wearers_stride_is_not_learned_from_a_sliding_tunnel_pose():
     with a_node() as (m, dev):
         rng = np.random.default_rng(4)
         dev.world, dev.scans = a_tunnel(rng, niches=6.0), True
