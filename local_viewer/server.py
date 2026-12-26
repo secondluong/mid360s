@@ -36,6 +36,8 @@ if not os.path.isdir(SCRIPTS_DIR):
 sys.path.insert(0, SCRIPTS_DIR)
 import myview_settings  # noqa: E402
 import walls  # noqa: E402
+from cloud_fields import cloud_array as cloud_xyz  # noqa: E402
+from fusion import quality_for_frame  # noqa: E402
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -65,7 +67,6 @@ VOXEL = float(env("LOCAL_VIEWER_VOXEL", "0.05"))
 CLOUD_VOXEL = float(env("CLOUD_OUT_VOXEL_M", "0.4"))
 MAX_POINTS = int(env("LOCAL_VIEWER_MAX_POINTS", "400000"))
 POSE_HZ = float(env("LOCAL_VIEWER_POSE_HZ", "20"))
-DELTA_HZ = float(env("LOCAL_VIEWER_DELTA_HZ", "8"))
 DEVICE_ID = env("MYVIEW_DEVICE_ID", "lidar-t6-mid360-01")
 
 
@@ -114,6 +115,7 @@ class Hub:
         self._clients: Set[web.WebSocketResponse] = set()
         self._out: "queue.Queue" = queue.Queue(maxsize=256)
         self.pose = None  # dict
+        self._sent_pose = None
         self.ready = False
         self._last_odom_seq: Optional[int] = None
         self._odom_frame: Optional[str] = None
@@ -130,6 +132,7 @@ class Hub:
         self._walls_hidden = set()   # tiles from before the page was reset, until they change
         # Whether the lidar sees (scripts/map_frame.py), as it last said.
         self.sight: Optional[dict] = None
+        self._sight_pending = threading.Event()
 
     def bump_session(self, reason: str) -> None:
         with self._lock:
@@ -140,6 +143,8 @@ class Hub:
             self._last_odom_seq = None
             self.pose = None
             if reason == "pointlio-restart":
+                self._raw_pose = None
+                self._last_odom_at = None
                 self._rebase = None
                 self._walls_hidden = set()
             else:
@@ -246,9 +251,17 @@ class Hub:
         if not isinstance(said, dict) or said.get("state") not in ("clear", "blind", "finding"):
             return
         was, self.sight = self.sight, said
-        if said["state"] == "clear" and was and was["state"] == "clear" and was.get("last") == said.get("last"):
+        if ("quality" not in said and said["state"] == "clear" and was and was["state"] == "clear"
+                and was.get("last") == said.get("last")):
             return
-        self._broadcast_text(self.sight_for_page())
+        # A new heartbeat supersedes the last one even on a slow link.
+        self._sight_pending.set()
+
+    def take_sight(self):
+        if not self._sight_pending.is_set():
+            return None
+        self._sight_pending.clear()
+        return self.sight_for_page()
 
     def sight_for_page(self) -> Optional[dict]:
         """The last said as a message in the page's frame (see Rebase), or
@@ -259,6 +272,11 @@ class Hub:
             return None
         out = {"type": "sight", "v": 1, "session": self.session}
         out.update((k, said[k]) for k in ("state", "t", "far", "seconds", "steps", "walked", "out", "last") if k in said)
+        quality = quality_for_frame(said, self._odom_frame, time.time())
+        if quality:
+            out["quality"] = quality
+            if quality["reason"] == "stale":
+                return out
         if said.get("at") and said.get("frame") == self._odom_frame:
             at, rb = said["at"], self._rebase
             out["at"] = [round(float(v), 2) for v in (rb.points(np.asarray(at, dtype=np.float64))[0] if rb else at)]
@@ -270,6 +288,15 @@ class Hub:
 
     def add_client(self, ws: web.WebSocketResponse) -> None:
         with self._lock:
+            if not self._clients:
+                # The greeting includes the current session, walls and sight.
+                # Never play an old session back over that snapshot.
+                self._sight_pending.clear()
+                while True:
+                    try:
+                        self._out.get_nowait()
+                    except queue.Empty:
+                        break
             self._clients.add(ws)
 
     def remove_client(self, ws: web.WebSocketResponse) -> None:
@@ -313,7 +340,7 @@ class Hub:
                 "pts": pts,
                 "need": max(1, int(nclients)),
                 "got": 0,
-                "at": time.time(),
+                "at": time.monotonic(),
             }
         )
         self._inflight_keys.update(keys)
@@ -328,13 +355,13 @@ class Hub:
         self._inflight.pop(0)
         for key in item["keys"]:
             self._inflight_keys.discard(key)
-        self.map.discard_points(item["pts"])
+        self.map.discard_keys(item["keys"])
 
     def expire_inflight(self, timeout: float = 4.0) -> bool:
         """A frame the page never acked stays in the map and can be sent again."""
         if not self._inflight:
             return False
-        if time.time() - self._inflight[0]["at"] < timeout:
+        if time.monotonic() - self._inflight[0]["at"] < timeout:
             return False
         item = self._inflight.pop(0)
         for key in item["keys"]:
@@ -357,6 +384,14 @@ class Hub:
         # trajectory lag on a slow mesh.
         self.pose = pose
 
+    def pose_age(self):
+        at = self._last_odom_at
+        return None if at is None else time.monotonic() - at
+
+    def live_pose(self):
+        age = self.pose_age()
+        return self.pose if self.ready and (age is None or age < 1.0) else None
+
     def snapshot_bytes(self) -> bytes:
         pts, traj = self.map.snapshot()
         return pack_snapshot(pts, traj)
@@ -370,7 +405,7 @@ class Hub:
             "voxel": self.map.voxel,
             "mapPoints": npts,
             "trajPoints": ntraj,
-            "ready": self.ready,
+            "ready": self.live_pose() is not None,
             "deviceId": DEVICE_ID,
         }
 
@@ -383,10 +418,12 @@ class Hub:
             "mapPoints": npts,
             "trajPoints": ntraj,
             "clients": self.client_count(),
-            "ready": self.ready,
+            "ready": self.live_pose() is not None,
+            "odomAgeSec": self.pose_age(),
             "cloudFrames": self.cloud_frames,
             "poseFrames": self.pose_frames,
             "sight": (self.sight or {}).get("state"),
+            "quality": quality_for_frame(self.sight, self._odom_frame, time.time()),
             "t": time.time(),
         }
 
@@ -398,17 +435,6 @@ class Hub:
         if pts is None:
             return
         self.map.discard_points(pts)
-
-
-def cloud_xyz(msg) -> np.ndarray:
-    """x, y, z of a PointCloud2 as an (n, 3) float32 array, NaN points left out."""
-    off = {f.name: f.offset for f in msg.fields}
-    f4 = ">f4" if msg.is_bigendian else "<f4"
-    dtype = np.dtype({"names": ["x", "y", "z"], "formats": [f4] * 3,
-                      "offsets": [off["x"], off["y"], off["z"]], "itemsize": msg.point_step})
-    pts = np.frombuffer(msg.data, dtype=dtype, count=msg.width * msg.height)
-    xyz = np.stack([pts["x"], pts["y"], pts["z"]], axis=1).astype(np.float32)
-    return xyz[np.isfinite(xyz).all(axis=1)]
 
 
 def thin_cloud(xyz: np.ndarray, voxel: float) -> np.ndarray:
@@ -428,41 +454,18 @@ def attach_ros(hub: Hub) -> None:
     from std_msgs.msg import String as StringMsg
 
     last_pose_t = [0.0]
-    pending_delta = []
-    last_delta_t = [0.0]
-    delta_lock = threading.Lock()
-
-    def flush_delta():
-        now = time.time()
-        if now - last_delta_t[0] < (1.0 / max(DELTA_HZ, 0.5)):
-            return
-        with delta_lock:
-            chunks = pending_delta[:]
-            pending_delta.clear()
-        last_delta_t[0] = now
-        if not chunks:
-            return
-        xyz = np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]
-        # One frame stays small enough for a mesh hop. Every voxel is queued
-        # or left in the map; nothing is dropped on the floor.
-        step = 8000
-        for i in range(0, len(xyz), step):
-            hub.on_new_voxels(xyz[i : i + step])
 
     def on_cloud(msg: PointCloud2):
         xyz = cloud_xyz(msg)
         if not len(xyz):
             return
         xyz = hub.rebase_points(thin_cloud(xyz, CLOUD_VOXEL))
-        added = hub.map.add_points(xyz)
+        # take_cloud_chunk pulls directly from this map until acked.
+        hub.map.add_points(xyz, return_added=False)
         hub.cloud_frames += 1
-        if len(added):
-            with delta_lock:
-                pending_delta.append(added)
-            flush_delta()
 
     def on_odom(msg: Odometry):
-        now = time.time()
+        now = time.monotonic()
         seq = int(msg.header.seq)
         # map_frame.py renames the frame when Point-LIO restarted and the old
         # map could not be carried over; without it the sequence starts again.
@@ -687,12 +690,15 @@ def build_app(hub: Hub) -> web.Application:
         hub.add_client(ws)
         try:
             await ws.send_str(json.dumps(hub.hello(), separators=(",", ":")))
-            if hub.pose:
-                await ws.send_str(json.dumps(hub.pose, separators=(",", ":")))
-            for said in hub.walls_so_far():
-                await ws.send_str(json.dumps(said, separators=(",", ":")))
+            pose = hub.live_pose()
+            if pose:
+                if hub.client_count() == 1:
+                    hub._sent_pose = pose
+                await ws.send_str(json.dumps(pose, separators=(",", ":")))
             if hub.sight:
                 await ws.send_str(json.dumps(hub.sight_for_page(), separators=(",", ":")))
+            for said in hub.walls_so_far():
+                await ws.send_str(json.dumps(said, separators=(",", ":")))
             async for msg in ws:
                 if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.ERROR):
                     break
@@ -736,13 +742,19 @@ def build_app(hub: Hub) -> web.Application:
                 for payload in texts:
                     dead = await _send_text(hub, clients, payload)
                     clients = [ws for ws in clients if ws not in dead]
-                now = time.time()
+                sight = hub.take_sight()
+                if sight:
+                    dead = await _send_text(hub, clients, json.dumps(sight, separators=(",", ":")))
+                    clients = [ws for ws in clients if ws not in dead]
+                now = time.monotonic()
                 # Poses stay ahead of the cloud unless the link is already full.
-                if hub.pose and clients and backlog < 400 * 1024 and now - last_pose_t >= 0.1:
+                pose = hub.live_pose()
+                if pose and pose is not hub._sent_pose and clients and backlog < 400 * 1024 and now - last_pose_t >= 0.1:
                     dead = await _send_text(
-                        hub, clients, json.dumps(hub.pose, separators=(",", ":"))
+                        hub, clients, json.dumps(pose, separators=(",", ":"))
                     )
                     clients = [ws for ws in clients if ws not in dead]
+                    hub._sent_pose = pose
                     last_pose_t = now
                 if not clients or backlog >= 160 * 1024:
                     await asyncio_sleep()

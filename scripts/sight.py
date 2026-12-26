@@ -30,17 +30,29 @@ map_frame.SmokePDR is not used to position the device or to fit the map.
 """
 
 import math
+from collections import deque
+from statistics import median
 
 import numpy as np
 
 BLIND_M = 0.5          # Point-LIO's own blind (config/mid360.yaml): nearer than this it takes no point
 
 
-def far_points(xyz):
-    """How many points of a scan (n, 3), the lidar's own frame, came back from
-    BLIND_M or further. A beam that came back from nowhere is at (0, 0, 0)."""
+DISTANT_M = 2.0
+
+
+def range_counts(xyz):
+    """Usable and distant returns. A near curtain can leave many 'usable'
+    points while obscuring almost all of the surrounding structure."""
     xyz = np.asarray(xyz, np.float32)
-    return int(np.count_nonzero(np.einsum("ij,ij->i", xyz, xyz) >= BLIND_M * BLIND_M))
+    r2 = np.einsum("ij,ij->i", xyz, xyz)
+    finite = np.isfinite(r2)
+    return (int(np.count_nonzero(finite & (r2 >= BLIND_M**2))),
+            int(np.count_nonzero(finite & (r2 >= DISTANT_M**2))))
+
+
+def far_points(xyz):
+    return range_counts(xyz)[0]
 
 
 class Sight:
@@ -75,7 +87,9 @@ class Sight:
     def add(self, t, far):
         """A scan at t with `far` points from BLIND_M on. Returns "blind" or
         "sees" when that changes, else None."""
-        if self.t is not None and not 0.0 <= t - self.t < self.GAP_S:
+        if not math.isfinite(t) or t == self.t:
+            return None   # retransmission, not another observation
+        if self.t is not None and not 0.0 < t - self.t < self.GAP_S:
             self.n = 0
         self.t, self.far = t, far
         if far >= self.HIGH:
@@ -91,6 +105,60 @@ class Sight:
                 self.blind, self.n, self.since = True, 0, t
                 return "blind"
         return None
+
+
+class ViewGuard:
+    """Loss and reacquisition of distant support, independent of Sight.
+
+    A nearby wall, people and spray can all produce this pattern. Do not
+    infer a cause, restart the lidar, or declare blindness from it.
+    """
+
+    def __init__(self):
+        self.history = deque(maxlen=30)
+        self.last = None
+        self.bad = self.good = 0
+        self.since = None
+        self.state = "clear"
+
+    def add(self, t, far, distant):
+        if not math.isfinite(t) or t == self.last:
+            return self.state
+        if self.last is not None and not 0 < t-self.last < 0.6:
+            if t < self.last:
+                self.history.clear()
+            self.state, self.bad, self.good = "settling", 0, 0
+        self.last = t
+        # Freeze the baseline during a collapse. A persistent near occluder
+        # must not gradually become the reference for a good scan.
+        previous = median(self.history) if len(self.history) >= 10 else 0
+        collapse = previous >= 1000 and distant < min(previous*0.25, far*0.20)
+        # A smaller room can provide enough new structure even if the
+        # previous open-space baseline is no longer attainable.
+        if distant >= 500 and distant >= 0.10*far:
+            collapse = False
+        if self.state != "clear" and distant < 100:
+            collapse = True
+        # Sparse open-air scans can consist almost entirely of distant
+        # returns. Already marked 'sparse' by decide; no extra hold there.
+        sparse = far < Sight.HIGH and (distant < 1000 or self.state != "clear")
+        if sparse or collapse:
+            self.bad += 1
+            self.good = 0
+            if self.bad >= 3 or far < Sight.LOW or self.state != "clear":
+                self.state = "obstructed"
+        else:
+            self.bad = 0
+            if not self.good:
+                self.since = t
+            self.good += 1
+            if self.state != "clear":
+                self.state = "settling"
+                if self.good >= Sight.HIGH_SCANS and t-self.since >= 0.85:
+                    self.state = "clear"
+            if self.state == "clear":
+                self.history.append(distant)
+        return self.state
 
 
 class Paces:

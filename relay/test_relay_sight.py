@@ -3,6 +3,11 @@ python3 test_relay_sight.py (in the container, with ROS's setup sourced)."""
 
 import json
 import os
+import struct
+from unittest.mock import patch
+
+import numpy as np
+from sensor_msgs.msg import PointCloud2, PointField
 
 os.environ["FIX_ROUTES"] = "false"
 
@@ -17,6 +22,10 @@ class Sender:
     def post_text(self, txt):
         self.texts.append(json.loads(txt))
         return True
+
+    def post_sight(self, reader):
+        for text in reader():
+            self.post_text(text)
 
     def reset_session(self, *_):
         pass
@@ -60,6 +69,57 @@ def test_smoke_is_told_as_it_comes_every_second_while_it_lasts_and_as_it_goes():
         assert sent[5]["out"] == 0.5
     finally:
         relay.time.monotonic = was
+
+
+def test_quality_is_forwarded_even_if_clear_and_expires_on_reconnect():
+    r, sent = a_relay()
+    q = dict(level="tracking", reason="local", horizontal="lio", vertical="lio", heading="relative")
+    for _ in range(2):
+        r.on_sight(Said(state="clear", frame="map-1-0", t=relay.time.time(), quality=q))
+    assert [m["quality"] for m in sent] == [q, q]
+    r._odom_frame = "map-2-0"
+    assert json.loads(r.sender.greeting()[0])["quality"]["level"] == "lost"
+    r._odom_frame = "map-1-0"
+    r._sight["t"] -= 4
+    assert json.loads(r.sender.greeting()[0])["quality"]["reason"] == "stale"
+
+
+def test_stalled_sight_expires_on_a_live_link_once_then_recovers():
+    r, sent = a_relay()
+    q = dict(level="tracking", reason="local", horizontal="lio", vertical="lio", heading="relative")
+    with patch.object(relay.time, "time", return_value=100.0):
+        r.on_sight(Said(state="blind", frame=r._odom_frame, t=100., at=[1, 2, 3], pdr={}, quality=q))
+        r.expire_sight()
+        assert len(sent) == 1 and sent[0]["at"] == [1, 2, 3]
+    with patch.object(relay.time, "time", return_value=104.0):
+        r.expire_sight()
+        r.expire_sight()
+        assert len(sent) == 2 and sent[-1]["quality"]["reason"] == "stale"
+        assert "at" not in sent[-1] and "pdr" not in sent[-1]
+        r.on_sight(Said(state="clear", frame=r._odom_frame, t=104., quality=q))
+        assert sent[-1]["quality"] == q
+
+
+def test_cloud_field_order_invalid_points_and_padding():
+    r, _ = a_relay()
+    for big, fmt in ((True, ">"), (False, "<")):
+        msg = PointCloud2(height=2, width=2, point_step=48, row_step=100, is_bigendian=big)
+        msg.fields = [PointField(n, i*4, PointField.FLOAT32, 1) for i, n in enumerate("xyz")]
+        msg.fields += [PointField("ring", 12, PointField.UINT16, 1),
+                       PointField("intensity", 32, PointField.FLOAT32, 1),
+                       PointField("time", 36, PointField.FLOAT32, 1)]
+        def point(x):
+            return struct.pack(fmt+"fffH18xff8x", x, 2., 3., 4, 11., .25)
+        msg.data = point(1.)+point(float("inf"))+b"pad!"+point(float("nan"))+point(5.)+b"pad!"
+        actual = r._encode_cloud(msg)
+        assert actual == relay.encoder.encode_cloud_from_arrays(
+            stamp=0., frame_id=r._cloud_frame_id, ring_num=5, dirty_pct=0.,
+            xyz=np.array([[1, 2, 3], [5, 2, 3]], np.float32),
+            intensity=np.full(2, 11., np.float32), time=np.full(2, .25, np.float32),
+            ring=np.full(2, 4., np.float32))
+        msg.data = msg.data[:80]
+        with np.testing.assert_raises((TypeError, ValueError)):
+            r._encode_cloud(msg)
 
 
 def test_a_myview_that_connects_is_told_how_it_is_now():

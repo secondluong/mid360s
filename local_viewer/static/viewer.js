@@ -60,6 +60,21 @@
   const sightLayer = new SightLayer(THREE, scene);
   const elSight = document.getElementById("sight");
   let sightExpiry;
+  let hasQuality = false;
+
+  function showQuality(quality) {
+    const q = SightLayer.quality(quality);
+    hasQuality = true;
+    elReady.className = "pill " + q.color;
+    elReady.textContent = q.label;
+    elReady.title = q.text;
+  }
+
+  function expireSight() {
+    sightLayer.clear();
+    if (hasQuality) showQuality({level: "lost", reason: "stale"});
+    showSight({level: "blind", text: "定位状态未更新 · 实际位置未知"});
+  }
 
   function showSight(say) {
     elSight.hidden = !say;
@@ -1137,6 +1152,8 @@
       liveChunks = [];
       wallLayer.clear();
       clearTimeout(sightExpiry);
+      hasQuality = false;
+      elReady.title = "";
       sightLayer.clear();
       showSight(null);
       ui.floors = [];
@@ -1153,6 +1170,7 @@
     } catch {
       return;
     }
+    if (msg.type === "sight" && session && msg.session && msg.session !== session) return;
     if (msg.session) applySession(msg.session, msg.reason);
     if (msg.type === "hello") {
       if (msg.voxel > 0) mapVoxel = msg.voxel;
@@ -1165,19 +1183,23 @@
       wallLayer.apply(msg);
     } else if (msg.type === "sight") {
       clearTimeout(sightExpiry);
+      if (msg.quality) showQuality(msg.quality);
+      else if (hasQuality) {
+        expireSight();
+        return;
+      }
       showSight(sightLayer.apply(msg));
-      if (msg.state === "blind" || msg.state === "finding") {
-        sightExpiry = setTimeout(() => {
-          sightLayer.clear();
-          showSight({level: "blind", text: "定位状态未更新 · 实际位置未知"});
-        }, 3500);
+      if (hasQuality || msg.state === "blind" || msg.state === "finding") {
+        sightExpiry = setTimeout(expireSight, 3500);
       }
     } else if (msg.type === "pose" && msg.p) {
       appendTrajPoint(msg.p);
       pose = msg.p;
       onDevicePose(msg.p, msg.q);
-      elReady.className = "pill on";
-      elReady.textContent = "里程计就绪";
+      if (!hasQuality) {
+        elReady.className = "pill on";
+        elReady.textContent = "里程计就绪";
+      }
       if (ui.horiz && Math.abs(msg.p[2] - horizZ) > 0.05) viewDirty = true;
     }
   }
@@ -1221,6 +1243,8 @@
     };
     ws.onclose = () => {
       if (socket === ws) socket = null;
+      clearTimeout(sightExpiry);
+      if (hasQuality) expireSight();
       elConn.className = "pill off";
       elConn.textContent = "已断开 · 重连中";
       setTimeout(connect, 1200);

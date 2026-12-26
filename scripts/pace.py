@@ -34,6 +34,28 @@ def _median(v):
     return s[len(s) // 2] if len(s) % 2 else 0.5 * (s[len(s) // 2 - 1] + s[len(s) // 2])
 
 
+class Shake:
+    """Standard deviation of acceleration magnitude over 0.5 s at 200 Hz."""
+
+    N = 100
+
+    def __init__(self):
+        self.a = collections.deque()
+        self.sum = self.sq = 0.0
+        self.now = 0.0
+
+    def add(self, a):
+        self.a.append(a)
+        self.sum += a
+        self.sq += a * a
+        if len(self.a) > self.N:
+            old = self.a.popleft()
+            self.sum -= old
+            self.sq -= old * old
+        n = len(self.a)
+        self.now = math.sqrt(max(0.0, self.sq / n - (self.sum / n) ** 2))
+
+
 class Pace:
     """Standing, walking or neither, from when the steps came.
 
@@ -74,14 +96,34 @@ class Pace:
             self.at.clear()
             self.run_at = None
         self.at.append(t)
-        # Trial flag only: missed steps can bring the median period back
+        # A veto on blending only: missed steps can bring the median period back
         # into walking range. Impact alone is not a run.
         if len(self.at) >= 4 and t-self.at[-4] < 1.26 and shake > 2.4:
             self.run_at = t
 
     def possible_run(self, t):
-        """For the ride log only. Never changes period(), say() or stride."""
+        """High cadence and impact, not a speed measurement."""
         return self.run_at is not None and 0 <= t-self.run_at < 1.5
+
+    def gait(self, t, shake, speed):
+        """Describe the IMU given the current pace estimate.
+
+        Test regularity over pairs of steps: the left and right intervals
+        of a shoulder-mounted sensor need not be equal.
+        """
+        if self.possible_run(t):
+            return "fast"
+        if speed == 0:
+            return "quiet" if shake < self.STILL_SHAKE else "handling"
+        if speed < 0 or len(self.at) < 6:
+            return "irregular"
+        at = list(self.at)
+        pairs = [(b-a)/2 for a, b in zip(at, at[2:])]
+        period = _median(pairs)
+        if (t-at[-1] > 1.5*period or abs(pairs[-1]-period) > 0.20*period
+                or _median([abs(p-period) for p in pairs]) > 0.12*period):
+            return "irregular"
+        return "walk"
 
     def period(self, t):
         """Recent seconds per step, independent of any assumed stride."""
@@ -106,6 +148,132 @@ class Pace:
             return self.stride / each, self.WALK_SIGMA, self.MOST
         lately = sum(1 for a in self.at if t - a <= self.MOST_OVER_S)
         return -1.0, self.LOOSE_SIGMA, min(self.MOST, self.MOST_STRIDE * lately / self.MOST_OVER_S + self.MOST_SPARE)
+
+
+class GaitProfile:
+    """Protect walking calibration, never infer a velocity from posture.
+
+    Compare travel and local up in the *sensor's* axes, not the building's.
+    The reference is the first sustained straight walk, not a known body
+    heading. A rear-facing mounting or a turn with the wearer is fine.
+    """
+
+    VETO = {"fast", "vertical", "steps_no_travel", "reverse", "sideways", "oblique", "tilted"}
+
+    def __init__(self):
+        self.reference = None
+        self.training = []
+        self.pending = collections.deque(maxlen=64)
+        self.start = self.last = self.confirmed = None
+        self.state = "unknown"
+
+    @staticmethod
+    def _dot(a, b):
+        return sum(x*y for x, y in zip(a, b))
+
+    @staticmethod
+    def _unit(v):
+        size = math.sqrt(sum(x*x for x in v))
+        return tuple(x/size for x in v) if size > 1e-6 else None
+
+    def observe(self, t, xyz, rotation, steps, shake, fast, trusted):
+        """At accepted pose rate. Return a completed two-second observation
+        or None. Loss of independent geometry invalidates the entire window.
+        """
+        if self.last is not None and (t <= self.last or t-self.last > 0.5):
+            self.start = None
+            self.training.clear()
+            self.state = "unknown"
+            if t <= self.last:
+                self.reference = self.confirmed = None
+        self.last = t
+        if self.confirmed is not None and t-self.confirmed > 180:
+            self.reference = self.confirmed = None
+            self.state = "unknown"
+        if not trusted:
+            self.start = None
+            self.training.clear()
+            self.state = "unknown"
+            return None
+        if self.start is None:
+            self.start = (t, xyz, rotation, steps)
+            self.path, self.peak, self.fast = 0., 0., False
+            self.prev = xyz
+        self.path += math.hypot(xyz[0]-self.prev[0], xyz[1]-self.prev[1])
+        self.prev = xyz
+        self.peak, self.fast = max(shake, self.peak), self.fast or fast
+        t0, origin, rot, n0 = self.start
+        if t-t0 < 2:
+            return None
+        self.start = None
+        dx, dy, dz = (a-b for a, b in zip(xyz, origin))
+        d, n = math.hypot(dx, dy), steps-n0
+        self.state = self._classify(t, dx, dy, dz, d, n, rot, rotation)
+        if self.state != "learning":
+            self.training.clear()
+        return self.state, n, d, dz
+
+    def train(self, stride, t, xyz, rotation, steps, shake, fast, trusted):
+        """Delay delivery to Stride until the entire window is known.
+        A late change of posture must also veto the beginning of that window.
+        """
+        if not trusted or self.last is None or not 0 < t-self.last <= 0.5:
+            self.pending.clear()
+            stride.w = None
+        result = self.observe(t, xyz, rotation, steps, shake, fast, trusted)
+        if trusted:
+            self.pending.append((t, xyz[0], xyz[1], steps))
+        if result is not None:
+            if self.state in self.VETO:
+                stride.w = None
+            else:
+                # Lack of a directional reference is not evidence against
+                # walking. The original 10 s straightness/step gates remain.
+                for row in self.pending:
+                    stride.add(*row, True)
+            self.pending.clear()
+        return result
+
+    def _classify(self, t, dx, dy, dz, d, n, first, last):
+        if abs(dz) > 0.4:
+            return "vertical"
+        if d < 0.25 and self.path < 0.9:
+            if n >= 3:
+                return "steps_no_travel"
+            return "quiet" if n == 0 and self.peak < Pace.STILL_SHAKE else "handling"
+        if self.fast or n >= 6:
+            return "fast"
+        up = self._unit([a+b for a, b in zip(first[2], last[2])])
+        if not up:
+            return "unknown"
+        if self.reference and self._dot(up, self.reference[1]) < math.cos(math.radians(35)):
+            return "tilted"
+        if d < 1.2 or d > 3.6 or not 3 <= n <= 5 or d < 0.85*self.path:
+            return "irregular"
+        if any(self._dot(a, b) < math.cos(math.radians(25)) for a, b in zip(first, last)):
+            return "turn"
+        # Rows of the body-to-map rotation express the map axes in the body.
+        forward = self._unit([dx*(first[0][i]+last[0][i])+dy*(first[1][i]+last[1][i])
+                              for i in range(3)])
+        if not forward:
+            return "unknown"
+        if self.reference is None:
+            if any(self._dot(f, forward) < 0.94 or self._dot(u, up) < 0.94 for f, u in self.training):
+                self.training.clear()
+            self.training.append((forward, up))
+            if len(self.training) < 3:
+                return "learning"
+            self.reference = tuple(self._unit([sum(col) for col in zip(*vectors)])
+                                   for vectors in zip(*self.training))
+        agreement = self._dot(forward, self.reference[0])
+        if agreement < -0.8:
+            return "reverse"
+        if abs(agreement) < 0.5:
+            return "sideways"
+        if agreement < 0.85:
+            return "oblique"
+        self.confirmed = t
+        return "walk"
 
 
 class Stride:

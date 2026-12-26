@@ -19,12 +19,8 @@ def a_hub(frame="map-1"):
 
 
 def sent(hub):
-    out = []
-    while not hub.pending().empty():
-        kind, payload = hub.pending().get_nowait()
-        if kind == "text" and '"type":"sight"' in payload:
-            out.append(json.loads(payload))
-    return out
+    current = hub.take_sight()
+    return [current] if current else []
 
 
 def blind(seconds, **more):
@@ -38,21 +34,59 @@ def test_the_page_is_told_as_it_changes_and_every_second_in_smoke():
     for _ in range(5):
         hub.on_sight({"state": "clear", "frame": "map-1", "t": 5.0, "far": 9000})
     assert [m["state"] for m in sent(hub)] == ["clear"]                  # once: nothing changed after
+    got = []
     for i in range(3):
         hub.on_sight(blind(i))
-    got = sent(hub)
+        got.extend(sent(hub))
     assert [m["seconds"] for m in got] == [0, 1, 2] and got[-1]["at"] == [2.0, 4.0, 1.0] and got[-1]["walked"] == 3.0
     assert got[-1]["session"] == hub.session and "frame" not in got[-1] and hub.status()["sight"] == "blind"
     hub.on_sight(blind(3, state="finding", out=1.0))
+    got = sent(hub)
     last = {"found": True, "seconds": 3, "steps": 6, "walked": 4.5, "off": 2.0, "ago": 0}
     hub.on_sight({"state": "clear", "frame": "map-1", "t": 6.0, "far": 9000, "last": last})
+    got.extend(sent(hub))
     hub.on_sight({"state": "clear", "frame": "map-1", "t": 7.0, "far": 9000, "last": dict(last, ago=1)})
-    got = sent(hub)
+    got.extend(sent(hub))
     assert [m["state"] for m in got] == ["finding", "clear", "clear"] and got[-1]["last"]["ago"] == 1
     assert hub.sight_for_page()["state"] == "clear"                      # what a page that opens now is told
     for bad in ("blind", {"state": "foggy"}, None):
         hub.on_sight(bad)
     assert sent(hub) == [] and hub.sight["state"] == "clear"
+
+
+def test_quality_is_a_heartbeat_not_a_cached_fix():
+    hub = a_hub()
+    q = dict(level="tracking", reason="local", horizontal="lio", vertical="lio", heading="relative")
+    msg = dict(state="clear", frame="map-1", t=server.time.time(), quality=q)
+    for _ in range(2):
+        hub.on_sight(msg)
+        assert [s["quality"] for s in sent(hub)] == [q]
+    assert hub.status()["quality"] == q
+    hub._odom_frame = "map-2"
+    assert hub.sight_for_page()["quality"]["level"] == "lost"
+    hub._odom_frame = "map-1"
+    hub.on_sight(blind(1, quality=q, pdr={"status": "estimate"}))
+    page = hub.sight_for_page()
+    assert page["quality"]["reason"] == "stale" and "pdr" not in page and "at" not in page
+
+
+def test_reconnect_and_slow_page_never_replay_old_status():
+    hub = a_hub()
+    for i in range(300):
+        hub.on_sight(blind(i))
+    hub.bump_session("pointlio-restart")
+    hub.add_client(object())
+    assert hub.pending().empty() and hub.take_sight() is None
+    assert hub.sight_for_page()["seconds"] == 299
+    for i in range(300, 310):
+        hub.on_sight(blind(i))
+    assert hub.take_sight()["seconds"] == 309 and hub.take_sight() is None
+    hub.ready = True
+    hub.on_pose({"type": "pose", "p": [0, 0, 0]})
+    hub._last_odom_at = server.time.monotonic() - 2
+    assert not hub.hello()["ready"] and not hub.status()["ready"] and hub.live_pose() is None
+    hub._last_odom_at = server.time.monotonic()
+    assert hub.status()["ready"] and hub.live_pose() == hub.pose
 
 
 def test_where_the_pose_is_held_is_turned_into_the_page_s_frame():
@@ -89,6 +123,13 @@ def test_what_the_page_says_of_it():
         {"type": "walls"},
         {"type": "sight", "state": "blind", "at": [1, 2, 0], "seconds": 110, "pdr": {"status": "drift"}},
         {"type": "sight", "state": "blind", "at": [1, 2, 0], "seconds": 205, "pdr": {"status": "vertical"}},
+        {"type": "sight", "state": "clear", "quality": {"level": "limited", "reason": "height"},
+         "last": {"found": True, "ago": 0}},
+        {"type": "sight", "state": "clear", "quality": {"level": "lost", "reason": "stale"}},
+        {"type": "sight", "state": "clear", "quality": {"level": "limited", "reason": "obstructed"}},
+        {"type": "sight", "state": "clear", "quality": {"level": "recovering", "reason": "settling"}},
+        {"type": "sight", "state": "clear", "quality": {"level": "limited", "reason": "height_conflict",
+         "vertical": "unknown", "horizontal": "steps"}, "last": {"found": True, "ago": 0}},
     ]
     js = """
       const THREE = require(require('path').join(require('path').dirname(process.argv[1]), 'three.min.js'));
@@ -113,10 +154,15 @@ def test_what_the_page_says_of_it():
     assert texts[3] == ("finding", "已出烟，正在对回原图（6 秒）· 位置仍停在进烟处（烟中 8 分 28 秒）"), texts[3]
     assert texts[4] == ("found", "已出烟，已对回原图（烟中 1 分 28 秒，对回时离进烟处 1.4 m）"), texts[4]
     assert texts[5] == ("new", "已出烟，周围和原图对不上：已另起一张新图（烟中 1 分 6 秒）"), texts[5]
-    assert [g["shown"] for g in got] == [False, False, True, True, False, False, False, False, True, True]
+    assert [i for i, g in enumerate(got) if g["shown"]] == [2, 3, 8, 9]
     assert got[2]["at"] == [1, 2, 0] and got[2]["coords"] == [0, 0, 0, 2, 3, 0]
     assert [i for i, g in enumerate(got) if g["line"]] == [2] and "漂移" in texts[8][1]
     assert "楼层未知" in texts[9][1] and got[9]["at"] == [1, 2, 0]
+    assert texts[10] == ("finding", "定位受限 · 高度约束不足")
+    assert texts[11] == ("blind", "定位状态未更新 · 实际位置未知")
+    assert texts[12] == ("finding", "定位受限 · 激光回波异常，可能被遮挡")
+    assert texts[13] == ("finding", "定位恢复中 · 等待激光连续稳定")
+    assert texts[14] == ("finding", "定位受限 · 重复经过附近时高度不一致，楼层未知")
 
 
 if __name__ == "__main__":

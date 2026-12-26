@@ -21,6 +21,28 @@
   const RING = 0xff8a1f;
   const SHOWN_S = 60;        // how long the way a stay ended is said after it
 
+  function quality(q) {
+    const label = {
+      tracking: "局部跟踪", assisted: "辅助推算", limited: "定位受限",
+      recovering: "定位恢复中", lost: "位置未知",
+    };
+    const notes = {
+      local: "当前有激光和惯导约束，不代表累计误差已消除",
+      blind: "激光失效", rejoin: "正在对回原图", imu: "惯导数据中断",
+      lidar: "激光数据不足或中断", no_pose: "没有有效位姿", lift: "乘梯高度由惯导推算",
+      restart: "里程计中断，等待恢复", align: "正在对齐地图", sparse: "激光有效点不足",
+      geometry: "环境结构约束不足", height: "高度约束不足", stale: "定位状态未更新",
+      obstructed: "激光回波异常，可能被遮挡", settling: "等待激光连续稳定",
+      height_conflict: "重复经过附近时高度不一致，楼层未知",
+      conflict: "墙面测速与里程计不一致，前进距离不确定",
+      axis: q.horizontal === "steps" ? "沿通道按步速推算，高度可能漂移" :
+        q.horizontal === "zero_speed" ? "沿通道按静止估计，高度可能漂移" : "沿通道位移不确定",
+    };
+    const level = Object.hasOwnProperty.call(label, q.level) ? q.level : "lost";
+    return { label: label[level], text: notes[q.reason] || "定位证据不足",
+      color: level === "tracking" ? "on" : level === "lost" ? "off" : "wait" };
+  }
+
   function lasted(s) {
     s = Math.max(0, Math.round(s || 0));
     return s < 60 ? s + " 秒" : Math.floor(s / 60) + " 分 " + (s % 60) + " 秒";
@@ -28,6 +50,9 @@
 
   function says(msg) {
     if (!msg || msg.type !== "sight") return null;
+    if (msg.quality && msg.quality.reason === "stale") {
+      return {level: "blind", text: "定位状态未更新 · 实际位置未知"};
+    }
     if (msg.state === "blind") {
       if (!msg.at) return { level: "blind", text: "激光看不见（浓烟或被遮住），还没有地图，位置无法给出" };
       const pdr = msg.pdr;
@@ -52,6 +77,10 @@
         level: "finding",
         text: "已出烟，正在对回原图（" + lasted(msg.out) + "）· 位置仍停在进烟处（烟中 " + lasted(msg.seconds) + "）",
       };
+    }
+    if (msg.quality && msg.quality.level !== "tracking") {
+      const q = quality(msg.quality);
+      return {level: q.color === "off" ? "blind" : "finding", text: q.label + " · " + q.text};
     }
     const last = msg.last;
     if (last && last.ago <= SHOWN_S) {
@@ -109,5 +138,6 @@
   };
 
   SightLayer.says = says;
+  SightLayer.quality = quality;
   global.SightLayer = SightLayer;
 })(typeof window !== "undefined" ? window : globalThis);

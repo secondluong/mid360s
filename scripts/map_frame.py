@@ -88,10 +88,12 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, PointCloud2, PointField
 from std_msgs.msg import Bool, Header, String
 
+from cloud_fields import cloud_array as cloud_xyz, columns, records
 from elevator import G, RideDetector
+from fusion import HEIGHT_CONFLICT, Fusion, ImuClock, age_ms, decide
 from node_kill import kill_node
-from pace import STRIDE_M, Pace, Stride
-from sight import BLIND_M, Paces, Sight, far_points, find_wide
+from pace import STRIDE_M, GaitProfile, Pace, Shake, Stride
+from sight import BLIND_M, Paces, Sight, find_wide, range_counts
 from smoke_stairs import StairEvidence
 from tunnel import Motion, ReturnHeight, Tunnel, held, scan_faces
 
@@ -116,6 +118,10 @@ NO_HINT = -10.0        # as tunnel_hold.hpp
 ACT = os.environ.get("ELEVATOR_GUARD", "watch") == "true"
 TUNNEL_HOLD = ACT and os.environ.get("MAP_TUNNEL_HOLD", "true") != "false"   # false: Point-LIO is told nothing
 TUNNEL_RETURN = os.environ.get("MAP_TUNNEL_RETURN", "true") != "false"
+ADAPTIVE_PACE = os.environ.get("MAP_ADAPTIVE_PACE", "watch").lower()
+GAIT_GUARD = os.environ.get("MAP_GAIT_GUARD", "watch").lower()
+LOOP_GUARD = os.environ.get("MAP_LOOP_GUARD", "watch").lower()
+TRANSIENT_GUARD = os.environ.get("MAP_TRANSIENT_GUARD", "watch").lower()
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
 ALONG_WALLS = ACT and os.environ.get("MAP_ALONG_WALLS", "false") == "true"   # off: see _along_walls
 LEVEL_NEW = ACT and os.environ.get("MAP_LEVEL_NEW", "false") == "true"     # off: see _begun
@@ -502,7 +508,12 @@ def livox_xyz(buff, reflectivity=False):
     at = 16 + name + 16   # header; then timebase, point_num, lidar_id, rsvd[3]
     (count,) = struct.unpack_from("<I", buff, at)
     pts = np.frombuffer(buff, dtype=LIVOX_POINT, count=count, offset=at + 4)
-    scan = sec + nsec * 1e-9, np.stack([pts["x"], pts["y"], pts["z"]], axis=1)
+    xyz = np.stack([pts["x"], pts["y"], pts["z"]], axis=1)
+    finite = np.isfinite(xyz)
+    if not finite.all():
+        valid = finite.all(axis=1)
+        xyz, pts = xyz[valid], pts[valid]
+    scan = sec + nsec * 1e-9, xyz
     return (*scan, pts["r"]) if reflectivity else scan
 
 
@@ -510,15 +521,29 @@ def bunched(xy, angles, cell, far):
     """How well the points xy (n, 2), none further than `far` from (0, 0),
     bunch along axes turned by each of angles (rad): walls that run along
     the axes fall into few cells of `cell` m, each way."""
-    c, s = np.cos(angles), np.sin(angles)
-    x, y = xy[:, :1], xy[:, 1:]
-    w = np.concatenate([x * c + y * s, y * c - x * s], axis=1)   # (n, 2k)
+    # One contiguous row per direction. Keep the projection and its
+    # histogram in cache even during a full 90-degree search. The old
+    # n x 2k array and its copies cost ~80 ms/scan on the little cores.
+    x, y = np.ascontiguousarray(xy.T)
+    axes = ((x, y), (y, -x))
+    c, s = np.cos(angles)[:, None], np.sin(angles)[:, None]
     span = int(2 * far / cell) + 4
-    idx = np.floor(w / cell).astype(np.int64) + span // 2 + np.arange(w.shape[1]) * span
-    h = np.bincount(idx.ravel(), minlength=w.shape[1] * span).reshape(w.shape[1], span).astype(np.float64)
-    h = h[:, 1:] + h[:, :-1]   # a wall on the edge between two cells is in both
-    score = (h * h).sum(axis=1)
-    return score[:len(angles)] + score[len(angles):]
+    batch = max(1, 16384 // max(1, len(x)))
+    scores = np.zeros(len(angles))
+    for start in range(0, len(angles), batch):
+        sl = slice(start, start + batch)
+        n = len(c[sl])
+        offsets = (np.arange(n) * span + span // 2)[:, None]
+        for a, b in axes:
+            w = a * c[sl] + b * s[sl]
+            w /= cell
+            np.floor(w, out=w)
+            idx = w.astype(np.int64)
+            idx += offsets
+            h = np.bincount(idx.ravel(), minlength=n * span).reshape(n, span)
+            h = h[:, 1:] + h[:, :-1]   # include both cells at a wall edge
+            scores[sl] += (h * h).sum(axis=1)
+    return scores
 
 
 class CarWalls:
@@ -572,6 +597,8 @@ class CarWalls:
         self.up = None       # the accelerometer over the last second or so: which way is up in the lidar
         self.ref = None      # the gyro's own axis the walls' direction is counted from
         self.rows = collections.deque()   # (t, which way the walls run, rad)
+        self.misses = 0
+        self.searched = None
 
     def add_imu(self, ax, ay, az):
         if self.up is None:
@@ -586,15 +613,28 @@ class CarWalls:
         """How well the points xy (n, 2) bunch along axes turned by each of angles."""
         return bunched(xy, angles, self.BIN, self.far)
 
-    def add_scan(self, t, xyz, gyro_q):
+    def add_scan(self, t, xyz, gyro_q, gravity=None, idle=False):
         """A scan of the lidar (n, 3), its own frame, and the gyro's
         orientation at its time. Returns how far it reaches sideways (as
         scan_reach), or None."""
-        if self.up is None or not len(xyz):
+        if gravity is None:
+            gravity = self.up
+        if gravity is None or not len(xyz):
             return None
-        u = np.asarray(self.up)
+        near = self.rows and 0 <= t-self.rows[-1][0] < self.GAP_S
+        # In a stationary, non-box-shaped space the full angular search
+        # can fail ten times a second indefinitely. Probe every ~0.3 s
+        # only after repeated misses. Never thin a tracked wall or ride.
+        if (idle and not near and self.misses >= 10 and self.searched is not None
+                and 0 <= t-self.searched < 0.25):
+            return None
+        self.searched = t
+        u = np.asarray(gravity)
+        norm = np.linalg.norm(u)
+        if not norm > 1e-6:
+            return None
         R = np.asarray(q_matrix(gyro_q))
-        up = R @ (u / np.linalg.norm(u))      # in the gyro's frame
+        up = R @ (u / norm)      # in the gyro's frame
         if self.ref is None or abs(self.ref @ up) > 0.8:
             self.ref = np.eye(3)[int(np.argmin(np.abs(up)))]
             self.rows.clear()
@@ -615,7 +655,8 @@ class CarWalls:
         if len(xy) < self.LEAST:
             return reach
         last = self.rows[-1] if self.rows else None
-        near = last is not None and t - last[0] < self.GAP_S
+        near = last is not None and 0 <= t - last[0] < self.GAP_S
+        self.misses += 1
         if near:
             cand = last[1] + np.radians(np.arange(-2.0, 2.01, 0.25))
         else:
@@ -632,6 +673,7 @@ class CarWalls:
         if last is not None:
             th += round((last[1] - th) / (math.pi / 2)) * (math.pi / 2)   # the quarter turn nearest where they were
         self.rows.append((t, th))
+        self.misses = 0
         return reach
 
     def turned(self, t0, t1):
@@ -643,7 +685,9 @@ class CarWalls:
         median of each: one scan is good to 0.5°, and the Mid-360's pattern
         makes every other one read alike). Not a rate fitted through all of
         it: it is not one rate. See the class."""
-        rows = [r for r in self.rows if t0 <= r[0] <= t1]
+        # The scan callback is the only writer. Take a snapshot before
+        # iterating: IMU/odometry no longer wait for the wall search.
+        rows = [r for r in self.rows.copy() if t0 <= r[0] <= t1]
         if len(rows) < self.MIN_N or rows[-1][0] - rows[0][0] < self.MIN_S:
             return None
         first = float(np.median([th for t, th in rows if t <= rows[0][0] + self.END_S]))
@@ -713,30 +757,6 @@ def shift_frame(T, yaw, pivot, d, slope=(0.0, 0.0)):
         t = [a + r for a, r in zip(about, move_point((tilt, (0.0, 0.0, 0.0)), *[v - a for v, a in zip(t, about)]))]
         q, t = q_mul(tilt, q), tuple(t)
     return (q, t)
-
-
-class Shake:
-    """How hard the device is being shaken: the spread of the accelerometer's
-    length over the last half second, m/s². Carried at a walk 1.5–3,
-    standing under 0.5."""
-
-    N = 100   # samples, at 200 Hz
-
-    def __init__(self):
-        self.a = collections.deque()
-        self.sum = self.sq = 0.0
-        self.now = 0.0
-
-    def add(self, a):
-        self.a.append(a)
-        self.sum += a
-        self.sq += a * a
-        if len(self.a) > self.N:
-            old = self.a.popleft()
-            self.sum -= old
-            self.sq -= old * old
-        n = len(self.a)
-        self.now = math.sqrt(max(0.0, self.sq / n - (self.sum / n) ** 2))
 
 
 class Plumb:
@@ -915,16 +935,6 @@ class Climb:
         return self.z - self.pose_z if self.z is not None and self.pose_z is not None else 0.0
 
 
-def cloud_xyz(msg):
-    """x, y, z of a PointCloud2 as an (n, 3) float32 array."""
-    off = {f.name: f.offset for f in msg.fields}
-    f4 = ">f4" if msg.is_bigendian else "<f4"
-    dtype = np.dtype({"names": ["x", "y", "z"], "formats": [f4] * 3,
-                      "offsets": [off["x"], off["y"], off["z"]], "itemsize": msg.point_step})
-    pts = np.frombuffer(msg.data, dtype=dtype, count=msg.width * msg.height)
-    return np.stack([pts["x"], pts["y"], pts["z"]], axis=1).astype(np.float32)
-
-
 def wall_cells(xyz, z):
     """Grid cells (packed) with a point in the band around a sensor at height z:
     walls and furniture, not the floor or the ceiling."""
@@ -945,6 +955,37 @@ def top_cells(xyz, z):
         return key, h
     first = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
     return key[first], np.maximum.reduceat(h, first)
+
+
+class WallHistory:
+    """Separate repeated map-frame wall observations from transient cells.
+
+    Keep only a short history of ordinary individual scans. A dense scan
+    gets one vote per cell, not one per point. No interpolation across
+    floors, LIO instances, frame adjustments or missing scans.
+    """
+
+    def __init__(self):
+        self.owner = None
+        self.scans = collections.deque(maxlen=7)
+
+    def stable(self, owner, stamp, cells):
+        if self.scans and owner == self.owner and self.scans[-1][0] == stamp:
+            return set()
+        if owner != self.owner or (self.scans and not 0 < stamp-self.scans[-1][0] < 0.6):
+            self.scans.clear()
+        self.owner = owner
+        twice, stable = set(), set()
+        for t, old in reversed(self.scans):
+            if stamp-t > 1.5:
+                break
+            same = cells.intersection(old)
+            if stamp-t >= 0.35:
+                # Current plus a more recent match plus this older one.
+                stable.update(twice.intersection(same))
+            twice.update(same)
+        self.scans.append((stamp, cells))
+        return stable
 
 
 class Floor:
@@ -968,7 +1009,7 @@ class Floor:
         self.cells = set()     # where its walls are
         self.top = {}          # cell → ceiling height
 
-    def add(self, xyz, z, inst=None, at=None):
+    def add(self, xyz, z, inst=None, at=None, cells=None):
         """A scan (map frame) taken on this floor with the device at height z,
         at (x, y) where that is known.
 
@@ -987,7 +1028,7 @@ class Floor:
             self.level += (z - self.level) / self.paces
             if at is not None:
                 self.at = (at[0], at[1])
-        self.cells.update(wall_cells(xyz, z).tolist())
+        self.cells.update(wall_cells(xyz, z).tolist() if cells is None else cells)
         top = self.top
         for k, h in zip(*map(np.ndarray.tolist, top_cells(xyz, z))):
             if h > top.get(k, -1e9):
@@ -1021,7 +1062,54 @@ class Floor:
         return (float(mid), 0.0, 0.0) if hi - lo < TOP_SPREAD_M else None
 
 
-def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M, step_deg=0.5, wide_deg=0.0):
+class LoopCheck:
+    """Check whether another part of the SAME floor fits just as well.
+
+    Use the existing FFTs. Look farther for rivals than the distance the
+    map is allowed to move; a rival can veto a fit, never become the fit.
+    The preference for smaller motion is a prior, not identifying evidence.
+    """
+    REACH = 5.0
+    SEPARATION = 0.8
+    TURN = 6.0
+    MARGIN = 0.05
+    MIN_CELLS = 80
+
+    def __init__(self):
+        m = int(round(self.REACH/CELL))
+        self.shifts = np.arange(-m, m+1)*CELL
+        # Negative FFT indices are the negative displacements.
+        self.idx = np.ix_(np.arange(-m, m+1), np.arange(-m, m+1))
+        self.peaks = np.zeros((2*m+1, 2*m+1))
+        self.turns = []
+        self.status = "no_fit"
+        self.score = self.rival = 0.
+        self.cells = 0
+
+    def observe(self, corr, deg, count):
+        support = corr[self.idx] / count
+        np.maximum(self.peaks, support, out=self.peaks)
+        self.turns.append((deg, float(support.max())))
+
+    def finish(self, best, m, limit):
+        _, deg, i, j, grid, self.score = best
+        dx, dy = (i-m)*CELL, (j-m)*CELL
+        self.cells = int(grid.sum())
+        far = (self.shifts[:, None]-dx)**2 + (self.shifts[None, :]-dy)**2
+        other = self.peaks[far >= self.SEPARATION**2 - 1e-9].max()
+        self.rival = max(float(other), max((v for d, v in self.turns if abs(d-deg) >= self.TURN), default=0.))
+        if self.cells < self.MIN_CELLS:
+            self.status = "sparse"
+        elif max(abs(i-m), abs(j-m)) == m or abs(deg) >= limit-0.01:
+            self.status = "boundary"
+        elif self.score-self.rival < self.MARGIN:
+            self.status = "ambiguous"
+        else:
+            self.status = "unique"
+
+
+def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M, step_deg=0.5, wide_deg=0.0,
+               check=None):
     """Where new wall points xy (n, 2) fit remembered wall cells: (yaw rad about
     pivot, dx, dy, share of the new cells that land on or beside old ones).
 
@@ -1064,14 +1152,16 @@ def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M,
             if total < 1:
                 continue
             corr = np.fft.irfft2(fa * np.conj(np.fft.rfft2(b)), s=(n, n))
+            if check is not None:
+                check.observe(corr, deg, total)
             want = corr[np.ix_(idx, idx)] / total - cost - 0.002 * abs(deg)
             i, j = np.unravel_index(want.argmax(), want.shape)
             if best is None or want[i, j] > best[0]:
-                best = (want[i, j], deg, i, j, b)
+                best = (want[i, j], deg, i, j, b, float(corr[i-m, j-m] / total))
         return best
 
     def fit(best):
-        _, _, i, j, b = best
+        _, _, i, j, b, _ = best
         return float((near * np.roll(b, (i - m, j - m), axis=(0, 1))).sum() / b.sum())
 
     best = look(np.arange(-turn_deg, turn_deg + 0.01, step_deg), None)
@@ -1080,6 +1170,8 @@ def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M,
         best = look(np.r_[-more[::-1], more], best)
     if best is None:
         return 0.0, 0.0, 0.0, 0.0
+    if check is not None:
+        check.finish(best, m, max(turn_deg, wide_deg))
     return math.radians(best[1]), shifts[best[2]], shifts[best[3]], fit(best)
 
 
@@ -1106,6 +1198,24 @@ def may_fit(cells, xy, pivot, reach_m):
     new = np.unique(np.floor(np.asarray(xy, np.float64) / CELL).astype(np.int64) - lo, axis=0)
     new = new[(new >= 0).all(axis=1) & (new < n).all(axis=1)]
     return float(near[new[:, 0], new[:, 1]].mean()) if len(new) else 0.0
+
+
+def ambiguous_floor(floors, chosen, walls, here, found):
+    """Veto a loop between near-identical storeys when height cannot choose.
+
+    Try the *same* horizontal transform on neighbouring floors. No second
+    FFT search while the sensor callbacks are waiting. This can reject a
+    match, never select a different level or move the pose by itself.
+    """
+    rivals = [f for f in floors if abs(f.level-chosen.level) >= 2.0 and
+              abs(abs(f.level-here[2])-abs(chosen.level-here[2])) <= 0.5]
+    if not rivals:
+        return False
+    yaw, dx, dy, fit = found
+    c, s = math.cos(yaw), math.sin(yaw)
+    pivot = np.asarray(here[:2])
+    moved = (walls-pivot) @ np.array([[c, s], [-s, c]]) + pivot + (dx, dy)
+    return any(may_fit(f.cells, moved, pivot, CELL) >= max(FLOOR_FIT, fit-0.06) for f in rivals)
 
 
 def at_lidar_height(xyz, z):
@@ -1174,15 +1284,13 @@ def xyz_cloud(header, xyz):
 def move_cloud(msg, T):
     """Rewrite x/y/z of a PointCloud2 in place."""
     q, t = T
-    off = {f.name: f.offset for f in msg.fields}
-    f4 = ">f4" if msg.is_bigendian else "<f4"
-    dtype = np.dtype({"names": ["x", "y", "z"], "formats": [f4] * 3,
-                      "offsets": [off["x"], off["y"], off["z"]], "itemsize": msg.point_step})
     # A view on a writable copy: the bytes between x/y/z are the other fields.
     data = bytearray(msg.data)
-    pts = np.frombuffer(data, dtype=dtype, count=msg.width * msg.height)
-    xyz = np.stack([pts["x"], pts["y"], pts["z"]], axis=1) @ np.asarray(q_matrix(q), np.float32).T
-    pts["x"], pts["y"], pts["z"] = (xyz + np.asarray(t, np.float32)).T
+    pts = records(msg, "xyz", data)
+    xyz = columns(pts) @ np.asarray(q_matrix(q), np.float32).T
+    xyz += np.asarray(t, np.float32)
+    for i, name in enumerate("xyz"):
+        pts[name] = xyz[:, i].reshape(pts.shape)
     msg.data = bytes(data)
 
 
@@ -1191,12 +1299,12 @@ def scan_reach(msg, x, y):
     the 80th percentile of the horizontal range, m. None for an empty scan."""
     if not msg.width * msg.height:
         return None
-    off = {f.name: f.offset for f in msg.fields}
-    f4 = ">f4" if msg.is_bigendian else "<f4"
-    dtype = np.dtype({"names": ["x", "y"], "formats": [f4] * 2,
-                      "offsets": [off["x"], off["y"]], "itemsize": msg.point_step})
-    pts = np.frombuffer(msg.data, dtype=dtype, count=msg.width * msg.height)
-    return float(np.percentile(np.hypot(pts["x"] - np.float32(x), pts["y"] - np.float32(y)), 80))
+    pts = records(msg, "xy")
+    distance = np.hypot(pts["x"] - np.float32(x), pts["y"] - np.float32(y))
+    finite = np.isfinite(distance)
+    if not finite.all():
+        distance = distance[finite]
+    return float(np.percentile(distance, 80, overwrite_input=True)) if distance.size else None
 
 
 class RideLog:
@@ -1271,8 +1379,13 @@ class MapFrame:
         self.late_step = 0.0   # m a pose the published height may move, catching up with a ride seen late
         self.bridge = None     # held pose while Point-LIO restarts
         self.sight = Sight()   # whether the lidar sees anything (on_scan)
+        self.fusion = Fusion()
+        self.wall_history = WallHistory()
+        self.scan_mono = None
+        self.imu_clock = ImuClock()
         self.paces = Paces()   # the wearer's steps (on_imu)
         self.walk_axis = WalkingAxis()
+        self.gait_profile = GaitProfile()
         self.pace = Pace(STRIDE_FIRST_M)   # and what they say of his speed, for Point-LIO in a tunnel
         self.stride = Stride()   # how long they are, learned where the lidar holds the pose
         self.stride.m = STRIDE_FIRST_M
@@ -1316,7 +1429,6 @@ class MapFrame:
         self.trail = collections.deque(maxlen=int(TRAIL_S * 10))   # and what was made of them (self.last)
         self.fast_t = None     # stamp since which Point-LIO's pose has been faster than SLOW_RUN (_ran_away)
         self.shake = Shake()
-        self.imu_mono = 0.0
         self.joins = 0         # restarts carried over that were not for a lift
         self.last = None       # last pose from Point-LIO, in the map frame
         self.z_out = None      # last height published
@@ -1351,17 +1463,60 @@ class MapFrame:
 
     # ── IMU: ride detection ──────────────────────────────────────────
 
+    def _imu_break(self, t, event):
+        """Keep the map and learned stride, not motion across missing samples."""
+        previous = self.fusion
+        self.fusion = Fusion()
+        if event == "gap":
+            # An IMU stall says nothing about whether the view cleared.
+            self.fusion.view, self.fusion.view_state = previous.view, previous.view_state
+        self.gait_profile = GaitProfile()
+        self.stride.w = None
+        self.stride.matches.clear()
+        self.pace, self.shake = Pace(self.stride.m), Shake()
+        self.paces.fast = None
+        self.motion, self.in_place = Motion(), None
+        self.way = self.way_hint = self.tunnel_t = None
+        self.walk_axis = WalkingAxis()
+        self.climb.forget()
+        self.car = CarWalls()
+        self.up, self.raw_off = None, None
+        self.gyro.forget()
+        self.gyro.lost_t = t
+        if self.smoke and self.smoke.get("pdr") and not self.smoke["pdr"].stop:
+            self.smoke["pdr"].stop = "imu"
+        if event == "reset":
+            # A new sensor epoch. Absolute times in the old epoch must
+            # neither inhibit new steps nor keep a lift in progress.
+            self.paces.last = -1e9
+            self.gyro.hist.clear()
+            self.return_height = ReturnHeight()
+            self.det.reset()
+            if self.ride_z0 is not None:
+                self._ride_ended(0.0)
+        if self.log:
+            self.log.row("imu_break", t, event)
+
     def on_imu(self, msg):
         a, w = msg.linear_acceleration, msg.angular_velocity
         t = msg.header.stamp.to_sec()
+        if not all(map(math.isfinite, (a.x, a.y, a.z, w.x, w.y, w.z))):
+            return
         with self.lock:
+            event = self.imu_clock.accept(t, time.monotonic())
+            if not event:
+                return
             if self.imu_scale is None:
                 # Livox reports g, most other drivers m/s².
+                if event != "ok":
+                    self._norms.clear()
                 self._norms.append(math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
                 if len(self._norms) < 100:
                     return
                 self.imu_scale = G if sum(self._norms) / len(self._norms) < 3.0 else 1.0
-            self.imu_t, self.imu_mono = t, time.monotonic()
+            if event != "ok":
+                self._imu_break(t, event)
+            self.imu_t = t
             self.gyro.add(t, w.x, w.y, w.z)
             k = self.imu_scale
             self.shake.add(k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
@@ -1371,7 +1526,7 @@ class MapFrame:
                 pdr = self.smoke["pdr"]
                 pdr.add(t, (a.x*k, a.y*k, a.z*k), (w.x, w.y, w.z), self.paces.m - walked)
             if self.paces.n != steps:
-                self.pace.step(t, self.shake.now if self.log and self._in_tunnel(t) else 0.0)
+                self.pace.step(t, self.shake.now)
             self.pace_due -= 1
             if self.pace_due <= 0 and self.pub_pace:
                 # Ten times a second, in a tunnel or not: Point-LIO lays nothing it has not just been told, and
@@ -1379,7 +1534,7 @@ class MapFrame:
                 self.pace_due = PACE_EVERY
                 said = TwistStamped()
                 said.header.stamp = msg.header.stamp
-                said.twist.linear.x, said.twist.linear.y, said.twist.linear.z = self._pace_at(t)
+                said.twist.linear.x, said.twist.linear.y, said.twist.linear.z = self._pace_measurement(t)
                 said.twist.angular.x = 1.0 if self._in_tunnel(t) else 0.0
                 hint = self.way_hint
                 if hint and not t < hint[0]:
@@ -1442,6 +1597,26 @@ class MapFrame:
             return 0.0, Pace.STILL_SIGMA[0], Pace.MOST
         return self.pace.say(t, self.shake.now)
 
+    def _pace_measurement(self, t):
+        """Only the live filter measurement, never the restart extrapolation
+        or stride learning. In watch mode the original tuple leaves unchanged."""
+        base = self._pace_at(t)
+        if (ADAPTIVE_PACE not in ("watch", "true") or not self._in_tunnel(t)
+                or self.smoke or self.sight.blind or self.bridge or self.ride_z0 is not None):
+            return base
+        speed, sigma, most = base
+        gait = self.pace.gait(t, self.shake.now, speed)
+        if speed == 0 and self.in_place is not None and 0 <= t-self.in_place < 1.0:
+            gait = "in_place" if self.pace.period(t) else "wall_stop"
+        e = self._evidence(time.monotonic(), "clear")
+        update = self.fusion.walk.measure(t, speed, sigma, gait, e)
+        if self.log:
+            self.log.row("f2", t, gait, ADAPTIVE_PACE, speed, sigma,
+                         update.speed, update.sigma, update.reason)
+        if ADAPTIVE_PACE == "true":
+            return update.speed, update.sigma, most
+        return base
+
     def _tunnel_height(self, stamp, raw):
         """Translate poses and clouds together. Never feed the correction
         to the speed filter or associate raw coordinates across restarts."""
@@ -1450,8 +1625,17 @@ class MapFrame:
         if self.smoke or self.ride_z0 is not None or self.leaving or self.refit or self.fresh:
             return
         q, (x, y, z) = self.T
-        height = move_point(self.T, *raw)[2]
+        px, py, height = move_point(self.T, *raw)
         change = self.return_height.add(stamp, raw, q_matrix(q)[2], height)
+        if self.log and self.return_height.keyframe:
+            # Only sparse observations. The global solve runs off-board,
+            # never in the sensor callback. Age avoids absolute clock loss.
+            ref, dz = self.return_height.link or (stamp, 0.0)
+            self.log.row("g1", stamp, self.frame, self.inst, int(len(self.return_height.track) == 1),
+                         px, py, height + change, "%.4f" % (stamp-ref), dz)
+            check = self.return_height.check
+            if check.observation is not None:
+                self.log.row("g2", stamp, self.frame, self.inst, *check.observation, int(check.conflict))
         if change:
             self.T = (q, (x, y, z + change))
             if self.log:
@@ -1466,6 +1650,7 @@ class MapFrame:
         t = msg.header.stamp.to_sec()
         with self.lock:
             self.way = (t, a.y) if a.y > NO_HINT / 2 else None
+            self.fusion.feedback(t, a.x, self.way is not None, math.hypot(v.x, v.y))
             if self.log:
                 self.log.row("h", t, a.x, v.x, v.y, v.z, a.y, a.z)
 
@@ -1500,8 +1685,9 @@ class MapFrame:
         if not TUNNEL_HOLD or self.scans % TUNNEL_EVERY:
             return
         with self.lock:
-            q = self.raw_q if self.bridge is None and self.smoke is None else None
-            inst = self.inst
+            q = (self.raw_q if self.bridge is None and self.smoke is None and self.fusion.view_state == "clear"
+                 else None)
+            fusion = self.fusion
             # Match at mid-scan; use only rotation, not the position
             # estimated using the very steps we are checking.
             match = (q is not None and self.tunnel.inside and self.ride_z0 is None
@@ -1510,29 +1696,37 @@ class MapFrame:
                 turn = q_mul(self.raw_off[1], self.gyro.at(stamp + 0.05))
                 motion = self.motion
                 record = self.log is not None
-        ratio, axis = None, 0.0
+        ratio, axis, up_cells = None, 0.0, 0
         still, speed, trial = False, None, None
         if q is not None:
             normals = scan_faces(xyz, q_matrix(q))
             ratio, axis = held(normals)
+            up_cells = np.count_nonzero(np.abs(normals[:, 2]) > 0.85)
             if match and ratio is not None and ratio < Tunnel.OUT:
                 rot = np.asarray(q_matrix(turn))
                 turned = normals @ np.asarray(q_matrix(q)) @ rot.T
                 still, speed = motion.add(stamp, xyz @ rot.T, reflectivity, turned, record=record)
                 trial = motion.trial_still
         with self.lock:
-            if inst != self.inst:
+            if fusion is not self.fusion:
                 return
             was = self.tunnel.inside
+            self.fusion.surfaces(stamp, ratio, up_cells, speed)
             if q is not None:
                 self.tunnel.add(ratio)
-            self.tunnel_t = stamp
+            if self.fusion.view_state == "clear":
+                self.tunnel_t = stamp
+            weak = (match and self.tunnel.inside and ratio is not None and ratio < Tunnel.OUT
+                    and not (self.bridge or self.smoke or self.sight.blind or self.ride_z0 is not None
+                             or self.leaving or self.refit or self.fresh))
+            self.fusion.walk.observe(stamp, weak, speed)
             if not match or not self.tunnel.inside or self.bridge or self.smoke or self.ride_z0 is not None:
                 self.motion = Motion()
                 self.in_place = None
             else:
                 self.in_place = stamp if still else None
-                if not still and self.imu_t is not None and abs(self.imu_t - stamp) < 0.5:
+                if (not still and self.imu_t is not None and abs(self.imu_t - stamp) < 0.5
+                        and (GAIT_GUARD != "true" or not self.pace.possible_run(self.imu_t))):
                     self.stride.match(stamp, speed, self.pace.period(self.imu_t))
                 if self.log:
                     self.log.row("m", stamp, -1 if speed is None else speed, int(still))
@@ -1562,9 +1756,22 @@ class MapFrame:
             stamp, xyz, reflectivity = livox_xyz(msg._buff, reflectivity=True)
         except (struct.error, ValueError):
             return
-        far = far_points(xyz)
+        far, distant = range_counts(xyz)
+        with self.lock:
+            if self.sight.t == stamp:
+                return
+            if TRANSIENT_GUARD == "true" or (TRANSIENT_GUARD == "watch" and self.log):
+                state = self.fusion.visibility(stamp, far, distant, TRANSIENT_GUARD == "true")
+                if state != "clear" and self.wall_history.scans:
+                    self.wall_history = WallHistory()
+                if self.fusion.view_state != "clear" and self.in_place is not None:
+                    self.in_place = None
+                if self.log:
+                    self.log.row("v1", stamp, far, distant, state, TRANSIENT_GUARD)
         self._look_for_tunnel(stamp, xyz, reflectivity)
         with self.lock:
+            if self.sight.t is None or stamp != self.sight.t:
+                self.scan_mono = time.monotonic()
             if self.sight.add(stamp, far):
                 self._sight_changed(time.monotonic())
             # Where there may be a car about: in a ride or just out of one, or by Point-LIO's last scan.
@@ -1572,7 +1779,15 @@ class MapFrame:
                                         or (self.reach is not None and self.reach <= self.out_m + 1.0)):
                 return
             # The scan is a tenth of a second long; the gyro as it was half way through.
-            self.car.add_scan(stamp + 0.05, xyz, self.gyro.at(stamp + 0.05))
+            car = self.car
+            if car.up is None:
+                return
+            gravity, gyro = tuple(car.up), self.gyro.at(stamp + 0.05)
+            idle = (not self.bridge and self.ride_z0 is None and not self.leaving
+                    and self.shake.now < 0.5 and self.raw_speed < 0.15)
+        # Only this scan stream updates the wall history. A reset swaps
+        # the car object, so a late result cannot enter the new epoch.
+        car.add_scan(stamp + 0.05, xyz, gyro, gravity, idle)
 
     def _watched(self, kind, val):
         """ELEVATOR_GUARD=watch: say what would have happened."""
@@ -1719,6 +1934,12 @@ class MapFrame:
             self._restart_for(self.bridge, now)
         return self.bridge
 
+    def _imu_continuous(self, b):
+        # Sensor time detects missing samples; monotonic time also catches
+        # stopped clocks, buffered packets and a restart at an earlier epoch.
+        return (self.imu_clock.continuous(time.monotonic(), b["mono"])
+                and (self.gyro.lost_t is None or self.gyro.lost_t <= b["stamp"].to_sec()))
+
     def _held_up(self, b):
         """How the held pose stands to the vertical, by the accelerometer for
         as long as it has been held: (the turn that sets it upright, degrees
@@ -1744,7 +1965,7 @@ class MapFrame:
         t0, t1, x, y, z, n = b["up"]
         if t1 - t0 < HELD_UP_S or n < 50 * (t1 - t0) or z < 0.5 * G * n:
             return None
-        if (self.gyro.lost_t or 0.0) > b["stamp"].to_sec():
+        if not self._imu_continuous(b):
             return None
         flat = math.hypot(x, y)
         off = math.atan2(flat, z)
@@ -1757,8 +1978,9 @@ class MapFrame:
         if b["ride"] or b["v"] is None or now - b["mono"] > WALK_ON_S:
             return
         dt, b["walked_to"] = now - b["walked_to"], now
-        if now - self.imu_mono > 0.3 or (self.gyro.lost_t or 0.0) > b["stamp"].to_sec():
+        if not self._imu_continuous(b):
             b["v"] = None   # the IMU is away as well: nothing says which way, or whether
+            b.pop("going", None)
             return
         # How the device has turned about the vertical since, and whether it is still carried at a walk.
         x, y, z, w = q_mul(q_mul(b["q"], self.gyro.q), q_inv(b["q0"]))
@@ -1776,7 +1998,7 @@ class MapFrame:
         than that the height has stayed."""
         if b["ride"] or not b["climb"] or now - b["mono"] > WALK_ON_S:
             return
-        if now - self.imu_mono > 0.3 or (self.gyro.lost_t or 0.0) > b["stamp"].to_sec() or self.climb.z is None:
+        if not self._imu_continuous(b) or self.climb.z is None:
             b["climb"] = False   # the IMU is away as well: the height stays where it has got to
             return
         dz = self.climb.since_pose()
@@ -1957,8 +2179,7 @@ class MapFrame:
             if SMOKE_PDR and not b and self.imu_t is not None and self.gyro.windows >= 3:
                 fit = self.walk_axis.fit(self.imu_t)
                 stamp = held["stamp"].to_sec()
-                if (fit and 0 <= self.imu_t - stamp < 2.0 and
-                        (self.gyro.lost_t is None or self.gyro.lost_t < stamp)):
+                if fit and 0 <= self.imu_t - stamp < 2.0 and self._imu_continuous(held):
                     origin = (held["x"], held["y"], held["z"])
                     sm["pdr"] = SmokePDR(self.imu_t, q_mul(q, self.gyro.q), self.gyro.bias, fit, origin)
                     if self.log:
@@ -2231,6 +2452,25 @@ class MapFrame:
         xyz = thin(np.concatenate(sm["clouds"]))
         return xyz @ np.asarray(q_matrix(self.T[0]), np.float32).T + np.asarray(self.T[1], np.float32)
 
+    def _evidence(self, now, state):
+        """Read only. A held or extrapolated output is never a fresh LIO observation."""
+        if self.lost or (self.bridge and self.bridge.get("silent")):
+            phase = "lost"
+        elif self.ride_z0 is not None:
+            phase = "lift"
+        elif self.bridge:
+            phase = "bridge"
+        elif self.leaving or self.fresh or self.refit:
+            phase = "align"
+        else:
+            phase = "normal"
+        t = self.imu_t
+        scan = age_ms(now, self.scan_mono, t - self.sight.t) if t is not None and self.sight.t is not None else -1
+        pose = age_ms(now, self.last["mono"], t - self.last["stamp"].to_sec()) if self.last and t is not None else -1
+        imu = self.imu_clock.age(now) if t is not None else -1
+        return self.fusion.sample(state, phase, imu, scan, pose, self.sight.far,
+                                  t, t is not None and self._in_tunnel(t))
+
     def _sight_said(self, now):
         """What /pointlio/sight is to say, as a message, or None: said once a
         second, and at once when the state changes.
@@ -2246,10 +2486,28 @@ class MapFrame:
         """
         sm = self.smoke
         state = "clear" if not (sm or self.sight.blind) else "blind" if not sm or sm["phase"] == "blind" else "finding"
-        if state == self.sight_said[1] and now - self.sight_said[0] < 1.0:
+        # tick's timestamp may predate callbacks that ran while fsync waited.
+        evidence = self._evidence(time.monotonic(), state) if ACT else None
+        # Display-only: don't feed a height warning into pace or training.
+        rh = self.return_height
+        if (evidence and evidence.tunnel and rh.check.conflict and rh.last is not None
+                and -0.2 <= self.imu_t-rh.last < 1.2):
+            evidence = evidence._replace(conflict=evidence.conflict | HEIGHT_CONFLICT)
+        quality = decide(evidence) if evidence else None
+        pdr = sm.get("pdr") if sm and state == "blind" and SMOKE_PDR else None
+        if pdr and not pdr.stop and not self._imu_continuous(sm):
+            pdr.stop = "imu"
+        # A stopped training trace must disappear on this tick, even if
+        # the main quality was already 'lost' throughout the smoke.
+        key = (self.frame, state, quality, pdr.stop if pdr else None)
+        if key == self.sight_said[1] and now - self.sight_said[0] < 1.0:
             return None
-        self.sight_said = (now, state)
+        self.sight_said = (now, key)
         said = {"state": state, "frame": self.frame, "t": round(time.time(), 2), "far": self.sight.far}
+        if quality:
+            said["quality"] = quality._asdict()
+            if self.log and self.imu_t is not None:
+                self.log.row("q1", self.imu_t, *evidence, *quality)
         if sm:
             left = sm["left"] or {"seconds": now - sm["began"], "steps": self.paces.n - sm["n0"],
                                   "walked": self.paces.m - sm["m0"]}
@@ -2258,10 +2516,7 @@ class MapFrame:
             if sm["left"]:
                 said["out"] = round(now - sm["left"]["mono"], 1)
             elif SMOKE_PDR:
-                pdr = sm.get("pdr")
                 if pdr:
-                    if now - self.imu_mono > 0.3:
-                        pdr.stop = "imu"
                     said["pdr"] = pdr.report(left["seconds"])
                     if self.log:
                         self._log_vertical(sm, pdr)
@@ -2552,6 +2807,30 @@ class MapFrame:
 
     # ── Point-LIO odometry ───────────────────────────────────────────
 
+    def _learn_stride(self, stamp, p, q, fast, discontinuity):
+        """Only learn from motion seen by the lidar, never from the pace
+        constraint itself. Watch mode keeps the existing calibration intact."""
+        held = (self.tunnel_t is not None and abs(stamp-self.tunnel_t) < 2.0 and not self.tunnel.inside
+                and self.tunnel.sure and self.tunnel.median > STRIDE_HELD and not fast
+                and self.bridge is None and self.smoke is None and self.ride_z0 is None
+                and self.fusion.view_state == "clear")
+        if GAIT_GUARD != "true":
+            self.stride.add(stamp, p.x, p.y, self.paces.n, held)
+            if GAIT_GUARD != "watch" or not self.log:
+                return
+        if discontinuity:
+            self.gait_profile = GaitProfile()
+        good = (held and not discontinuity and not self.sight.blind
+                and decide(self._evidence(time.monotonic(), "clear")).level == "tracking")
+        obs = (stamp, (p.x, p.y, p.z), q_matrix(q), self.paces.n, self.shake.now,
+               self.imu_t is not None and self.pace.possible_run(self.imu_t), good)
+        if GAIT_GUARD == "true":
+            result = self.gait_profile.train(self.stride, *obs)
+        else:
+            result = self.gait_profile.observe(*obs)
+        if self.log and result:
+            self.log.row("gait1", stamp, self.frame, self.inst, GAIT_GUARD, *result, self.stride.m)
+
     def on_odom(self, msg):
         now = time.monotonic()
         seq = int(msg.header.seq)
@@ -2571,6 +2850,10 @@ class MapFrame:
                     self.raw_seq = seq   # of a new instance it is left, so that its next pose is still seen as its first
                 self._refuse(now, why)
                 return
+            if self.raw_trail and stamp <= self.raw_trail[-1][0]:
+                # A duplicate or mildly out-of-order pose cannot refresh
+                # the watchdog, rewind the filter or count as new motion.
+                return
             quiet = now - self.raw_mono
             # By its own stamps: late here may be this node having been busy (a fit takes a second).
             skipped = bool(self.raw_trail) and stamp - self.raw_trail[-1][0] > STALL_MAX_S
@@ -2579,10 +2862,7 @@ class MapFrame:
             self.raw_xy = (p.x, p.y)
             self.raw_q = q
             # A stride is learned of a pose the lidar holds all round, and of Point-LIO's own: not of one it was told.
-            self.stride.add(stamp, p.x, p.y, self.paces.n,
-                            self.tunnel_t is not None and abs(stamp - self.tunnel_t) < 2.0 and not self.tunnel.inside
-                            and self.tunnel.sure and self.tunnel.median > STRIDE_HELD and not fast
-                            and self.bridge is None and self.smoke is None and self.ride_z0 is None)
+            self._learn_stride(stamp, p, q, fast, restarted or skipped)
             self.pace.stride = self.stride.m
             if abs(self.stride.m - self.stride_said) >= STRIDE_SAID_M:
                 rospy.loginfo("[map-frame] the wearer's step: %.2f m by the lidar (taken for %.2f m until now)",
@@ -2642,7 +2922,7 @@ class MapFrame:
                 if ahead:
                     hold_q = q_mul((0.0, 0.0, math.sin(-ahead / 2), math.cos(-ahead / 2)), hold_q)
                 # The lidar's cable: the IMU is in the lidar, so the gyro was away too.
-                blind = not b["ride"] and (self.gyro.lost_t or 0.0) > b["stamp"].to_sec()
+                blind = not b["ride"] and not self._imu_continuous(b)
                 # Out of smoke the heading is the gyro's as well, for what minutes of it are worth; which way
                 # is up is the new instance's own.
                 self.T = (tie_heading if blind or smoky else tie_frames)(held, hold_q, (p.x, p.y, p.z), q)
@@ -2651,7 +2931,7 @@ class MapFrame:
                 self.motion, self.in_place = Motion(), None
                 self.return_height = ReturnHeight()
                 going = b.get("tunnel") and (b.get("going") or b.get("v"))
-                if going and not b["ride"] and not smoky:
+                if going and not b["ride"] and not smoky and not blind:
                     # Started under a wearer walking down a tunnel, it has him standing, and nothing it sees
                     # says otherwise: it is told which way he was being walked on (tunnel_hold.hpp, Way).
                     gx, gy, _ = move_point((q_inv(self.T[0]), (0.0, 0.0, 0.0)), going[0], going[1], 0.0)
@@ -2662,6 +2942,7 @@ class MapFrame:
                                 # perhaps not (_ride_started): the floor is looked for as far as after a _hold.
                                 "shift": JOIN_SHIFT_M if b.get("glass") else FLOOR_SHIFT_M}
                 self.inst += 1
+                self.fusion = Fusion()
                 self.walls = []   # those were the old instance's
                 self.up = Plumb(stamp)
                 if smoky:
@@ -2725,6 +3006,7 @@ class MapFrame:
             if SMOKE and SMOKE_PDR:
                 self.walk_axis.see(stamp, x, y, z, q, self.paces,
                                    not (fast or restarted or b or self.smoke or self.leaving or self.ride_z0 is not None)
+                                   and self.fusion.view_state == "clear"
                                    and (self.sight.far or 0) >= Sight.HIGH and not self._in_tunnel(stamp))
             if self.ride_z0 is None:
                 if not (self.leaving and self.leaving["car"]):
@@ -3013,12 +3295,35 @@ class MapFrame:
             floor.tried = self.inst   # here and in _fit_again, and no more (_drawn_before)
         floor, found = self._which_floor(floors, xyz, here, shift_m)
         self.refit = {"floor": floor, "clouds": [], "pivot": here}
-        if self._lay_on(floor, xyz, here, None, shift_m, False, found=found) is None:
+        if found is None or self._lay_on(floor, xyz, here, None, shift_m, False, found=found) is None:
             self.refit["floors"] = floors   # which of them it is, is still to be seen (_fit_again)
+
+    def _floor_match(self, floor, walls, here, turns, shift_m, source, threshold=FLOOR_FIT):
+        """None means a plausible but unsafe loop. Do not skip straight
+        to a different storey: wait for more of the floor to come into view."""
+        turn_deg, wide_deg, step_deg = turns
+        record = getattr(self, "log", None) and self.imu_t is not None
+        check = LoopCheck() if LOOP_GUARD == "true" or (LOOP_GUARD == "watch" and record) else None
+        found = find_floor(floor.cells, walls, here[:2], turn_deg, shift_m, step_deg, wide_deg, check=check)
+        self.raw_mono = time.monotonic()  # callbacks waited while fitting
+        if check is None:
+            return found
+        yaw, dx, dy, fit = found
+        status = check.status if fit >= threshold else "no_fit"
+        if record:
+            self.log.row("loop1", self.imu_t, self.frame, self.inst, source, LOOP_GUARD,
+                         status, floor.level, *here, math.degrees(yaw), dx, dy, fit,
+                         check.cells, check.score, check.rival)
+        if LOOP_GUARD == "true" and status not in ("unique", "no_fit"):
+            rospy.logwarn("[map-frame] %s loop deferred: %s, support %.2f vs %.2f",
+                          source, status, check.score, check.rival)
+            return None
+        return found
 
     def _which_floor(self, floors, xyz, here, shift_m):
         """Of floors, nearest in height first, the first whose walls are the
         ones seen: (it, where find_floor has them). Failing one, the first.
+        A vetoed placement returns (floor, None), not an unseen floor.
 
         The height a ride ends at is where it began, and that is Point-LIO's:
         156 m walked out of doors between two rides, it stood 1.8 m lower by
@@ -3030,7 +3335,8 @@ class MapFrame:
 
         They do not tell two storeys built alike apart. Those are a storey's
         height apart, and of two the nearer is tried first: right while the
-        height is less than half a storey out.
+        height is less than half a storey out. Near the midpoint, defer
+        if the same placement fits both.
         """
         walls = xyz[(xyz[:, 2] > here[2] + 0.2) & (xyz[:, 2] < here[2] + 1.5), :2].astype(np.float64)
         first = None
@@ -3038,9 +3344,13 @@ class MapFrame:
             reach = shift_m + math.radians(FLOOR_WIDE_DEG) * 0.5 * FLOOR_HALF_M
             if first is not None and may_fit(floor.cells, walls, here[:2], reach) < FLOOR_FIT:
                 continue
-            found = find_floor(floor.cells, walls, here[:2], FLOOR_TURN_DEG, shift_m, 0.5, FLOOR_WIDE_DEG)
-            self.raw_mono = time.monotonic()   # that Point-LIO was not heard meanwhile is this node's doing (tick)
+            found = self._floor_match(floor, walls, here, (FLOOR_TURN_DEG, FLOOR_WIDE_DEG, 0.5), shift_m, "lift")
+            if found is None:
+                return floor, None
             if found[3] >= FLOOR_FIT:
+                if ambiguous_floor(floors, floor, walls, here, found):
+                    rospy.logwarn("[map-frame] two storeys fit at similar heights — no lift loop yet")
+                    return floor, (0., 0., 0., 0.)
                 if first is not None:
                     rospy.logwarn("[map-frame] the walls here are those of a floor mapped %+.2f m from this height, "
                                   "not of the one nearest (%d%%)", floor.level - here[2], 100 * first[1][3])
@@ -3097,8 +3407,8 @@ class MapFrame:
         elif rf.get("floors"):
             # None of them the first time, by what was in view beside the lift: as wide again, by all seen since.
             floor, found = self._which_floor(rf["floors"], xyz, here, REFIT_SHIFT_M)
-            T = self._lay_on(floor, xyz, here, None, REFIT_SHIFT_M, True, found=found)
-            if T is None and ALONG_WALLS:
+            T = None if found is None else self._lay_on(floor, xyz, here, None, REFIT_SHIFT_M, True, found=found)
+            if found is not None and T is None and ALONG_WALLS:
                 # None of them, or not where it was drawn: turned as on a floor not drawn before.
                 T = self._along_walls(rf["pivot"], xyz, here)
         elif rf.get("walked"):
@@ -3264,8 +3574,10 @@ class MapFrame:
         for floor in near:
             if may_fit(floor.cells, walls, here[:2], reach) < FLOOR_FIT:
                 continue   # not where its walls are, whatever is done with them
-            found = find_floor(floor.cells, walls, here[:2], REFIT_TURN_DEG, REFIT_SHIFT_M, 0.25, REFIT_WIDE_DEG)
-            self.raw_mono = time.monotonic()   # that Point-LIO was not heard meanwhile is this node's doing (tick)
+            found = self._floor_match(floor, walls, here, (REFIT_TURN_DEG, REFIT_WIDE_DEG, 0.25),
+                                      REFIT_SHIFT_M, "stairs", WALKED_FIT)
+            if found is None:
+                return None
             yaw, dx, dy, fit = found
             # As far as was looked is no fit: the best may lie further, and what fits there is something else.
             most = REFIT_SHIFT_M - CELL / 2
@@ -3274,6 +3586,9 @@ class MapFrame:
                               "to go by (%d%%, %+.1f, %+.1f m off and %+.1f° round)", 100 * fit, dx, dy,
                               math.degrees(yaw))
                 continue
+            if ambiguous_floor(near, floor, walls, here, found):
+                rospy.logwarn("[map-frame] two storeys fit at similar heights — no stair loop yet")
+                return None
             return self._lay_on(floor, xyz, here, None, REFIT_SHIFT_M, True, level=False, found=found)
         return None
 
@@ -3313,10 +3628,10 @@ class MapFrame:
                           "as the steps have it")
             return None
         if found is None:
-            turn_deg, wide_deg, step_deg = turns
             walls = xyz[(xyz[:, 2] > here[2] + 0.2) & (xyz[:, 2] < here[2] + 1.5), :2].astype(np.float64)
-            found = find_floor(floor.cells, walls, here[:2], turn_deg, shift_m, step_deg, wide_deg)
-            self.raw_mono = time.monotonic()   # that Point-LIO was not heard meanwhile is this node's doing (tick)
+            found = self._floor_match(floor, walls, here, turns, shift_m, "refit" if level else "restart")
+            if found is None:
+                return None
         yaw, dx, dy, fit = found
         if fit < FLOOR_FIT:
             rospy.loginfo("[map-frame] this floor was mapped before, but what is seen now does not fit "
@@ -3349,6 +3664,9 @@ class MapFrame:
 
     def _new_map(self, why):
         self.gen += 1
+        self.fusion = Fusion()
+        self.wall_history = WallHistory()
+        self.car = CarWalls()
         self.T = IDENTITY
         self.ride_z0 = None
         self.late_step = 0.0
@@ -3374,6 +3692,7 @@ class MapFrame:
         self.last, self.z_out = None, None   # of the map that was
         self.trail.clear()
         self.walk_axis = WalkingAxis()
+        self.gait_profile = GaitProfile()
         self.z_hist.clear()
         self.det.reset()
         self.q_hist.clear()
@@ -3427,6 +3746,7 @@ class MapFrame:
                 self.fresh["clouds"] = self.fresh["clouds"][1 - JOIN_CLOUDS:] + [thin(cloud_xyz(msg))]
                 return
             T, msg.header.frame_id = self.T, self.frame
+            fusion = self.fusion
             z = self.last["z"] if self.last else None
             at = (self.last["x"], self.last["y"]) if self.last else None
             self.clouds += 1
@@ -3453,7 +3773,21 @@ class MapFrame:
         if remember:
             xyz = cloud_xyz(msg)
             with self.lock:
-                self._floor_at(z).add(xyz, z, self.inst, at)
+                if fusion is not self.fusion or fusion.view_state != "clear":
+                    return
+                if TRANSIENT_GUARD == "true" and T != self.T:
+                    return
+                floor = self._floor_at(z)
+                cells = None
+                if TRANSIENT_GUARD == "true" or (TRANSIENT_GUARD == "watch" and self.log):
+                    stamp = msg.header.stamp.to_sec()
+                    raw = set(wall_cells(xyz, z).tolist())
+                    stable = (self.wall_history.stable((floor, fusion, T), stamp, raw)
+                              if fusion.view.state == "clear" else set())
+                    cells = stable if TRANSIENT_GUARD == "true" else raw
+                    if self.log:
+                        self.log.row("w1", stamp, self.frame, self.inst, TRANSIENT_GUARD, len(raw), len(stable))
+                floor.add(xyz, z, self.inst, at, cells)
                 if ALONG_WALLS and (reach or 0.0) > self.out_m:
                     self._walls_seen(xyz, z)
 

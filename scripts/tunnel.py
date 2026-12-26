@@ -121,6 +121,51 @@ class Tunnel:
         return self.inside
 
 
+class HeightCheck:
+    """Report a local height inconsistency, never a translation or a floor.
+
+    Repeated passes can run in either direction. The projected separation
+    retains grade, step height and sideways slope. Neither raw Z nor the
+    assumption that a route is closed is a reference altitude.
+    """
+
+    def __init__(self):
+        self.votes = collections.deque(maxlen=3)
+        self.conflict = False
+        self.observation = None
+
+    def observe(self, t, xyz, up, height, ref, delta, confirmed):
+        # Same raw frame, >=30 s apart, already selected by ReturnHeight.
+        # Opposite sidewalks can be further apart, but only allow that
+        # with an already validated sequence of reverse matches.
+        radius, vertical = (6, 0.7) if confirmed else (3, 0.4)
+        dz = float(delta @ ref[4:7])
+        here = float(delta @ up)
+        if not (np.linalg.norm(delta) <= radius and abs(dz) <= vertical and abs(here) <= vertical
+                and up @ ref[4:7] >= math.cos(math.radians(2))):
+            return
+        error = float(height - ref[7] - (dz + here)/2)
+        self.observation = (float(t-ref[0]), dz, here, error)
+        votes = self.votes
+        if votes and (not 0 < t-votes[-1][0] <= 2.5 or abs(ref[0]-votes[-1][1]) > 5):
+            votes.clear()
+        # Copy only the few coordinates needed, not a view of all history.
+        votes.append((t, ref[0], tuple(xyz), tuple(ref[1:4]), error))
+        if len(votes) < 3:
+            return
+        a, b, c = votes
+        d, old = np.subtract(c[2], a[2]), np.subtract(c[3], a[3])
+        length, prior = np.linalg.norm(d), np.linalg.norm(old)
+        if ((c[1]-b[1])*(b[1]-a[1]) <= 0 or min(length, prior) < 2
+                or d @ old < 0.85*length*prior):
+            return   # stationary, repeated reference or crossing passages
+        errors = [v[4] for v in votes]
+        if min(errors) >= 0.6 or max(errors) <= -0.6:
+            self.conflict = True
+        elif max(map(abs, errors)) <= 0.25:
+            self.conflict = False
+
+
 class ReturnHeight:
     """Limit differential levelling drift on a sustained reverse traversal.
 
@@ -135,13 +180,23 @@ class ReturnHeight:
         self.since = None
         self.last = None
         self.rate = 0.0
+        # One-shot evidence for the offline graph. Never fed back to LIO.
+        self.keyframe = False
+        self.link = None
+        self.check = HeightCheck()
 
     def add(self, t, point, up, height):
         """Return a small vertical translation for the entire map transform."""
+        self.keyframe = False
+        self.link = None
+        self.check.observation = None
         dt = t-self.last if self.last is not None else 0.0
         self.last = t
         if not 0 < dt < 0.5:
             self.matches.clear()
+            self.check.votes.clear()
+            if dt <= 0 or dt > 10:
+                self.check = HeightCheck()
             self.rate = 0.0
             self.since = t
             # The far end can widen briefly, interrupting tunnel mode.
@@ -149,6 +204,7 @@ class ReturnHeight:
             if dt <= 0 or dt > 90 or (dt > 60 and math.dist(point, self.track[-1][1:4]) > 15):
                 self.track.clear()
         if not self.track or t-self.track[-1][0] >= 1.0:
+            self.keyframe = True
             xyz = np.asarray(point)
             self.rate = self._rate(t, xyz, np.asarray(up), height)
             self.track.append((t, *point, *up, height))
@@ -164,19 +220,24 @@ class ReturnHeight:
         delta = xyz-past[:, 1:4]
         dist2 = np.einsum('ij,ij->i', delta, delta)
         j = int(dist2.argmin())
-        if j < 3 or dist2[j] > 6**2:
+        if dist2[j] > 6**2:
             return 0.0
-        ref = past[j]
-        a, b = ref[1:4]-past[j-3, 1:4], xyz-history[-3, 1:4]
+        rate = self._reverse(t, xyz, up, height, past[j-3:j+1], delta[j]) if j >= 3 else 0.0
+        self.check.observe(t, xyz, up, height, past[j], delta[j], self.link is not None)
+        return rate
+
+    def _reverse(self, t, xyz, up, height, window, delta):
+        ref = window[-1]
+        a, b = ref[1:4]-window[0, 1:4], xyz-self.track[-3][1:4]
         la, lb = np.linalg.norm(a), np.linalg.norm(b)
-        if (ref[0]-past[j-3, 0] > 4.5 or t-history[-3, 0] > 4.5 or
+        if (ref[0]-window[0, 0] > 4.5 or t-self.track[-3][0] > 4.5 or
                 min(la, lb) < 2 or a @ b > -0.94*la*lb):
             return 0.0
         # Reject stacked passages, different local verticals and approaches
         # to a dead end (closest point is along rather than across the way).
-        dz = delta[j] @ ref[4:7]
+        dz = delta @ ref[4:7]
         error = ref[7] + dz - height
-        if (abs(dz) > 0.7 or abs(error) > 3.5 or abs(delta[j] @ a) > 1.5*la
+        if (abs(dz) > 0.7 or abs(error) > 3.5 or abs(delta @ a) > 1.5*la
                 or up @ ref[4:7] < math.cos(math.radians(2.0))):
             return 0.0
         hits = self.matches
@@ -188,8 +249,19 @@ class ReturnHeight:
         errors = [h[2] for h in hits]
         if max(errors)-min(errors) > 0.55:
             return 0.0
+        # Keep even a small residual: discarding agreements would bias
+        # the graph towards the largest corrections. dz is NOT zero when
+        # the return sidewalk or the longitudinal grade is different.
+        self.link = (ref[0], float(dz))
+        return self._correction(errors)
+
+    @staticmethod
+    def _correction(errors):
+        """Follow repeatable bias, not the wearer's vertical oscillation.
+        Ignore a small offset when its sign is lost in local scatter."""
         residual = median(errors)
-        if abs(residual) < 0.10:
+        scatter = median([abs(e-residual) for e in errors])
+        if abs(residual) < max(0.10, 2*scatter):
             return 0.0
         return max(-0.04, min(0.04, residual/10))
 

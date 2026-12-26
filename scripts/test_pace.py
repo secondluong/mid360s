@@ -5,7 +5,7 @@
 
 import math
 
-from pace import STRIDE_M, Pace, Stride
+from pace import STRIDE_M, GaitProfile, Pace, Stride
 
 
 def walk(p, t, steps, gap):
@@ -232,6 +232,57 @@ def test_do_not_learn_from_still_ambiguous_overlapping_or_inconsistent_pairs():
     assert len(s.matches) == 12 and s.m == STRIDE_M
     s.match(2, 1.0, 0.5)
     assert len(s.matches) == 1
+
+
+def test_profile_keeps_relative_motion_out_of_personal_stride():
+    g, s = GaitProfile(), Stride()
+    # Mounted facing sideways. No assumption that sensor X is forward.
+    mount = ((0, -1, 0), (1, 0, 0), (0, 0, 1))
+    t, x, y, z, steps = 0, 0., 0., 0., 0
+
+    def carry(seconds, vx=0., vy=0., vz=0., rot=mount, cadence=2, fast=False, trusted=True):
+        nonlocal t, x, y, z, steps
+        for _ in range(seconds*10):
+            t += 1
+            x, y, z = x+vx/10, y+vy/10, z+vz/10
+            steps += cadence
+            g.train(s, t/10, (x, y, z), rot, steps//10, 1.5 if cadence else 0.1, fast, trusted)
+        return g.state
+
+    assert carry(45, vx=1.3) == "walk" and abs(s.m-0.65) < 0.03
+    learned = list(s.found)
+    assert carry(35, vx=-1.) == "reverse"
+    assert carry(20, vy=1.) == "sideways"
+    tilt = ((0, -0.6, 0.8), (1, 0, 0), (0, 0.8, 0.6))
+    assert carry(20, vx=1., rot=tilt) == "tilted"
+    assert carry(6, vx=1., vz=0.4) == "vertical"
+    assert carry(6, vx=1.5, fast=True) == "fast"
+    assert carry(6) == "steps_no_travel"
+    assert s.w is None
+    assert carry(6, cadence=0) == "quiet"
+    assert list(s.found) == learned
+    # Walking forward again after a 90 degree body turn is not a side-step.
+    turned = ((-1, 0, 0), (0, -1, 0), (0, 0, 1))
+    assert carry(8, vy=1.2, rot=turned) == "walk"
+    assert carry(1, vy=1.2, rot=turned, trusted=False) == "unknown"
+    assert not g.pending and s.w is None
+    assert carry(50, vy=1., rot=turned) == "walk"
+    # Four new 10 s windows tie the four previous ones. Only after the
+    # fifth complete window do the shorter steps form a majority.
+    assert len(s.found) == 8 and abs(s.m-0.575) < 0.01
+    assert carry(6, vy=1., rot=turned) == "walk"
+    assert abs(s.m-0.50) < 0.03  # a durable change of stride can still be learned
+
+
+def test_profile_does_not_carry_a_calibration_across_clock_reset_or_expiry():
+    r = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    for new_t in (0., 200.):
+        g = GaitProfile()
+        for i in range(81):
+            g.observe(i/10, (i/10, 0, 0), r, i//5, 1.5, False, True)
+        assert g.reference is not None
+        g.observe(new_t, (0., 0., 0.), r, 0, 0., False, True)
+        assert g.state == "unknown" and g.reference is None
 
 
 if __name__ == "__main__":

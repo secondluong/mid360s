@@ -57,7 +57,6 @@ from urllib.parse import quote_plus
 
 import numpy as np
 import rospy
-import sensor_msgs.point_cloud2 as pc2
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, PointCloud2
 from std_msgs.msg import Bool as BoolMsg
@@ -71,6 +70,8 @@ from offline_buffer import OfflineRingBuffer
 sys.path.insert(0, os.environ.get("SCRIPTS_DIR", "/opt/myview-relay/scripts"))
 import myview_settings  # noqa: E402
 import walls  # noqa: E402
+from cloud_fields import cloud_array  # noqa: E402
+from fusion import quality_for_frame  # noqa: E402
 
 
 # ── Config (env-driven so docker-compose owns it) ─────────────────────
@@ -364,6 +365,8 @@ class Sender:
         # What a connection is told first after which map this is: () -> texts.
         self.greeting = None
         self._greet_pending = False
+        self._sight_pending = threading.Event()
+        self._sight_reader = None
         self._catchup_tokens = float(OFFLINE_CATCHUP_BYTES_PER_SEC)
         self._catchup_last_t = time.time()
         # The poses reach MyView in the order they were made, every one of
@@ -473,6 +476,12 @@ class Sender:
                     return True
                 self._dropped += 1
                 return False
+
+    def post_sight(self, reader):
+        # Quality is a snapshot, not a trajectory. Keep only a request
+        # for the latest value; recheck age and map at actual send time.
+        self._sight_reader = reader
+        self._sight_pending.set()
 
     def post_text(self, payload: str):
         if '"type":"pose"' in payload and self._offline is not None:
@@ -779,12 +788,26 @@ class Sender:
                     continue
             if self._greet_pending:
                 self._greet_pending = False
+                self._sight_pending.clear()  # greeting includes current sight
                 try:
                     texts = self.greeting() if self.greeting else ()
                 except Exception as e:
                     rospy.logwarn(f"[relay] greeting failed: {e}")
                     texts = ()
                 if not all(self._send_one("txt", t) for t in texts):
+                    continue
+
+            if self._sight_pending.is_set():
+                self._sight_pending.clear()
+                try:
+                    current = self._sight_reader()
+                except Exception as e:
+                    rospy.logwarn_throttle(5.0, f"[relay] sight failed: {e}")
+                    current = ()
+                if self._announce_pending:
+                    self._sight_pending.set()
+                    continue
+                if not all(self._send_one("txt", t) for t in current):
                     continue
 
             # Prefer draining the offline ring so the gap is filled before
@@ -896,6 +919,10 @@ class Senders:
     def post_text(self, payload: str):
         return all([s.post_text(payload) for s in self.all])
 
+    def post_sight(self, reader):
+        for s in self.all:
+            s.post_sight(reader)
+
     def announce_session(self, session_id: str, reason: str, changed_at: float) -> None:
         for s in self.all:
             s.announce_session(session_id, reason, changed_at)
@@ -941,12 +968,13 @@ class Relay:
         self._walls_owed = False
         # Whether the lidar sees, as map_frame.py last said it.
         self._sight: Optional[dict] = None
+        self._expired_sight = None
         self._sight_sent = (None, 0.0)      # the state MyView was told last, and when
         sender.greeting = self.greeting
 
     def greeting(self) -> list:
         """What a MyView that has just connected is told first."""
-        return self.walls_so_far() + self.sight_now()
+        return self.sight_now() + self.walls_so_far()
 
     def _rebase_session(self, reason: str):
         session_id, reason, changed_at = self.session.bump(reason)
@@ -998,7 +1026,10 @@ class Relay:
         for k in ("state", "t", "far", "at", "seconds", "steps", "walked", "out", "last"):
             if k in said:
                 out[k] = said[k]
-        if said.get("frame") != self._odom_frame:
+        quality = quality_for_frame(said, self._odom_frame, time.time())
+        if quality:
+            out["quality"] = quality
+        if said.get("frame") != self._odom_frame or (quality and quality["reason"] == "stale"):
             out.pop("at", None)       # a place in a map that is not the one the poses are of
         elif "at" in out and said.get("state") == "blind" and "pdr" in said:
             out["pdr"] = said["pdr"]  # training overlay, never a pose
@@ -1025,10 +1056,19 @@ class Relay:
             return
         state, at = self._sight_sent
         now = time.monotonic()
-        if said["state"] == state == "clear" and now - at < SIGHT_CLEAR_EVERY_S:
+        if "quality" not in said and said["state"] == state == "clear" and now - at < SIGHT_CLEAR_EVERY_S:
             return
         self._sight_sent = (said["state"], now)
-        self.sender.post_text(self._sight_out(said))
+        self.sender.post_sight(self.sight_now)
+
+    def expire_sight(self):
+        """A stalled producer cannot notify an already connected receiver."""
+        said = self._sight
+        if SIGHT_TO_MYVIEW and said and said is not self._expired_sight and "quality" in said:
+            q = quality_for_frame(said, self._odom_frame, time.time())
+            if q["reason"] == "stale":
+                self._expired_sight = said
+                self.sender.post_sight(self.sight_now)
 
     def on_recalibrate(self, msg: BoolMsg):
         if not msg.data:
@@ -1045,7 +1085,7 @@ class Relay:
     # — PointCloud2 → ULDR binary (world-frame registered cloud preferred) —
 
     def on_cloud(self, msg: PointCloud2):
-        now = time.time()
+        now = time.monotonic()
         if CLOUD_HZ > 0 and now - self._last_cloud_at < 1.0 / CLOUD_HZ:
             return
         self._last_cloud_at = now
@@ -1066,31 +1106,21 @@ class Relay:
         has_ring      = "ring"      in names
         has_time      = "time"      in names
 
-        # `pc2.read_points` returns a generator yielding tuples in the
-        # order requested. We build the array column-by-column to feed
-        # into the numpy encoder.
+        # Read scalar fields by name: ROS read_points iterates in byte
+        # offset order, which can swap time and ring on some sensors.
         wanted = ["x", "y", "z"]
         if has_intensity: wanted.append("intensity")
         if has_time:      wanted.append("time")
         if has_ring:      wanted.append("ring")
 
-        # `skip_nans` filters out invalid points the way the C++ bridge
-        # does (range/NaN gate before encoding).
-        rows = list(pc2.read_points(msg, field_names=wanted, skip_nans=True))
-        n = len(rows)
-        if n == 0:
-            self._last_point_count = 0
-            arr = np.zeros((0, 6), dtype=np.float32)
-        else:
-            arr = np.array(rows, dtype=np.float32)
-            if CLOUD_VOXEL > 0 and n > 1:
-                k = np.floor(arr[:, :3] / CLOUD_VOXEL).astype(np.int64) + (1 << 20)
-                _, first = np.unique((k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2], return_index=True)
-                arr = arr[np.sort(first)]
-                n = len(arr)
-            if CLOUD_MAX_POINTS > 0 and n > CLOUD_MAX_POINTS:
-                arr = arr[:: int(np.ceil(n / CLOUD_MAX_POINTS))]
-                n = len(arr)
+        arr = cloud_array(msg, wanted)
+        if CLOUD_VOXEL > 0 and len(arr) > 1:
+            k = np.floor(arr[:, :3] / CLOUD_VOXEL).astype(np.int64) + (1 << 20)
+            _, first = np.unique((k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2], return_index=True)
+            arr = arr[np.sort(first)]
+        if CLOUD_MAX_POINTS > 0 and len(arr) > CLOUD_MAX_POINTS:
+            arr = arr[:: int(np.ceil(len(arr) / CLOUD_MAX_POINTS))]
+        n = len(arr)
 
         # Slice columns out into the encoder's expected shape.
         col = 0
@@ -1247,6 +1277,7 @@ class StatusHeartbeat:
     def _run(self):
         while not self._stop.wait(STATUS_INTERVAL_S):
             try:
+                self.relay.expire_sight()
                 txt = encoder.encode_status(
                     sdk_version="ros-relay",
                     firmware_version="",

@@ -124,6 +124,15 @@ def test_scans_that_say_nothing_are_no_tunnel():
     assert t.sure and t.median == 0.5
 
 
+def test_height_scatter_cannot_turn_a_small_median_into_a_correction():
+    # Both windows pass the original 55 cm range and 10 cm bias gates.
+    for sign in (-1, 1):
+        noisy = [sign*z for z in (-0.10, -0.05, 0.10, 0.18, 0.25, 0.30)]
+        stable = [sign*z for z in (0.11, 0.12, 0.14, 0.14, 0.15, 0.16)]
+        assert ReturnHeight._correction(noisy) == 0
+        assert abs(ReturnHeight._correction(stable)-sign*0.014) < 1e-9
+
+
 def test_reverse_traversal_preserves_grade_and_lateral_height():
     # A 3% downhill grade, the return sidewalk 30 cm higher. Raw coordinates
     # tilted 10 degrees and the levelled map accumulating 1 m of drift.
@@ -154,6 +163,37 @@ def test_do_not_match_different_levels_or_unrelated_tracks():
             assert height.add(50+gap+i/10, (x, y, z), (0, 0, 1), 1.5) == 0
 
 
+def test_same_direction_height_conflict_is_only_a_warning():
+    for sign in (1, -1):
+        h = ReturnHeight()
+        up = (0, 0, 1)
+        for i in range(401):
+            h.add(i/10, (i/10, 0, i*0.004), up, i*0.004)
+        # The second pass has a 30 cm real sidewalk step, the same 4%
+        # grade, and a temporary 80 cm output offset. No reverse links.
+        for i in range(201):
+            z = 0.3 + i*0.004
+            bias = 0.8*sign if 60 <= i < 120 else 0
+            assert h.add(60+i/10, (i/10, 1, z), up, z+bias) == 0
+            assert h.link is None
+            assert h.check.conflict == (80 <= i < 140), (i, h.check.votes)
+
+
+def test_height_warning_rejects_stationary_stacked_and_unstable_matches():
+    up = (0, 0, 1)
+    for kind in ("stationary", "stacked", "parallel", "noise", "tilt", "single"):
+        h = ReturnHeight()
+        for i in range(401):
+            h.add(i/10, (i/10, 0, 0), up, 0)
+        for i in range(201):
+            x = 10 if kind == "stationary" else i/10
+            y, z = (4 if kind == "parallel" else 1), (2.5 if kind == "stacked" else 0)
+            bias = (-1)**(i//10) if kind == "noise" else int(i == 100) if kind == "single" else 1
+            normal = (0.1, 0, math.sqrt(0.99)) if kind == "tilt" else up
+            h.add(60+i/10, (x, y, z), normal, z+bias)
+            assert not h.check.conflict, kind
+
+
 def test_no_height_correction_while_stationary_or_across_a_time_reset():
     h = ReturnHeight()
     for i in range(601):
@@ -166,7 +206,7 @@ def test_no_height_correction_while_stationary_or_across_a_time_reset():
         if i >= 40:
             assert dz == 0
     assert h.add(0, (30, 0, 0), (0, 0, 1), -1.0) == 0
-    assert len(h.track) == 1 and not h.matches
+    assert len(h.track) == 1 and not h.matches and not h.check.conflict and not h.check.votes
 
 
 def test_weak_wall_peaks_can_only_bridge_a_confirmed_stop():

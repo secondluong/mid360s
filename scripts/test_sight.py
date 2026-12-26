@@ -8,13 +8,14 @@ import math
 
 import numpy as np
 
-from sight import BLIND_M, Paces, Sight, far_points, find_wide
+from sight import BLIND_M, Paces, Sight, ViewGuard, far_points, find_wide, range_counts
 
 
 def test_points_nearer_than_point_lio_takes_do_not_count():
     xyz = np.array([[0.0, 0.0, 0.0], [0.1, 0.1, 0.1], [0.3, 0.3, 0.2], [0.3, 0.3, 0.3], [4.0, -2.0, 1.0]], np.float32)
     assert far_points(xyz) == 2      # 0.52 m and 4.6 m; the beam that came back from nowhere is at 0
     assert far_points(xyz[:0]) == 0
+    assert range_counts([[r, 0, 0] for r in (0, 0.5, 1.9, 2, np.inf, np.nan)]) == (3, 1)
     assert abs(BLIND_M - 0.5) < 1e-9   # as Point-LIO's own (config/mid360.yaml: blind)
 
 
@@ -57,6 +58,9 @@ def test_few_points_in_clear_air_are_still_a_view():
     s = Sight()
     t, said = scans(s, 0.0, [12000] * 10 + [1322] * 50 + [1804] * 50 + [400] * 3 + [5000] * 5)
     assert said == [] and not s.blind
+    guard = ViewGuard()
+    for i in range(50):
+        assert guard.add(i/10, 1322, 1300) == "clear"
 
 
 def test_scans_lost_are_not_scans_that_saw_nothing():
@@ -66,6 +70,38 @@ def test_scans_lost_are_not_scans_that_saw_nothing():
     assert said + more == [] and not s.blind
     t, more = scans(s, t, [0])
     assert [e for _, e in more] == ["blind"]
+
+
+def test_duplicate_scans_cannot_enter_or_leave_smoke():
+    s = Sight()
+    for _ in range(20):
+        assert s.add(1, 0) is None
+    assert not s.blind and s.n == 1
+    scans(s, 1, [0]*4)
+    assert s.blind
+    for _ in range(20):
+        assert s.add(1.5, 3000) is None
+    assert s.add(float("nan"), 3000) is None and s.n == 1 and s.blind
+
+
+def test_near_curtain_is_not_a_good_view_and_recovery_must_be_continuous():
+    guard = ViewGuard()
+    for i in range(20):
+        assert guard.add(i/10, 9000, 7000) == "clear"
+    for i in range(20, 70):
+        assert guard.add(i/10, 8500, 80) == ("clear" if i < 22 else "obstructed")
+    for _ in range(20):
+        assert guard.add(7, 9000, 7000) == "settling"
+    assert guard.add(7.1, 8500, 80) == "obstructed"
+    for i in range(72, 81):
+        assert guard.add(i/10, 9000, 7000) == "settling"
+    # No promoting after the missing scans; a smaller room with
+    # sustained distant support can still recover.
+    for i in range(90, 100):
+        assert guard.add(i/10, 4000, 550) == ("settling" if i < 99 else "clear")
+    assert guard.add(1, 4000, 550) == "settling"
+    for i in range(1, 12):
+        assert guard.add(1+i/100, 4000, 550) == "settling"
 
 
 def walk(p, seconds, pace_hz, swing_g, t=0.0):

@@ -8,6 +8,7 @@ arrive, and in the order they were made."""
 import json
 import os
 import tempfile
+import threading
 import time
 
 os.environ["FIX_ROUTES"] = "false"
@@ -108,6 +109,31 @@ def in_order_and_all(link, count):
     first = [i for k, i in enumerate(got) if i not in got[:k]]
     assert first == list(range(count)), first
     return got
+
+
+def test_slow_link_sends_only_latest_sight_before_queued_poses():
+    link = Link()
+    relay.websocket.create_connection = link.connect
+    relay.Sender._unacked = staticmethod(lambda ws: ws.unacked())
+    s = relay.Sender(offline=None)
+    started, release = threading.Event(), threading.Event()
+    def greeting():
+        started.set()
+        release.wait(5.)
+        return []
+    s.greeting = greeting
+    s.start()
+    try:
+        assert started.wait(5.)
+        s.post_text(pose(1))
+        for i in range(20):
+            s.post_sight(lambda i=i: ['{"type":"sight","i":%d}' % i])
+        release.set()
+        wait(lambda: link.poses() == [1])
+        assert link.arrived == ['{"type":"sight","i":19}', pose(1)]
+    finally:
+        release.set()
+        s.stop()
 
 
 def test_a_dead_link_loses_no_pose():
@@ -307,6 +333,7 @@ def test_the_one_sender_goes_to_the_server_of_the_uplink_that_carries_the_push()
 
 
 if __name__ == "__main__":
+    test_slow_link_sends_only_latest_sight_before_queued_poses()
     test_a_dead_link_loses_no_pose()
     test_a_moved_uplink_is_a_new_connection_and_no_pose_lost()
     test_a_moved_uplink_with_nothing_lost_sends_nothing_twice()

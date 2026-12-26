@@ -223,6 +223,103 @@ def test_a_plain_corridor_does_not_slide_the_map_along_itself():
             math.degrees(yaw), dx, dy)
 
 
+def repeated_bays(columns=False):
+    """Identical door recesses or rows of square pillars, 3.2 m apart."""
+    u = np.arange(0.025, 0.6, 0.05)
+    if columns:
+        bay = [(x, y+b) for b in (-3, 0, 3) for a in u
+               for x, y in ((a, 0.05), (a, 0.65), (0.05, a), (0.65, a))]
+    else:
+        bay = [(a, b) for a in np.arange(0.025, 3.2, 0.05) for b in (-1.05, 1.05)
+               if a > 0.6] + [(a, 1.65) for a in u] + [(0.05, 1.05+a) for a in u]
+    return np.array([(x+3.2*k, y, 1.0) for k in range(-4, 5) for x, y in bay])
+
+
+def test_loop_guard_for_repeated_corridors_and_columns():
+    for columns in (False, True):
+        old = repeated_bays(columns)
+        cells = set(wall_cells(old, 0.))
+        # In truth 3.6 m off. Only the WRONG bay is in the correction
+        # range, but the wider diagnostic search can still see its twin.
+        observed = old[(old[:, 0] >= 0) & (old[:, 0] < 9.6), :2] - (3.6, 0.3)
+        check = map_frame.LoopCheck()
+        best = find_floor(cells, observed, (0., 0.), check=check)
+        assert best[3] > 0.95 and abs(best[1]-0.4) < 0.11, best
+        assert check.status == "ambiguous" and check.rival > 0.9, vars(check)
+        assert best == find_floor(cells, observed, (0., 0.))
+
+
+def test_loop_guard_defers_a_bad_lift_fit_and_does_not_switch_storeys():
+    import io
+
+    old = repeated_bays()
+    floor, other = Floor(0.), Floor(2.2)
+    floor.add(old, 0.)
+    obs = old[(old[:, 0] >= 0) & (old[:, 0] < 9.6)] - (3.6, 0.3, 0.)
+    for mode in ("false", "watch", "true"):
+        m = bare_node(0.)
+        m.imu_t, m.boot, m.gen = 5., 1, 0
+        m.log = map_frame.RideLog.__new__(map_frame.RideLog)
+        m.log.f, m.log.t0 = io.StringIO(), None
+        with given(map_frame, LOOP_GUARD=mode, ALONG_WALLS=True):
+            m._back_on_floor([floor, other], obs, (0., 0., 0.))
+            if mode == "true":
+                assert m.T == IDENTITY and m.refit["floors"] == [floor, other]
+                fallback = []
+                m._along_walls = lambda *a: fallback.append(a)
+                held(m, obs, (0., 0., 0.))
+                assert not fallback and m.T == IDENTITY
+            else:
+                assert abs(m.T[1][0]-0.4) < 0.11 and "floors" not in m.refit
+            assert (",ambiguous," in m.log.f.getvalue()) == (mode != "false")
+
+
+def test_loop_guard_rejects_sparse_and_limit_but_keeps_a_unique_fit():
+    rng = np.random.default_rng(44)
+    floor = Floor(1.2)
+    floor.add(room(rng).astype(np.float32), 1.2)
+    for shift, expected in ((0.4, "unique"), (1.5, "boundary")):
+        _, off, _, was = seen_again(rng, math.radians(2), np.array([shift, -0.3, 0.0]))
+        walls = off[(off[:, 2] > 1.4) & (off[:, 2] < 2.7), :2]
+        check = map_frame.LoopCheck()
+        found = find_floor(floor.cells, walls, was[:2], check=check)
+        assert found[3] > 0.9 and check.status == expected, (found, check.status)
+    check = map_frame.LoopCheck()
+    find_floor(floor.cells, walls[:40], was[:2], check=check)
+    assert check.status == "sparse"
+
+
+def test_loop_guard_retries_after_a_repeated_bay_on_stairs_or_restart():
+    m, floor = bare_node(0.), Floor(0.)
+    old = repeated_bays()
+    floor.add(old, 0., inst=0)
+    floor.seen = WALKED_SEEN
+    m.inst, m.floors = 1, [floor]
+    obs = old[(old[:, 0] >= 0) & (old[:, 0] < 9.6)] - (3.6, 0.3, 0.)
+    with given(map_frame, LOOP_GUARD="true"):
+        assert m._lay_on(floor, obs, (0., 0., 0.), (5., 16., 0.5), 2.5, True, level=False) is None
+        m.refit = {"clouds": [], "walked": WALKED_TRIES, "seen": []}
+        held(m, obs, (0., 0., 0.))
+        assert m.T == IDENTITY and m.refit["walked"] == WALKED_TRIES-1
+        assert floor.inst == 0 and floor.tried is None
+
+
+def test_floor_replay_requires_unseen_support_to_propose_a_change():
+    from replay_floor import compare, keys
+
+    rng = np.random.default_rng(45)
+    reference = room(rng)
+    reference = reference[(reference[:, 2] > 1.4) & (reference[:, 2] < 2.7), :2]
+    rng.shuffle(reference)
+    cells = set(keys(reference))
+    visit = reference.copy() - (0.4, -0.3)
+    status, _, _, scores = compare(cells, visit)
+    assert status == "candidate" and scores[1] > 0.95
+    # The first part can be fitted perfectly, the next is somewhere else.
+    visit[2*len(visit)//3:] += 30
+    assert compare(cells, visit)[0] == "no_gain"
+
+
 def test_height_is_not_taken_from_a_ceiling_hardly_seen():
     rng = np.random.default_rng(4)
     floor = Floor(0.0)
@@ -625,6 +722,25 @@ def test_a_floor_at_this_height_that_fits_is_taken_without_looking_at_the_others
         map_frame.find_floor = real
 
 
+def test_repeated_floor_at_mid_height_defers_lift_and_stair_loops():
+    rng = np.random.default_rng(130)
+    upper, lower = Floor(1.2), Floor(-1.8)
+    xyz = room(rng).astype(np.float32)
+    upper.add(xyz, 1.2)
+    lower.add(xyz - (0, 0, 3), -1.8)
+    upper.seen = lower.seen = WALKED_SEEN
+    _, off, _, was = seen_again(rng, math.radians(2), np.array([0.4, -0.3, 1.5]))
+    m = bare_node(was[2])
+    m.floors = [upper, lower]
+    assert m._walked_back({}, off, tuple(was)) is None and m.T == IDENTITY
+    m._back_on_floor(m.floors, off.astype(np.float32), tuple(was))
+    assert m.T == IDENTITY and m.refit["floors"] == m.floors
+    # Height alone is ambiguous, but the second plan no longer matches.
+    lower.cells = set(wall_cells(xyz + (35, 0, -3), -1.8))
+    m._back_on_floor(m.floors, off.astype(np.float32), tuple(was))
+    assert m.T != IDENTITY and "floors" not in m.refit
+
+
 def test_a_ride_seen_only_when_over_still_draws_its_way_down():
     m = bare_node(1.1)
     assert m._height(1.1) == 1.1
@@ -798,6 +914,45 @@ def yaw_of(q):
     return math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
+def test_batched_wall_angles_are_identical_to_full_histograms():
+    rng = np.random.default_rng(413)
+    for n, cell, far in ((800, 0.03, 2.5), (7999, 0.03, 2.5), (2500, 0.08, 20)):
+        xy = rng.uniform(-0.7*far, 0.7*far, (n, 2))
+        xy[:3] = [[0., 0.], [cell, -cell], [-cell, 0.]]
+        a = np.radians(np.arange(90))
+        x, y = xy[:, :1], xy[:, 1:]
+        c, s = np.cos(a), np.sin(a)
+        w = np.concatenate((x*c+y*s, y*c-x*s), axis=1)
+        span = int(2*far/cell)+4
+        idx = np.floor(w/cell).astype(np.int64)+span//2+np.arange(180)*span
+        h = np.bincount(idx.ravel(), minlength=180*span).reshape(180, span)
+        score = ((h[:, 1:]+h[:, :-1])**2).sum(axis=1)
+        np.testing.assert_array_equal(map_frame.bunched(xy, a, cell, far), score[:90]+score[90:])
+
+
+def test_idle_wall_search_resumes_on_motion_and_does_not_block_odom():
+    with a_node() as (m, dev):
+        dev.go(2)
+        m.reach = 1.
+        rng = np.random.default_rng(5)
+        xyz = rng.uniform(-1, 1, (5000, 3)).astype(np.float32)
+        car = m.car
+        calls = []
+        def flat(points, angles):
+            assert not m.lock.locked()
+            calls.append(len(angles))
+            return np.ones(len(angles))
+        car.bunched = flat
+        for i in range(20):
+            m.on_scan(wire(dev.t+i/10, xyz))
+        assert 10 <= calls.count(90) <= 14 and not car.rows
+        before = calls.count(90)
+        m.raw_speed = 1.0
+        for i in range(5):
+            m.on_scan(wire(dev.t+2+i/10, xyz))
+        assert calls.count(90) == before + 5
+
+
 def test_cloud_moves_like_points_and_keeps_other_fields():
     names = ["x", "y", "z", "intensity"]
     msg = PointCloud2(height=1, width=3, point_step=24, row_step=72, is_bigendian=False)
@@ -812,6 +967,19 @@ def test_cloud_moves_like_points_and_keeps_other_fields():
         want = move_point(T, float(raw["x"][i]), float(raw["y"][i]), float(raw["z"][i]))
         assert close((out["x"][i], out["y"][i], out["z"][i]), want, 1e-5)
     assert list(out["intensity"]) == [7, 8, 9]
+
+
+def test_padded_big_endian_cloud_preserves_rows_and_non_xyz_bytes():
+    msg = PointCloud2(height=2, width=1, point_step=16, row_step=20, is_bigendian=True)
+    msg.fields = [PointField(n, 4*i, PointField.FLOAT32, 1) for i, n in enumerate("xyz")]
+    msg.data = b"".join(struct.pack(">fff", x, 0, 1) + b"padding!" for x in (1, 3))
+    assert abs(map_frame.scan_reach(msg, 0, 0)-2.6) < 1e-5
+    move_cloud(msg, (IDENTITY[0], (1, 2, 3)))
+    assert map_frame.cloud_xyz(msg).tolist() == [[2, 2, 4], [4, 2, 4]]
+    assert msg.data[12:20] == msg.data[32:40] == b"padding!"
+    msg.data = struct.pack(">f", float("inf")) + msg.data[4:]
+    assert map_frame.cloud_xyz(msg).tolist() == [[4, 2, 4]]
+    assert map_frame.scan_reach(msg, 0, 2) == 4
 
 
 # ── Point-LIO restarting where nobody planned it ─────────────────────
@@ -1327,6 +1495,18 @@ def says(dev, xyz, stamp=None, q=(0.0, 0.0, 0.0, 1.0)):
     o.x, o.y, o.z, o.w = q
     dev.seq += 1
     dev.m.on_odom(msg)
+
+
+def test_duplicate_or_delayed_poses_cannot_hide_a_stall():
+    with a_node() as (m, dev):
+        dev.go(2)
+        stamp, mono, count = m.raw_trail[-1][0], m.raw_mono, len(m.pub_odom.msgs)
+        for i in range(14):
+            dev.clock.t += 0.1
+            says(dev, (20, 10, 5), stamp=stamp - (i%2)*0.1)
+            m.tick()
+        assert m.raw_mono == mono and m.bridge and not m.kills
+        assert all(close(p[1:4], dev.at) for p in m.pub_odom.msgs[count:])
 
 
 def test_what_is_no_pose_at_all_is_not_passed_on():
@@ -2432,6 +2612,211 @@ def sight_says(m):
     return json.loads(m.pub_sight.msgs[-1].data)
 
 
+def test_transient_cells_need_distinct_scans_on_the_same_map():
+    h = map_frame.WallHistory()
+    for i in range(10):
+        # 100 fixed cells plus a moving object covering 10 new cells per scan.
+        raw = set(range(100)) | set(range(100+i*10, 110+i*10))
+        got = h.stable("a", i/5, raw)
+        assert got == (set(range(100)) if i >= 2 else set())
+        assert not h.stable("a", i/5, {999})
+    assert len(h.scans) == 7
+    for owner, stamp in [("b", 2), ("b", 2.2), ("b", 3), ("b", 3.2), ("b", 3.1), ("b", 3.2)]:
+        assert not h.stable(owner, stamp, {1})
+    assert h.stable("b", 3.5, {1}) == {1}
+
+
+def test_transient_guard_watch_and_active_on_registered_clouds():
+    import io
+    from replay_fusion import snapshots
+
+    runs = {}
+    for mode in ("false", "watch", "true"):
+        with given(map_frame, TRANSIENT_GUARD=mode), a_node() as (m, dev):
+            m.log = map_frame.RideLog.__new__(map_frame.RideLog)
+            # Use the same log epoch: v1 starts before IMU warm-up ends.
+            m.log.f, m.log.t0 = io.StringIO(), dev.t
+            m.log.flush = lambda: None
+            dev.scans, dev.world = True, room(np.random.default_rng(112), 30000)
+            dev.go(4.0)
+            assert sight_says(m)["quality"]["level"] == "tracking"
+            floor = m._floor_at(1.2, new=False)
+            assert floor and len(floor.cells) > 100
+            before = set(floor.cells)
+            world = dev.world
+            # A single observation of an object in the middle of the lobby.
+            patch = np.array([[2.52, 2.52, 1.9]], np.float32)
+            key, = map_frame.wall_cells(patch, 1.2)
+            assert key not in before
+            dev.world = np.vstack([world, patch])
+            dev.go(0.2)
+            assert (key in floor.cells) == (mode != "true")
+            # Many points, but a nearby surface replaces the whole view.
+            dev.world = np.tile(np.array([1.12, 0.52, 1.9], np.float32), (6000, 1))
+            dev.go(0.6)
+            assert m.sight.far == 6000 and not m.sight.blind and not m.smoke
+            if mode == "true":
+                assert sight_says(m)["quality"]["reason"] == "obstructed"
+                assert floor.cells == before
+            dev.world = world
+            dev.go(0.5)
+            if mode == "true":
+                assert sight_says(m)["quality"]["reason"] == "settling"
+            dev.go(3.0)
+            assert sight_says(m)["quality"]["level"] == "tracking"
+            assert not m.kills
+            rows = m.log.f.getvalue().splitlines()
+            assert any(r.startswith("v1,") and ",obstructed," in r for r in rows) == (mode != "false")
+            assert any(r.startswith("w1,") for r in rows) == (mode != "false")
+            assert snapshots(rows)["tracking"]
+            runs[mode] = (floor.cells, m.pub_odom.msgs, [r for r in rows if r.startswith("q1,")])
+    assert runs["false"] == runs["watch"]
+
+
+def test_transient_bad_returns_keep_reflectivity_aligned_and_duplicates_are_ignored():
+    msg = wire(100, [[1, 0, 0], [0, np.nan, 0], [0, 0, 5]], reflectivity=[2, 4, 6])
+    _, xyz, r = map_frame.livox_xyz(msg._buff, True)
+    assert xyz.tolist() == [[1, 0, 0], [0, 0, 5]] and r.tolist() == [2, 6]
+    with a_node() as (m, dev):
+        m.on_scan(msg)
+        last = m.scan_mono
+        dev.go(0.5)
+        for _ in range(10):
+            m.on_scan(msg)
+        assert m.scan_mono == last and m.scans == 1 and m.sight.n == 1
+
+
+def imu_sample(t, g=9.81, rate=0.0):
+    msg = Imu()
+    msg.header.stamp = rospy.Time.from_sec(t)
+    msg.linear_acceleration.z, msg.angular_velocity.z = g, rate
+    return msg
+
+
+def test_imu_rejects_duplicates_and_invalid_values_before_any_learning():
+    with a_node() as (m, dev):
+        for _ in range(120):
+            m.on_imu(imu_sample(100))
+        assert len(m._norms) == 1 and m.imu_scale is None
+        dev.go(2.0)
+        before = (m.imu_t, m.gyro.q, m.shake.now, len(m.gyro.hist), m.pace_due)
+        for _ in range(200):
+            m.on_imu(imu_sample(m.imu_t, 40, 4))
+        m.on_imu(imu_sample(m.imu_t-0.01, 40, 4))
+        m.on_imu(imu_sample(m.imu_t+0.005, float("nan")))
+        m.on_imu(imu_sample(m.imu_t+0.01, rate=float("inf")))
+        assert before == (m.imu_t, m.gyro.q, m.shake.now, len(m.gyro.hist), m.pace_due)
+        dev.go(0.5)
+        assert math.isfinite(m.shake.now) and all(map(math.isfinite, m.gyro.q))
+
+
+def test_imu_freeze_stops_restart_extrapolation_and_old_heading_hint():
+    with a_node() as (m, dev):
+        dev.go(7.0, v=(1.0, 0.0))
+        dev.go(1.5, v=(1.0, 0.0), lio=False)
+        assert m.bridge and m.bridge.get("going") and m.bridge["v"]
+        m.bridge["tunnel"] = True
+        for i in range(10):
+            dev.clock.t += 0.1
+            for j in range(20):
+                m.on_imu(imu_sample(m.imu_t, 9.81+3*(-1)**j))
+            m.tick()
+            if i == 3:
+                stopped = dev.shown()[1:4]
+        assert dev.shown()[1:4] == stopped
+        assert not m.bridge["climb"] and not m.bridge["v"] and not m.bridge.get("going")
+        assert sight_says(m)["quality"]["reason"] == "imu"
+        # Even when buffered data resumes with no sensor time gap,
+        # there must be no catch-up motion or stale tunnel direction.
+        dev.go(0.5, v=(1.0, 0.0), lio=False)
+        assert dev.shown()[1:4] == stopped
+        dev.restart(yaw0=0.2)
+        dev.go(0.5)
+        assert not m.bridge and m.way_hint is None
+
+
+def test_imu_short_tunnel_gap_does_not_reuse_cadence_or_clear_obstruction():
+    with a_node() as (m, dev):
+        dev.go(7.0, v=(1, 0))
+        assert m.pace.period(m.imu_t)
+        n, stride = m.paces.n, m.stride.m
+        m.fusion.visibility(m.imu_t, 0, 0, True)
+        m.in_place = m.tunnel_t = m.imu_t
+        m.way_hint = (m.imu_t+6, 0.1)
+        # rec08 IMU timestamps jump from 7.7864 to 12.4371. Inject
+        # this interval mid-walk, with no gap in callback receipt time.
+        dev.t += 4.6507 - 0.005
+        dev.go(0.1, lio=False)
+        assert m.fusion.view_state == "obstructed"
+        assert m.imu_clock.age(dev.clock.t) == -1
+        assert m.in_place is m.tunnel_t is m.way_hint is None
+        assert m.paces.n == n and m.stride.m == stride and m._pace_at(m.imu_t)[0] == -1
+        dev.go(0.2, lio=False)
+        assert 0 <= m.imu_clock.age(dev.clock.t) < 300
+        assert m._pace_at(m.imu_t)[0] == -1
+
+
+def test_imu_clock_reset_recovers_step_count_without_reusing_old_cadence():
+    with a_node() as (m, dev):
+        dev.go(7.0, v=(1.0, 0.0))
+        assert m.pace.period(m.imu_t) and m.paces.n
+        n, stride = m.paces.n, m.stride.m
+        dev.t = 1.0
+        dev.go(0.5, lio=False)
+        assert m.imu_t < 2 and m.gyro.hist[0][0] < 2
+        assert m.det._t < 2 and not m.pace.period(m.imu_t)
+        assert m.paces.n == n and m.stride.m == stride
+        dev.go(3.5, v=(1.0, 0.0), lio=False)
+        assert m.paces.n > n + 4 and m.pace.period(m.imu_t)
+        assert m.bridge and not m.bridge["v"]
+
+
+def test_imu_freeze_retracts_smoke_trace_before_the_next_heartbeat():
+    with given(map_frame, SMOKE_PDR=True), a_node() as (m, dev):
+        dev.go(3.0)
+        dev.scans = True
+        door, _, _ = into_the_smoke(m, dev)
+        fit = ((1, 0, 0, 0, 1, 0), 1.0)
+        m.smoke["pdr"] = map_frame.SmokePDR(m.imu_t, quat(0, 0, 0), (0, 0, 0), fit, door)
+        dev.go(1.5, v=(1, 0), lio=False)
+        assert sight_says(m)["pdr"]["status"] == "estimate"
+        last = m.sight_said[0]
+        for i in range(4):
+            dev.clock.t += 0.1
+            m.on_imu(imu_sample(m.imu_t))
+            m.tick()
+        assert 0 < m.sight_said[0]-last < 1.0
+        assert sight_says(m)["pdr"] == {"status": "imu"}
+        dev.go(1.2, v=(1, 0), lio=False)
+        assert sight_says(m)["pdr"] == {"status": "imu"}
+        assert close(dev.shown()[1:4], door)
+
+
+def test_fusion_quality_is_not_the_sight_or_a_held_pose():
+    import io
+    from replay_fusion import snapshots
+
+    with a_node() as (m, dev):
+        # Real CSV serialization, no on-disk log or retention side effects.
+        m.log = map_frame.RideLog.__new__(map_frame.RideLog)
+        m.log.f, m.log.t0 = io.StringIO(), None
+        m.log.flush = lambda: None
+        dev.scans, dev.world = True, room(np.random.default_rng(112), 30000)
+        dev.go(4.0)
+        assert sight_says(m)["quality"]["level"] == "tracking", sight_says(m)
+        dev.go(0.8, lio=False)
+        assert sight_says(m)["state"] == "clear"
+        assert sight_says(m)["quality"]["reason"] == "no_pose"
+        dev.go(0.6, lio=False)
+        assert m.bridge and sight_says(m)["quality"]["level"] == "recovering"
+        dev.go(0.5, lio=False, imu=False)
+        assert sight_says(m)["quality"]["reason"] == "imu"
+        counts = snapshots(m.log.f.getvalue().splitlines())
+        assert {"tracking", "recovering", "lost"} <= counts.keys()
+        m._new_map("fusion regression")
+        assert m.fusion.geom_t is None and m.fusion.paced_t is None
+
+
 def test_smoke_pdr_is_a_separate_trace_and_disappears_on_loss_or_exit():
     with given(map_frame, SMOKE_PDR=True), a_node() as (m, dev):
         dev.scans, dev.world = True, a_yard(np.random.default_rng(45))
@@ -2537,6 +2922,7 @@ def test_in_smoke_the_pose_is_held_where_the_wearer_went_in_and_point_lio_is_lef
         assert abs((yaw_of(shown[-1][4]) - yaw_of(shown[0][4]) - 0.8 + math.pi) % (2 * math.pi) - math.pi) < 0.05
         said = sight_says(m)
         assert said["state"] == "blind" and 119 < said["seconds"] < 122 and said["steps"] > 150
+        assert said["quality"]["level"] == "lost" and said["quality"]["horizontal"] == "unknown"
         assert math.dist(said["at"], door) < 0.3 and said["walked"] > 50 and said["frame"] == m.frame
 
 
@@ -2561,6 +2947,7 @@ def test_out_of_smoke_point_lio_starts_afresh_and_its_map_is_found_in_the_one_dr
         dev.go(0.4, lio=False)
         assert m.smoke["phase"] == "back" and len(m.kills) == 1      # a second of seeing, and Point-LIO is asked to go
         assert sight_says(m)["state"] == "finding"
+        assert sight_says(m)["quality"]["level"] == "recovering"
         dev.go(3.0, lio=False)
         dev.restart(yaw0=0.7)
         dev.go(0.5, v=(0.5, 0.0))
@@ -2820,6 +3207,34 @@ def told(m):
     return said.angular.x > 0.5, said.linear.x, said.angular.y if said.angular.y > -9.0 else None
 
 
+def test_fusion_pace_watch_and_active_filter_inputs_are_separate():
+    with a_node() as (m, dev):
+        dev.world, dev.scans = a_tunnel(np.random.default_rng(37)), True
+        dev.go(9.0, v=(1.3, 0.0))
+        t = m.imu_t
+        base = m._pace_at(t)
+        assert base[0] > 1.2 and m._in_tunnel(t)
+        for j in range(13):
+            stamp = t-6+j/2
+            m.fusion.walk.observe(stamp, True, base[0]-0.15)
+        m.fusion.surfaces(t, 0.03, 10)
+        paced(m, t, 0.0)
+        for mode in ("watch", "false", "typo"):
+            with given(map_frame, ADAPTIVE_PACE=mode):
+                assert m._pace_measurement(t) == base
+        with given(map_frame, ADAPTIVE_PACE="true"):
+            speed, sigma, most = m._pace_measurement(t)
+            assert base[0]-0.1 <= speed < base[0] and sigma > base[1] and most == base[2]
+            assert m._pace_at(t) == base  # restart extrapolation unchanged
+            m.in_place = t
+            assert m._pace_measurement(t) == (0., 0.1, 3.)
+            m.in_place = None
+            dev.go(0.1, v=(1.3, 0.0))
+            assert m.pub_pace.msgs[-1].twist.linear.y > base[1]
+            m.tunnel.inside = False
+            assert m._pace_measurement(m.imu_t) == m._pace_at(m.imu_t)
+
+
 def test_in_a_tunnel_point_lio_is_told_what_the_steps_say():
     with a_node() as (m, dev):
         rng = np.random.default_rng(3)
@@ -2829,6 +3244,7 @@ def test_in_a_tunnel_point_lio_is_told_what_the_steps_say():
         dev.go(4.0)
         tunnel, speed, hint = told(m)
         assert tunnel and speed == 0.0 and hint is None and m.tunnel.median < 0.03, (told(m), m.tunnel.median)
+        assert sight_says(m)["quality"]["level"] == "limited"  # no filter feedback in this stub
         assert m.pub_pace.msgs[-1].twist.linear.y == map_frame.Pace.STILL_SIGMA[0]
         # Ten times a second, stamped as the IMU is.
         assert 9 <= sum(1 for msg in m.pub_pace.msgs if msg.header.stamp.to_sec() > dev.t - 1.0) <= 11
@@ -2847,8 +3263,51 @@ def test_in_a_tunnel_point_lio_is_told_what_the_steps_say():
         assert m.pub_pace is None and not m.tunnel.inside
 
 
-def test_tunnel_height_moves_the_frame_only_on_a_supported_return():
+def test_tunnel_height_conflict_is_reported_and_replayed_without_steering():
+    import io
+    from replay_fusion import snapshots
+
     with given(map_frame, TUNNEL_RETURN=True), a_node(keep_level=True) as (m, dev):
+        dev.go(2.0)
+        m.log = map_frame.RideLog.__new__(map_frame.RideLog)
+        m.log.f, m.log.t0 = io.StringIO(), None
+        m.log.flush = lambda: None
+        t = m.imu_t
+        m.tunnel.inside = True
+        for i in range(401):
+            m.tunnel_t = t-80+i/10
+            m._tunnel_height(m.tunnel_t, (i/10, 0, 0))
+        m.T = expected = (IDENTITY[0], (0, 0, 0.9))
+        for i in range(201):
+            m.tunnel_t = t-20+i/10
+            m._tunnel_height(m.tunnel_t, (i/10, 1, 0))
+        assert m.T == expected and m.return_height.check.conflict
+        m.on_scan(wire(t, np.tile([4., 0., 0.], (5000, 1))))
+        m.fusion.surfaces(t, 0.04, 20)
+        m.fusion.feedback(t, 2, True)
+        control = m._evidence(dev.clock.t, "clear")
+        assert control.conflict == 0 and map_frame.decide(control).reason == "axis"
+        m.tick()
+        q = sight_says(m)["quality"]
+        assert q["reason"] == "height_conflict" and q["vertical"] == "unknown"
+        assert q["horizontal"] == "steps" and m.T == expected
+        rows = m.log.f.getvalue().splitlines()
+        assert any(row.startswith("g2,") and row.endswith(",1") for row in rows)
+        assert snapshots(rows) == {"limited": 1}
+        m.tunnel.inside = False
+        m.tick()
+        assert sight_says(m)["quality"]["reason"] != "height_conflict"
+        m._new_map("new height reference")
+        assert not m.return_height.check.conflict
+
+
+def test_tunnel_height_moves_the_frame_only_on_a_supported_return():
+    import io
+    from height_graph import segments
+
+    with given(map_frame, TUNNEL_RETURN=True), a_node(keep_level=True) as (m, dev):
+        m.log = map_frame.RideLog.__new__(map_frame.RideLog)
+        m.log.f, m.log.t0 = io.StringIO(), None
         m.tunnel.inside = True
         for i in range(601):
             m.tunnel_t = i/10
@@ -2865,6 +3324,13 @@ def test_tunnel_height_moves_the_frame_only_on_a_supported_return():
         assert m.T == previous
         m._new_map("new raw coordinate system")
         assert not m.return_height.track and not m.return_height.matches
+        m.tunnel.inside, m.tunnel_t = True, 125.
+        m._tunnel_height(125., (0, 0, 0))
+        (first, keys), (second, restarted) = list(segments(m.log.f.getvalue().splitlines()))
+        assert first != second and len(restarted) == 1
+        assert len(keys) == 112 and abs(keys[-1].z - previous[1][2]) < 1e-6
+        links = [p for p in keys if p.ref != p.t]
+        assert links and all(p.ref < p.t-30 and p.dz == 0 for p in links)
     for enabled, level in [(True, False), (False, True)]:
         with given(map_frame, TUNNEL_RETURN=enabled), a_node(keep_level=level) as (m, dev):
             m.tunnel.inside, m.tunnel_t = True, 50
@@ -2885,6 +3351,31 @@ def test_marching_in_place_in_a_tunnel_does_not_push_the_filter_or_the_restart()
         assert told(m)[1] > 1.0
         m._new_map("change wearer")
         assert not m.motion.scans and m.in_place is None and not m.stride.matches
+
+
+def test_gait_guard_recognises_relative_direction_only_when_tracking():
+    import io
+
+    for mode in ("watch", "true"):
+        with given(map_frame, GAIT_GUARD=mode), a_node() as (m, dev):
+            m.log = map_frame.RideLog.__new__(map_frame.RideLog)
+            m.log.f, m.log.t0 = io.StringIO(), None
+            m.log.flush = lambda: None
+            dev.scans, dev.world = True, room(np.random.default_rng(137), 18000)
+            dev.at = (1., 2., 1.2)
+            dev.go(10., v=(1., 0.))
+            assert m.gait_profile.state == "walk", sight_says(m)
+            dev.go(5., v=(-1., 0.))
+            assert m.gait_profile.state == "reverse"
+            assert (mode+",reverse,") in m.log.f.getvalue()
+            assert (m.stride.w is None) == (mode == "true")
+            dev.go(5., march=True)
+            assert m.gait_profile.state == "steps_no_travel"
+            dev.scans = False
+            dev.go(1.0, v=(1., 0.))
+            assert m.gait_profile.state == "unknown"
+            m._new_map("new wearer")
+            assert m.gait_profile.reference is None
 
 
 def test_the_wearers_stride_is_not_learned_from_a_sliding_tunnel_pose():

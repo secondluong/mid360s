@@ -8,6 +8,7 @@ keeps those points and later reconnects only append the remainder.
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from typing import Optional, Tuple
 
 import numpy as np
@@ -26,25 +27,26 @@ class VoxelMap:
         self.traj_min_step = float(traj_min_step)
         self.max_traj = int(max_traj)
         self._lock = threading.Lock()
-        self._keys: dict = {}
-        self._order: list = []
+        # FIFO eviction and arbitrary ACKs must both be cheap. Rebuilding
+        # the full order list on every ACK stalled large map transfers.
+        self._keys = OrderedDict()
         self._traj: list = []
         self._last_traj: Optional[Tuple[float, float, float]] = None
 
     def clear(self) -> None:
         with self._lock:
             self._keys.clear()
-            self._order.clear()
             self._traj.clear()
             self._last_traj = None
 
-    def add_points(self, xyz: np.ndarray) -> np.ndarray:
-        """Insert world-frame points. Returns newly occupied voxel centers."""
+    def add_points(self, xyz: np.ndarray, *, return_added=True) -> Optional[np.ndarray]:
+        """Insert world-frame points. Optionally return newly occupied centers."""
         if xyz is None or len(xyz) == 0:
             return np.zeros((0, 3), dtype=np.float32)
         pts = np.asarray(xyz, dtype=np.float32).reshape(-1, 3)
         finite = np.isfinite(pts).all(axis=1)
-        pts = pts[finite]
+        if not finite.all():
+            pts = pts[finite]
         if len(pts) == 0:
             return np.zeros((0, 3), dtype=np.float32)
 
@@ -52,7 +54,7 @@ class VoxelMap:
         ijk = np.unique(np.floor(pts * inv).astype(np.int32), axis=0)
         added = []
         with self._lock:
-            for key in map(tuple, ijk):
+            for key in map(tuple, ijk.tolist()):
                 if key in self._keys:
                     continue
                 center = (
@@ -61,13 +63,12 @@ class VoxelMap:
                     (key[2] + 0.5) * self.voxel,
                 )
                 self._keys[key] = center
-                self._order.append(key)
-                added.append(center)
-            overflow = len(self._order) - self.max_points
-            if overflow > 0:
-                for old in self._order[:overflow]:
-                    self._keys.pop(old, None)
-                del self._order[:overflow]
+                if return_added:
+                    added.append(center)
+            for _ in range(len(self._keys) - self.max_points):
+                self._keys.popitem(last=False)
+        if not return_added:
+            return None
         if not added:
             return np.zeros((0, 3), dtype=np.float32)
         return np.asarray(added, dtype=np.float32)
@@ -84,15 +85,15 @@ class VoxelMap:
             return 0
         inv = 1.0 / self.voxel
         ijk = np.floor(pts * inv + 1e-3).astype(np.int32)
-        keys = {tuple(int(v) for v in row) for row in ijk}
+        return self.discard_keys(map(tuple, ijk.tolist()))
+
+    def discard_keys(self, keys) -> int:
+        """Remove exactly the voxel keys that were acknowledged."""
         with self._lock:
             before = len(self._keys)
             for key in keys:
                 self._keys.pop(key, None)
-            removed = before - len(self._keys)
-            if removed:
-                self._order = [k for k in self._order if k in self._keys]
-            return removed
+            return before - len(self._keys)
 
     def add_pose(self, x: float, y: float, z: float) -> bool:
         p = (float(x), float(y), float(z))
@@ -119,8 +120,8 @@ class VoxelMap:
         chosen = []
         pts = []
         with self._lock:
-            for key in reversed(self._order):
-                if key in skip or key not in self._keys:
+            for key in reversed(self._keys):
+                if key in skip:
                     continue
                 chosen.append(key)
                 pts.append(self._keys[key])
