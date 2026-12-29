@@ -90,7 +90,7 @@ from std_msgs.msg import Bool, Header, String
 
 from cloud_fields import cloud_array as cloud_xyz, columns, records
 from elevator import G, RideDetector
-from fusion import HEIGHT_CONFLICT, Fusion, ImuClock, age_ms, decide
+from fusion import HEIGHT_CONFLICT, HEIGHT_DRIFT, Fusion, ImuClock, OpenHeight, age_ms, decide
 from node_kill import kill_node
 from pace import STRIDE_M, GaitProfile, Pace, Shake, Stride
 from sight import BLIND_M, Paces, Sight, find_wide, range_counts
@@ -121,6 +121,7 @@ TUNNEL_RETURN = os.environ.get("MAP_TUNNEL_RETURN", "true") != "false"
 ADAPTIVE_PACE = os.environ.get("MAP_ADAPTIVE_PACE", "watch").lower()
 GAIT_GUARD = os.environ.get("MAP_GAIT_GUARD", "watch").lower()
 LOOP_GUARD = os.environ.get("MAP_LOOP_GUARD", "watch").lower()
+SHAFT_RETURN = os.environ.get("MAP_SHAFT_RETURN", "true").lower() == "true"
 TRANSIENT_GUARD = os.environ.get("MAP_TRANSIENT_GUARD", "watch").lower()
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
 ALONG_WALLS = ACT and os.environ.get("MAP_ALONG_WALLS", "false") == "true"   # off: see _along_walls
@@ -241,6 +242,7 @@ REFIT_CLOUDS = 100     # scans after that for the second, finer fit (10 s of wal
 REFIT_SHIFT_M = 2.5    # the first fit can leave 4° of turn, and that is 1.5 m after 10 s of walking
 REFIT_TURN_DEG = 3.0
 REFIT_WIDE_DEG = 6.0
+LIFT_FIT_MAX_S = 5.0   # do not apply a late solution to a wearer already well past the lobby
 TOP_CELL = 0.2         # m, the grid the ceiling's height is remembered on
 TOP_MIN = 200          # ceiling cells seen both times, for the height to be taken from them
 TOP_SPREAD_M = 0.15    # and half of them within this of each other
@@ -935,10 +937,10 @@ class Climb:
         return self.z - self.pose_z if self.z is not None and self.pose_z is not None else 0.0
 
 
-def wall_cells(xyz, z):
+def wall_cells(xyz, z, upper=1.5):
     """Grid cells (packed) with a point in the band around a sensor at height z:
     walls and furniture, not the floor or the ceiling."""
-    xy = xyz[(xyz[:, 2] > z + 0.2) & (xyz[:, 2] < z + 1.5), :2]
+    xy = xyz[(xyz[:, 2] > z + 0.2) & (xyz[:, 2] < z + upper), :2]
     ij = np.floor(xy / CELL).astype(np.int64) + (1 << 30)
     return np.unique((ij[:, 0] << 32) | ij[:, 1])
 
@@ -1008,6 +1010,7 @@ class Floor:
         self.tried = None      # and the one whose frame was last laid on it, or was to be and would not fit
         self.cells = set()     # where its walls are
         self.top = {}          # cell → ceiling height
+        self.band = set()      # narrow walls for independent lift checks
 
     def add(self, xyz, z, inst=None, at=None, cells=None):
         """A scan (map frame) taken on this floor with the device at height z,
@@ -1120,7 +1123,7 @@ def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M,
     Turns out to wide_deg are tried only when that found nothing, or its best
     was the last turn it tried: after three rides and two other floors the
     heading came back 7.5° out, and a search to 5° stopped at 5.0°. Each turn
-    costs 30 ms on an A55 with every callback waiting, so not always.
+    costs about 30 ms on an A55, so not always.
     """
     n = int(2 * FLOOR_HALF_M / CELL)
     lo = np.floor((np.asarray(pivot, np.float64) - FLOOR_HALF_M) / CELL) * CELL   # on the cells' own grid
@@ -1216,6 +1219,99 @@ def ambiguous_floor(floors, chosen, walls, here, found):
     pivot = np.asarray(here[:2])
     moved = (walls-pivot) @ np.array([[c, s], [-s, c]]) + pivot + (dx, dy)
     return any(may_fit(f.cells, moved, pivot, CELL) >= max(FLOOR_FIT, fit-0.06) for f in rivals)
+
+
+def returning_shaft(landings, boarding, z, floors):
+    """Potential return to a previously ridden floor, not proof of car
+    identity. Use the unpinned height and the position before the ride."""
+    if boarding is None or len(floors) != 1:
+        return None
+    floor = floors[0]
+    if floor.seen < WALKED_SEEN or abs(floor.level-z) > .7 or not floor.band:
+        return None
+    nearby = [p for p in landings if abs(p[2]-z) < LANDING_SAME_M and
+              math.dist(p[:2], boarding[:2]) < BANK_M]
+    if len(nearby) != 1 or abs(nearby[0][2]-z) > .7:
+        return None
+    old = nearby[0]
+    if REFIT_SHIFT_M < math.dist(old[:2], boarding[:2]) < LANDING_NEAR_M:
+        return tuple(boarding[:2]), tuple(old[:2])
+
+
+def shaft_fit(band, xyz, here, shaft, previous=None):
+    """Only walls propose a rigid motion. The shaft may veto it, never
+    supply it. No snapping to a shaft, no floor change, no Z or tilt."""
+    current, old = shaft
+    mask = (xyz[:, 2] > here[2]+.2) & (xyz[:, 2] < here[2]+.85)
+    walls = thin(xyz[mask])[:, :2]
+    check = LoopCheck()
+    fit = find_floor(band, walls, here[:2], 14., LoopCheck.REACH, 1., check=check)
+    yaw, dx, dy, overlap = fit
+    move = shift_frame(IDENTITY, yaw, here, (dx, dy, 0.))
+    car = move_point(move, *current, 0.)[:2]
+    gap = math.dist(old, car)
+    status = check.status
+    if status == "unique":
+        if check.cells < 300 or overlap < WALKED_FIT or check.score < .70:
+            status = "weak"
+        elif gap > 1.0 or math.hypot(dx, dy) > LANDING_NEAR_M:
+            status = "shaft_mismatch"
+        elif previous is None:
+            status = "pending"
+        else:
+            pivot, first = previous
+            prior = shift_frame(IDENTITY, first[0], pivot, (first[1], first[2], 0.))
+            if (math.dist(pivot[:2], here[:2]) < .45 or abs(pivot[2]-here[2]) > .35
+                    or abs(first[0]-yaw) > math.radians(2.)
+                    or math.dist(move_point(prior, *here), move_point(move, *here)) > .35
+                    or math.dist(move_point(prior, *current, 0.)[:2], car) > .35):
+                status = "disagree"
+            else:
+                status = "confirmed"
+    return status, fit, (check.cells, check.score, check.rival, gap)
+
+
+def distant_floor(floors, z):
+    """Diagnostic only. No tie-breaking between well observed storeys."""
+    known = [f for f in floors if f.seen >= WALKED_SEEN and abs(f.level-z) < 4.5]
+    if len(known) == 1 and abs(known[0].level-z) >= ARRIVE_M and known[0].band:
+        return known[0]
+
+
+def distant_fit(floor, windows):
+    """A hypothesis, never a map transform. Require two disjoint views and
+    independent ceiling evidence. Even exact matches may be on other floors."""
+    estimates = []
+    for here, xyz in windows:
+        walls = xyz[(xyz[:, 2] > here[2]+.2) & (xyz[:, 2] < here[2]+.85), :2]
+        check = LoopCheck()
+        yaw, dx, dy, fit = find_floor(floor.band, walls, here[:2], 8., LoopCheck.REACH, 1., check=check)
+        if check.status != "unique":
+            return (check.status,)
+        if fit < WALKED_FIT or check.cells < 300:
+            return ("weak",)
+        move = shift_frame(IDENTITY, yaw, here, (dx, dy, 0.))
+        xyz = xyz @ np.asarray(q_matrix(move[0]), np.float32).T + np.asarray(move[1], np.float32)
+        keys, top = top_cells(xyz, here[2])
+        gaps = [floor.top[k]-v for k, v in zip(keys.tolist(), top.tolist()) if k in floor.top]
+        if len(gaps) < TOP_MIN:
+            return ("no_ceiling",)
+        lo, dz, hi = np.percentile(gaps, [25, 50, 75])
+        # A looser spread than for committing a single fit; require agreement
+        # between views instead. Never substitute the wearer's former height.
+        if hi-lo > .25 or abs(dz-(floor.level-here[2])) > .35:
+            return ("ceiling",)
+        estimates.append((move, yaw, dz, fit))
+    (first, a, u, p), (second, b, v, q) = estimates
+    start, end = windows[0][0], windows[1][0]
+    if math.hypot(end[0]-start[0], end[1]-start[1]) < 2.:
+        return ("stationary",)
+    # Compare at a common pivot, not the two local translations.
+    x, y, _ = move_point(first, *end)
+    xx, yy, _ = move_point(second, *end)
+    if math.hypot(x-xx, y-yy) > .3 or abs(a-b) > math.radians(2.) or abs(u-v) > .15:
+        return ("disagree",)
+    return ("candidate", math.degrees(b), xx-end[0], yy-end[1], (u+v)/2, min(p, q))
 
 
 def at_lidar_height(xyz, z):
@@ -1360,9 +1456,10 @@ class RideLog:
 
 class MapFrame:
     out_m = CAR_OUT_M   # the lidar reaching further than this, the device is not in a lift car (_car_seen)
-    in_thread = True    # the map is looked for out of smoke in a thread of its own (_find_the_map); the tests wait for it
+    in_thread = False   # offline geometry fixtures have neither a ROS lock nor callback threads
 
     def __init__(self):
+        self.in_thread = True
         self.lock = threading.Lock()
         self.det = RideDetector(car_max_m=CAR_MAX_M)
         self.log = RideLog(LOG_DIR) if LOG_DIR else None
@@ -1381,6 +1478,9 @@ class MapFrame:
         self.sight = Sight()   # whether the lidar sees anything (on_scan)
         self.fusion = Fusion()
         self.wall_history = WallHistory()
+        self.open_height = OpenHeight()
+        self.distant = None
+        self.band_budget = 80000
         self.scan_mono = None
         self.imu_clock = ImuClock()
         self.paces = Paces()   # the wearer's steps (on_imu)
@@ -1409,6 +1509,7 @@ class MapFrame:
         self.landings = []     # [x, y, z] of the device wherever a lift ride began or ended (_landing)
         self.landed = None     # the one the last ride ended at, if it was not known before
         self.stop = None       # the one the last ride ended at, until stairs are walked (_on_one_floor)
+        self.boarding = self.shaft = None
         self.stairs = None     # when they last were, and what self.stop was until then (_no_stairs)
         self.fresh = None      # a map just begun, until it has been levelled (_begun): when, where, scans kept
         self.fresh_due = LEVEL_NEW   # the next pose begins one
@@ -1467,6 +1568,9 @@ class MapFrame:
         """Keep the map and learned stride, not motion across missing samples."""
         previous = self.fusion
         self.fusion = Fusion()
+        self.open_height.break_walk()
+        self.boarding = self.shaft = None
+        self.distant = None
         if event == "gap":
             # An IMU stall says nothing about whether the view cleared.
             self.fusion.view, self.fusion.view_state = previous.view, previous.view_state
@@ -1832,6 +1936,8 @@ class MapFrame:
         self._car_seen()
         last = self.last
         glass = bool(self.det.seen)
+        self.shaft = None
+        self.boarding = None if glass else (last["x"], last["y"])
         if glass:
             # Held from where the first push ended: Point-LIO's pose has been the car's and the shaft's
             # since (27° off the vertical 2 s on, on the ride recorded), and goes on so in the next one.
@@ -2493,6 +2599,8 @@ class MapFrame:
         if (evidence and evidence.tunnel and rh.check.conflict and rh.last is not None
                 and -0.2 <= self.imu_t-rh.last < 1.2):
             evidence = evidence._replace(conflict=evidence.conflict | HEIGHT_CONFLICT)
+        if evidence and self.open_height.risk:
+            evidence = evidence._replace(conflict=evidence.conflict | HEIGHT_DRIFT)
         quality = decide(evidence) if evidence else None
         pdr = sm.get("pdr") if sm and state == "blind" and SMOKE_PDR else None
         if pdr and not pdr.stop and not self._imu_continuous(sm):
@@ -2681,7 +2789,8 @@ class MapFrame:
             return
         here = self.bridge or self.last
         known = len(self.landings)
-        at = self._landing(here["x"], here["y"], self.ride_z0 + dh)
+        raw_arrival = self.ride_z0 + dh
+        at = self._landing(here["x"], here["y"], raw_arrival)
         self.landed = at if len(self.landings) > known else None   # where it is, is still to be fitted (_lay_on)
         self.stop = at
         self.steps.clear()
@@ -2691,6 +2800,11 @@ class MapFrame:
         self.arriving = near if near and near.cells else None
         self.beside = sorted((f for f in self.floors if f is not self.arriving and f.cells
                               and abs(f.level - z) < ARRIVE_M), key=lambda f: abs(f.level - z))
+        self.shaft = None
+        if (SHAFT_RETURN and self.landed is None and self.arriving and not self.beside and abs(dh) >= 2.
+                and getattr(self, "boarding", None) and not self.open_height.risk):
+            self.shaft = returning_shaft(self.landings, self.boarding, raw_arrival, [self.arriving])
+        self.boarding = None
         b = self.bridge
         if b:
             b["z"] = z
@@ -2989,8 +3103,10 @@ class MapFrame:
             elif self.fresh:
                 if stamp - self.fresh["t"] >= NEW_LEVEL_S:
                     held_back = self._begun()
-            elif KEEP_LEVEL and stamp - self.level_t >= LEVEL_EVERY_S:
+            elif (KEEP_LEVEL and stamp - self.level_t >= LEVEL_EVERY_S
+                  and not (self.refit and self.refit.get("matching"))):
                 # While scans are held back to be fitted too (self.refit): see _keep_level.
+                # Only defer the tilt during the actual search, not while collecting scans.
                 self.level_t = stamp
                 self._keep_level()
             self._tunnel_height(stamp, (p.x, p.y, p.z))
@@ -3093,8 +3209,20 @@ class MapFrame:
             self._level(lv["tied"])
             self.steps.clear()   # the frame was not level until now: no height for path in it (_on_one_floor)
             floors = ([self.arriving] if self.arriving else []) + self.beside
+            if getattr(self, "log", None) and self.imu_t is not None:
+                here = move_point(self.T, *raw_xyz)
+                self.log.row("arrive1", self.imu_t, self.frame, self.inst, *here, len(floors), len(lv["clouds"]))
+                if self.open_height.risk and LOOP_GUARD in ("watch", "true"):
+                    old = distant_floor(self.floors, here[2])
+                    if old is not None:
+                        plan = Floor(old.level)
+                        plan.band = old.band.copy()
+                        plan.top = old.top.copy()
+                        self.distant = (self.fusion, self.log, plan, self.imu_t, [])
             if floors and lv["clouds"]:
-                self._back_on_floor(floors, np.concatenate(lv["clouds"][-FLOOR_CLOUDS:]), raw_xyz, lv.get("shift", FLOOR_SHIFT_M))
+                self._back_on_floor(floors, np.concatenate(lv["clouds"][-FLOOR_CLOUDS:]), raw_xyz,
+                                    lv.get("shift", FLOOR_SHIFT_M), getattr(self, "shaft", None))
+            self.shaft = None
             self.arriving, self.beside = None, []
             if ALONG_WALLS and self.refit is None and self._walls_run() is not None:
                 # No floor drawn before to lay the frame on: turned to the way the walls run (_along_walls).
@@ -3277,7 +3405,7 @@ class MapFrame:
                           "(%.1f° since the start)", said,
                           math.degrees(math.atan(math.hypot(self.leaned[0], self.leaned[1]))))
 
-    def _back_on_floor(self, floors, xyz, raw_xyz, shift_m=FLOOR_SHIFT_M):
+    def _back_on_floor(self, floors, xyz, raw_xyz, shift_m=FLOOR_SHIFT_M, shaft=None):
         """A lift has brought the device to a floor it mapped before: lay the
         new instance's frame on that map. floors: the one at this height, and
         those it may be instead (_which_floor), nearest first.
@@ -3293,34 +3421,185 @@ class MapFrame:
         here = move_point(self.T, *raw_xyz)
         for floor in floors:
             floor.tried = self.inst   # here and in _fit_again, and no more (_drawn_before)
-        floor, found = self._which_floor(floors, xyz, here, shift_m)
-        self.refit = {"floor": floor, "clouds": [], "pivot": here}
-        if found is None or self._lay_on(floor, xyz, here, None, shift_m, False, found=found) is None:
-            self.refit["floors"] = floors   # which of them it is, is still to be seen (_fit_again)
+        self._lift_fit(floors, xyz, here, shift_m, shaft=shaft)
+
+    def _lift_fit(self, floors, xyz, here, shift_m, again=None, header=None, shaft=None):
+        """Two searches after a lift. The first aligns the lobby; the second
+        uses the next ten seconds. Keep odometry, IMU and visibility live
+        during both FFT searches. Only the commit touches the live map."""
+        job = self.refit = {"matching": True, "clouds": []}
+        record = getattr(self, "log", None) and self.imu_t is not None
+        first = again is None
+        broad = first or "floors" in again
+        if not first:
+            shaft = again.get("shaft")
+        reports = [] if record else None
+        comparison = None
+
+        def search(plans):
+            nonlocal comparison
+            if shaft:
+                plan = plans[0]  # exactly one candidate, checked at arrival
+                if not first:
+                    comparison = shaft_fit(plan.band, xyz, here, shaft, again["previous"])
+                    return plan, comparison[1] if comparison[0] == "confirmed" else None
+                check = LoopCheck()
+                walls = xyz[(xyz[:, 2] > here[2]+.2) & (xyz[:, 2] < here[2]+1.5), :2].astype(np.float64)
+                found = self._measure_floor(plan, walls, here, (FLOOR_TURN_DEG, FLOOR_WIDE_DEG, .5),
+                                            shift_m, "lift", reports, check=check)
+                # A clipped solution on the first view must not drag the
+                # second one towards it. Verify both in the original frame.
+                if check.status == "boundary" and check.rival > check.score + LoopCheck.MARGIN:
+                    comparison = shaft_fit(plan.band, xyz, here, shaft)
+                    return plan, None
+                return plan, found
+            if broad:
+                return self._which_floor(plans, xyz, here, shift_m, reports)
+            walls = xyz[(xyz[:, 2] > here[2]+0.2) & (xyz[:, 2] < here[2]+1.5), :2].astype(np.float64)
+            turns = (REFIT_TURN_DEG, REFIT_WIDE_DEG, 0.25)
+            return plans[0], self._measure_floor(plans[0], walls, here, turns, shift_m, "refit", reports)
+
+        def commit(floor, found, correction=None, wall_direction=None):
+            if reports and self.log:
+                for report in reports:
+                    self.log.row("loop1", self.imu_t, self.frame, self.inst, *report)
+            if comparison:
+                status, candidate, stats = comparison
+                if self.log:
+                    self.log.row("shaft1", self.imu_t, self.frame, self.inst, status, *shaft[0], *shaft[1],
+                                 *here, math.degrees(candidate[0]), *candidate[1:], *stats)
+                if status == "confirmed":
+                    correction = ((0., 0., 0.), "independent horizontal views only")
+            move = None
+            if found is not None:
+                move = self._lay_on(floor, xyz, here, None, shift_m, not first, found=found,
+                                    correction=correction)
+                if not first and broad and move is None and ALONG_WALLS:
+                    if self.in_thread:
+                        move = self._apply_wall_run(again["pivot"], wall_direction)
+                    else:
+                        move = self._along_walls(again["pivot"], xyz, here)
+            pending = job["clouds"]
+            if first:
+                if move is not None and pending:
+                    R = np.asarray(q_matrix(move[0]), np.float32).T
+                    d = np.asarray(move[1], np.float32)
+                    pending = [scan @ R + d for scan in pending]
+                self.refit = {"floor": floor, "clouds": pending, "pivot": here}
+                if comparison:
+                    self.refit.update(shaft=shaft, previous=(here, comparison[1]) if comparison[0] == "pending" else None,
+                                      owner=self.fusion, observed=self.imu_t)
+                if move is None:
+                    self.refit["floors"] = floors
+            else:
+                self.refit = None
+            return move
+
+        def cloud(move):
+            pts = np.concatenate([xyz] + job["clouds"]) if job["clouds"] else xyz
+            if move is not None:
+                pts = pts @ np.asarray(q_matrix(move[0]), np.float32).T + np.asarray(move[1], np.float32)
+            return xyz_cloud(header, thin(pts))
+
+        if not self.in_thread:
+            move = commit(*search(floors))
+            return None if first else cloud(move)
+
+        # Only immutable geometry goes to the worker. An old job must
+        # never change a new map, another ride, or a restarted sensor epoch.
+        frame, inst, fusion, transform = self.frame, self.inst, self.fusion, self.T
+        plans = []
+        for floor in floors:
+            plan = Floor(floor.level)
+            plan.cells = floor.cells.copy()
+            plan.top = floor.top.copy()
+            if shaft:
+                plan.band = floor.band.copy()
+            plans.append(plan)
+        started = time.monotonic()
+
+        def current():
+            return (self.frame == frame and self.inst == inst and self.fusion is fusion
+                    and not (self.bridge or self.lost or self.smoke or self.leaving)
+                    and self.ride_z0 is None)
+
+        def run():
+            try:
+                plan, found = search(plans)
+                correction = wall_direction = None
+                if found is not None and not comparison:
+                    if found[3] >= FLOOR_FIT:
+                        correction = self._floor_correction(plan, xyz, here, found, not first, True)
+                    elif not first and broad and ALONG_WALLS:
+                        wall_direction = wall_run(at_lidar_height(xyz, here[2]), here[:2])
+                with self.lock:
+                    if self.refit is not job:
+                        return
+                    now = time.monotonic()
+                    elapsed = now - started
+                    reason = ("epoch" if not current() else "transform" if self.T is not transform else
+                              "tunnel" if self.tunnel.inside else "timeout" if elapsed > LIFT_FIT_MAX_S else
+                              "blind" if self.sight.blind else None)
+                    if not reason:
+                        quality = decide(self._evidence(now, "clear"))
+                        if quality.level == "lost":
+                            reason = quality.reason
+                    if reason:
+                        self.refit = None
+                        if self.log and self.imu_t is not None:
+                            self.log.row("fit_skip1", self.imu_t, frame, inst, "lift" if first else "refit",
+                                         elapsed, reason)
+                        rospy.logwarn("[map-frame] discarded outdated lift fit (%.2f s)", elapsed)
+                        return
+                    if self.log and self.imu_t is not None:
+                        self.log.row("fit1", self.imu_t, frame, inst, "lift" if first else "refit",
+                                     elapsed, len(job["clouds"]))
+                    move = commit(floors[plans.index(plan)], found, correction, wall_direction)
+                if not first:
+                    msg = cloud(move)
+                    with self.lock:
+                        if current():
+                            self.pub_cloud.publish(msg)
+            except Exception as exc:
+                with self.lock:
+                    if self.refit is job:
+                        self.refit = None
+                rospy.logwarn("[map-frame] lift floor search failed: %r", exc)
+
+        job["worker"] = threading.Thread(target=run, name="lift-fit", daemon=True)
+        job["worker"].start()
 
     def _floor_match(self, floor, walls, here, turns, shift_m, source, threshold=FLOOR_FIT):
         """None means a plausible but unsafe loop. Do not skip straight
         to a different storey: wait for more of the floor to come into view."""
-        turn_deg, wide_deg, step_deg = turns
         record = getattr(self, "log", None) and self.imu_t is not None
-        check = LoopCheck() if LOOP_GUARD == "true" or (LOOP_GUARD == "watch" and record) else None
-        found = find_floor(floor.cells, walls, here[:2], turn_deg, shift_m, step_deg, wide_deg, check=check)
+        reports = [] if record else None
+        found = self._measure_floor(floor, walls, here, turns, shift_m, source, reports, threshold)
         self.raw_mono = time.monotonic()  # callbacks waited while fitting
+        for report in reports or ():
+            self.log.row("loop1", self.imu_t, self.frame, self.inst, *report)
+        return found
+
+    @staticmethod
+    def _measure_floor(floor, walls, here, turns, shift_m, source, reports, threshold=FLOOR_FIT, check=None):
+        turn_deg, wide_deg, step_deg = turns
+        if check is None and (LOOP_GUARD == "true" or (LOOP_GUARD == "watch" and reports is not None)):
+            check = LoopCheck()
+        found = find_floor(floor.cells, walls, here[:2], turn_deg, shift_m, step_deg, wide_deg, check=check)
         if check is None:
             return found
         yaw, dx, dy, fit = found
         status = check.status if fit >= threshold else "no_fit"
-        if record:
-            self.log.row("loop1", self.imu_t, self.frame, self.inst, source, LOOP_GUARD,
-                         status, floor.level, *here, math.degrees(yaw), dx, dy, fit,
-                         check.cells, check.score, check.rival)
+        if reports is not None and LOOP_GUARD != "false":
+            reports.append((source, LOOP_GUARD, status, floor.level, *here, math.degrees(yaw), dx, dy, fit,
+                            check.cells, check.score, check.rival))
         if LOOP_GUARD == "true" and status not in ("unique", "no_fit"):
             rospy.logwarn("[map-frame] %s loop deferred: %s, support %.2f vs %.2f",
                           source, status, check.score, check.rival)
             return None
         return found
 
-    def _which_floor(self, floors, xyz, here, shift_m):
+    def _which_floor(self, floors, xyz, here, shift_m, reports):
         """Of floors, nearest in height first, the first whose walls are the
         ones seen: (it, where find_floor has them). Failing one, the first.
         A vetoed placement returns (floor, None), not an unseen floor.
@@ -3344,7 +3623,8 @@ class MapFrame:
             reach = shift_m + math.radians(FLOOR_WIDE_DEG) * 0.5 * FLOOR_HALF_M
             if first is not None and may_fit(floor.cells, walls, here[:2], reach) < FLOOR_FIT:
                 continue
-            found = self._floor_match(floor, walls, here, (FLOOR_TURN_DEG, FLOOR_WIDE_DEG, 0.5), shift_m, "lift")
+            found = self._measure_floor(floor, walls, here, (FLOOR_TURN_DEG, FLOOR_WIDE_DEG, 0.5),
+                                        shift_m, "lift", reports)
             if found is None:
                 return floor, None
             if found[3] >= FLOOR_FIT:
@@ -3404,13 +3684,11 @@ class MapFrame:
         if rf.get("join"):
             # Not fitted yet (_joined): as far and as wide as the first time.
             T = self._lay_on(rf["floor"], xyz, here, (FLOOR_TURN_DEG, FLOOR_WIDE_DEG, 0.5), rf["join"], True, level=False)
-        elif rf.get("floors"):
-            # None of them the first time, by what was in view beside the lift: as wide again, by all seen since.
-            floor, found = self._which_floor(rf["floors"], xyz, here, REFIT_SHIFT_M)
-            T = None if found is None else self._lay_on(floor, xyz, here, None, REFIT_SHIFT_M, True, found=found)
-            if found is not None and T is None and ALONG_WALLS:
-                # None of them, or not where it was drawn: turned as on a floor not drawn before.
-                T = self._along_walls(rf["pivot"], xyz, here)
+        elif "pivot" in rf:
+            if "shaft" in rf and (rf["previous"] is None or rf["owner"] is not self.fusion
+                                  or self.imu_t is None or not 4 <= self.imu_t-rf["observed"] <= 14):
+                return xyz_cloud(header, thin(xyz))
+            return self._lift_fit(rf.get("floors") or [rf["floor"]], xyz, here, REFIT_SHIFT_M, rf, header)
         elif rf.get("walked"):
             T = self._walked_back(rf, xyz, here)
         elif "along" in rf:
@@ -3514,9 +3792,12 @@ class MapFrame:
         they run; where none of those at this height fits, this is done after
         all (_fit_again).
         """
-        want = self._walls_run()
         got = wall_run(at_lidar_height(xyz, here[2]), here[:2])
         self.raw_mono = time.monotonic()   # that Point-LIO was not heard meanwhile is this node's doing (tick)
+        return self._apply_wall_run(pivot, got)
+
+    def _apply_wall_run(self, pivot, got):
+        want = self._walls_run()
         if want is None or got is None or got[1] < RUN_SHARP or got[2] < RUN_NEXT:
             rospy.loginfo("[map-frame] which way the walls run on this floor is not clear enough to turn the map "
                           "by (%s) — heading left as the ride gave it",
@@ -3613,7 +3894,22 @@ class MapFrame:
                 old = old @ np.asarray(q_matrix(T[0]), np.float32).T + np.asarray(T[1], np.float32)
             self._floor_at(old_z + up).add(old, old_z + up, self.inst)
 
-    def _lay_on(self, floor, xyz, here, turns, shift_m, slope, level=True, found=None):
+    @staticmethod
+    def _floor_correction(floor, xyz, here, found, slope, level):
+        """Pure geometry: the expensive ceiling sort and slope fit can run off lock."""
+        yaw, dx, dy, _ = found
+        fitted = shift_frame(IDENTITY, yaw, here, (dx, dy, 0.0))
+        moved = xyz @ np.asarray(q_matrix(fitted[0]), np.float32).T + np.asarray(fitted[1], np.float32)
+        up = floor.height_off(moved, here[2], slope)
+        by = "the ceiling"
+        # Further than 1.5 m it is some other ceiling, unless that is how far the floor itself is (_which_floor).
+        if up is None or (abs(up[0]) > 1.5 and (not level or abs(up[0] - (floor.level - here[2])) > 0.5)):
+            up, by = (floor.level - here[2], 0.0, 0.0), "the height it was walked at before"
+            if not level:
+                up, by = (0.0, 0.0, 0.0), "nothing: too little ceiling in view"
+        return up, by
+
+    def _lay_on(self, floor, xyz, here, turns, shift_m, slope, level=True, found=None, correction=None):
         """Fit map-frame points xyz, seen from here, to floor and move the
         frame by what it takes. Returns that move as a transform, or None.
         turns: (degrees tried first, degrees tried at most, step). level: with
@@ -3637,18 +3933,11 @@ class MapFrame:
             rospy.loginfo("[map-frame] this floor was mapped before, but what is seen now does not fit "
                           "it (%d%%) — left as dead reckoning has it", 100 * fit)
             return None
-        fitted = shift_frame(IDENTITY, yaw, here, (dx, dy, 0.0))
-        moved = xyz @ np.asarray(q_matrix(fitted[0]), np.float32).T + np.asarray(fitted[1], np.float32)
-        up = floor.height_off(moved, here[2], slope)
-        by = "the ceiling"
-        # Further than 1.5 m it is some other ceiling, unless that is how far the floor itself is (_which_floor).
-        if up is None or (abs(up[0]) > 1.5 and (not level or abs(up[0] - (floor.level - here[2])) > 0.5)):
-            up, by = (floor.level - here[2], 0.0, 0.0), "the height it was walked at before"
-            if not level:
-                up, by = (0.0, 0.0, 0.0), "nothing: too little ceiling in view"
+        up, by = correction or self._floor_correction(floor, xyz, here, found, slope, level)
         # The plane is given at (0, 0); the tilt is made about the device.
         px, py = here[0] + dx, here[1] + dy
         move = shift_frame(IDENTITY, yaw, here, (dx, dy, up[0] + up[1] * px + up[2] * py), up[1:])
+        self.distant = None   # don't combine observations across a placement
         self.T = (q_mul(move[0], self.T[0]), move_point(move, *self.T[1]))
         self.q_hist.clear()   # those were in the frame as it was (_orientation_for_ride)
         self.steps.clear()    # and so were these: the frame went up or down, not the device (_on_one_floor)
@@ -3666,6 +3955,9 @@ class MapFrame:
         self.gen += 1
         self.fusion = Fusion()
         self.wall_history = WallHistory()
+        self.open_height = OpenHeight()
+        self.distant = None
+        self.band_budget = 80000
         self.car = CarWalls()
         self.T = IDENTITY
         self.ride_z0 = None
@@ -3677,6 +3969,7 @@ class MapFrame:
         self.walls, self.runs, self.run_at = [], [], None
         self.inst += 1
         self.landings, self.landed, self.stop = [], None, None
+        self.boarding = self.shaft = None
         self.stairs = None
         self.fresh, self.fresh_due = None, LEVEL_NEW
         self.steps.clear()
@@ -3708,6 +4001,45 @@ class MapFrame:
 
     # ── Registered cloud ─────────────────────────────────────────────
 
+    def _watch_distant(self, msg, transform, fusion):
+        """Sample after exiting, independently of the normal fit and its timeout.
+        No publishing or waiting for the result. Only the recorder reads it."""
+        sample = cloud_xyz(msg)[::4][:2500].copy()
+        with self.lock:
+            if self.distant is None or fusion is not self.fusion:
+                return
+            owner, log, plan, start, scans = self.distant
+            t = self.imu_t
+            if (owner is not fusion or log is not self.log or self.T is not transform
+                    or not self.last or t is None or not 0 <= t-start <= 13
+                    or self.sight.blind or self.tunnel.inside or self.bridge or self.lost
+                    or self.smoke or self.ride_z0 is not None or self.leaving
+                    or (scans and not 0 < t-scans[-1][0] < .6)):
+                self.distant = None
+                return
+            here = tuple(self.last[k] for k in "xyz")
+            scans.append((t, here, sample))
+            if len(scans) < REFIT_CLOUDS:
+                return
+            self.distant = None
+            if t-start < 8:
+                return
+            frame, inst = self.frame, self.inst
+
+        def compare():
+            try:
+                half = len(scans)//2
+                windows = [(part[-1][1], thin(np.concatenate([s[2] for s in part])))
+                           for part in (scans[:half], scans[half:])]
+                result = distant_fit(plan, windows)
+                with self.lock:
+                    if self.fusion is owner and self.log is log:
+                        log.row("distant1", t, frame, inst, plan.level, *here, *result)
+            except Exception as exc:
+                rospy.logwarn("[map-frame] diagnostic lift comparison failed: %r", exc)
+
+        threading.Thread(target=compare, name="lift-watch", daemon=True).start()
+
     def on_cloud(self, msg):
         at = self.raw_xy
         reach = scan_reach(msg, *at) if at else None
@@ -3718,6 +4050,17 @@ class MapFrame:
                 self.det.add_scan(self.imu_t, reach)
                 if self.log:
                     self.log.row("s", self.imu_t, reach)
+            if ACT and not self.open_height.risk:
+                t = self.imu_t
+                last = self.last
+                if (last and t is not None and reach is not None and 0 < reach <= REACH_MAX_M
+                        and not (self.bridge or self.lost or self.ride_z0 is not None or self.late_step
+                                 or self.smoke or self.leaving or self.fresh or self.refit or self._in_tunnel(t))
+                        and self.fusion.view_state == "clear" and not self.sight.blind
+                        and -.1 <= t-last["stamp"].to_sec() < .5):
+                    self.open_height.observe(t, last["x"], last["y"], last["z"], reach)
+                elif self.open_height.samples:
+                    self.open_height.break_walk()
             # Inside the car there is nothing to map, and its height is not Point-LIO's.
             if self.bridge or self.lost or self.ride_z0 is not None or self.late_step:
                 return
@@ -3755,19 +4098,28 @@ class MapFrame:
                 rospy.loginfo("[map-frame] by a floor an earlier Point-LIO drew (%+.2f m from this height) — the scans "
                               "are held until they are fitted to it", self._drawn_before(z)[0].level - z)
                 self.refit = {"clouds": [], "walked": WALKED_TRIES, "seen": []}
+            refit = self.refit
+            watch = self.distant is not None
         if T != IDENTITY:
             move_cloud(msg, T)
-        if self.refit:
+        if watch:
+            self._watch_distant(msg, T, fusion)
+        if refit:
             # Held back until the frame has been fitted again, then sent as one.
             xyz = cloud_xyz(msg)
             with self.lock:
-                if not self.refit:
+                if self.refit is not refit or self.fusion is not fusion:
                     return
-                self.refit["clouds"].append(xyz)
+                if refit.get("matching"):
+                    if len(refit["clouds"]) < REFIT_CLOUDS:
+                        refit["clouds"].append(xyz)
+                    return
+                refit["clouds"].append(xyz)
                 if len(self.refit["clouds"]) < (RUN_CLOUDS if "along" in self.refit else REFIT_CLOUDS):
                     return
                 msg = self._fit_again(msg.header)
-            self.pub_cloud.publish(msg)
+            if msg is not None:
+                self.pub_cloud.publish(msg)
             return
         self.pub_cloud.publish(msg)
         if remember:
@@ -3788,6 +4140,12 @@ class MapFrame:
                     if self.log:
                         self.log.row("w1", stamp, self.frame, self.inst, TRANSIENT_GUARD, len(raw), len(stable))
                 floor.add(xyz, z, self.inst, at, cells)
+                if ((SHAFT_RETURN or (self.log and LOOP_GUARD in ("watch", "true"))) and not self.open_height.risk
+                        and self.band_budget > 0 and reach is not None and reach < 11):
+                    old_size = len(floor.band)
+                    narrow = wall_cells(xyz, z, .85)[:self.band_budget].tolist()
+                    floor.band.update(narrow if cells is None else cells.intersection(narrow))
+                    self.band_budget -= len(floor.band)-old_size
                 if ALONG_WALLS and (reach or 0.0) > self.out_m:
                     self._walls_seen(xyz, z)
 

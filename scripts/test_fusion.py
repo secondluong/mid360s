@@ -2,7 +2,8 @@
 
 import unittest
 
-from fusion import HEIGHT_CONFLICT, SPEED_CONFLICT, Decision, Evidence, Fusion, ImuClock, WallPace, age_ms, decide, quality_for_frame
+from fusion import (HEIGHT_CONFLICT, HEIGHT_DRIFT, SPEED_CONFLICT, Decision, Evidence, Fusion, ImuClock,
+                    OpenHeight, WallPace, age_ms, decide, quality_for_frame)
 from pace import Pace
 from replay_fusion import geometry, snapshots
 
@@ -103,6 +104,38 @@ class ImuClockTest(unittest.TestCase):
             c.accept(2.01+i/200, 2+i/200)
         self.assertTrue(c.continuous(2.12, 2.11))
         self.assertFalse(c.continuous(2.12, 1.99))
+
+
+class OpenHeightTest(unittest.TestCase):
+    @staticmethod
+    def walk(grade, turn=True, reach=16., gap=False):
+        h = OpenHeight()
+        for i in range(1201):
+            t = i/10
+            x = min(t, 60.) if turn else t
+            h.observe(t + (2 if gap and i > 600 else 0), x, t-x, t*grade, reach)
+        return h
+
+    def test_shallow_change_across_directions_is_a_warning_only(self):
+        for grade in (-.012, .012):
+            h = self.walk(grade)
+            self.assertTrue(h.risk)
+            h.break_walk()
+            self.assertTrue(h.risk)
+        self.assertFalse(self.walk(.012, turn=False).risk)
+        self.assertFalse(self.walk(.012, gap=True).risk)
+        self.assertFalse(self.walk(.012, reach=5.).risk)
+        for grade in (0., -.14, .35):
+            self.assertFalse(self.walk(grade).risk)
+
+    def test_warning_does_not_change_xy_or_mask_sensor_loss_or_lift(self):
+        e = OK._replace(conflict=HEIGHT_DRIFT)
+        self.assertEqual(decide(e), Decision("limited", "height_drift", "lio", "unknown", "relative"))
+        self.assertEqual(decide(e._replace(phase="lift")).reason, "lift")
+        self.assertEqual(decide(e._replace(phase="align")).reason, "align")
+        self.assertEqual(decide(e._replace(sight="blind")).reason, "blind")
+        self.assertEqual(decide(e._replace(imu_ms=300)).reason, "imu")
+        self.assertEqual(decide(WALK._replace(conflict=HEIGHT_DRIFT)).horizontal, "steps")
 
 
 class FusionTest(unittest.TestCase):

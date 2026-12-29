@@ -34,6 +34,7 @@
       geometry: "环境结构约束不足", height: "高度约束不足", stale: "定位状态未更新",
       obstructed: "激光回波异常，可能被遮挡", settling: "等待激光连续稳定",
       height_conflict: "重复经过附近时高度不一致，楼层未知",
+      height_drift: "长距离行走后高度可能漂移，楼层待确认",
       conflict: "墙面测速与里程计不一致，前进距离不确定",
       axis: q.horizontal === "steps" ? "沿通道按步速推算，高度可能漂移" :
         q.horizontal === "zero_speed" ? "沿通道按静止估计，高度可能漂移" : "沿通道位移不确定",

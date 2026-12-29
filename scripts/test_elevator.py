@@ -197,6 +197,34 @@ def test_height_point_lio_sees_all_of_is_still_not_a_lift():
     assert "start" not in kinds(events) and "late" not in kinds(events), events
 
 
+def test_pickup_is_not_glass_even_if_inertial_height_keeps_growing():
+    # Only these two readings survived in the service log, not the IMU
+    # stream. Exercise both recognition paths with the conflicting pair.
+    for sign in (1., -1.):
+        det = RideDetector()
+        det._t_rough = 0.
+        sh = dict(t0=0., t1=2., pose=(0., 0., 0., 0.), v=sign, h=sign*13.17, out=1.)
+        det.add_scan(3., 2.5)
+        det.add_pose(3., 0., 0., sign*.42)
+        det.add_scan(4., 2.5)
+        det.add_pose(4., 0., 0., sign*.42)
+        assert not det._sees_out(4., sh)
+        assert det._rode_unseen(4., sh) is None
+        assert not det._sees_out(4., dict(sh, h=sign*2.1))  # held, not rising
+        assert not det._glass_motion(5., sign*2., sign*4.)  # no recent scans
+        assert not det._glass_motion(4., -sign*2., sign*4.)
+
+    class PickedUp(RideDetector):
+        def add_pose(self, t, x, y, z):
+            super().add_pose(t, x, y, min(z, .42))
+
+    # A synthetic residual speed after the handle stopped moving. The
+    # original lag-only rule declared a ride once the integral got ahead.
+    det = PickedUp()
+    events, _ = run(pushes((5, 0), (1.5, .45)), 23, lio_follows=1., det=det)
+    assert rejected(events, "height change") and det._shadow is None, events
+
+
 def test_a_short_ride_behind_glass_is_caught_when_it_stops():
     # One storey: the car slows before Point-LIO is far enough behind to tell.
     # When it has stopped, 0.9 m of the 3 m are missing from Point-LIO's height.

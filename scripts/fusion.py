@@ -1,7 +1,7 @@
 """Local pose quality and optional weighting of the tunnel speed measurement.
 
-Quality describes the observations available now, NOT accumulated position
-error. In particular, seeing walls again does not undo drift down a corridor.
+Quality is not an estimate of accumulated position error. In particular,
+seeing walls again does not undo drift down a corridor.
 The same decision function runs on the device and on recorded snapshots.
 """
 
@@ -18,6 +18,58 @@ IMU_TIMEOUT_MS = 300
 # q1 conflict mask: 0/1 keep the original meaning in old logs.
 SPEED_CONFLICT = 1
 HEIGHT_CONFLICT = 2
+HEIGHT_DRIFT = 4
+
+
+class OpenHeight:
+    """Flag sustained shallow height changes on a long open walk.
+
+    These could be real grades. Never turn them into a height measurement.
+    A change of heading helps reject a single sloping road. The flag belongs
+    to the map, not the LIO instance: a lift adds height to a suspect base.
+    """
+
+    def __init__(self):
+        self.risk = False
+        self.break_walk()
+
+    def break_walk(self):
+        self.samples = deque(maxlen=128)
+        self.legs = deque(maxlen=12)
+
+    def observe(self, t, x, y, z, reach):
+        if self.risk:
+            return
+        if not all(map(math.isfinite, (t, x, y, z, reach))):
+            self.break_walk()
+            return
+        if self.samples:
+            dt = t - self.samples[-1][0]
+            if dt < 0 or dt > .6:
+                self.break_walk()
+            elif dt < .09:
+                return
+        self.samples.append((t, x, y, z, reach))
+        if t - self.samples[0][0] < 10:
+            return
+        rows = list(self.samples)
+        # Smooth both ends over a stride, sharing the join between legs.
+        self.samples = deque(rows[-5:], maxlen=128)
+        dx, dy, dz = (median(r[i] for r in rows[-5:]) - median(r[i] for r in rows[:5])
+                      for i in (1, 2, 3))
+        distance = math.hypot(dx, dy)
+        if (len(rows) < 40 or not 7 <= distance <= 22 or abs(dz) > .025 * distance
+                or median(r[4] for r in rows) < 11):
+            self.legs.clear()
+            return
+        self.legs.append((dx/distance, dy/distance, distance, dz))
+        change = sum(r[3] for r in self.legs)
+        if (abs(change) < .8 or sum(r[2] for r in self.legs) < 90
+                or abs(change) < .8 * sum(abs(r[3]) for r in self.legs)):
+            return
+        falling_or_rising = [r for r in self.legs if r[3] * math.copysign(1., change) > .04]
+        self.risk = (len(falling_or_rising) >= 5 and
+                     any(a[0]*b[0]+a[1]*b[1] < .5 for a in falling_or_rising for b in falling_or_rising))
 
 
 class ImuClock:
@@ -206,6 +258,9 @@ def decide(e):
     xy = horizontal(e)
     if e.tunnel and e.conflict & HEIGHT_CONFLICT:
         return Decision("limited", "height_conflict", xy, "unknown",
+                        "unknown" if xy == "unknown" else "relative")
+    if e.conflict & HEIGHT_DRIFT:
+        return Decision("limited", "height_drift", xy, "unknown",
                         "unknown" if xy == "unknown" else "relative")
     if xy == "unknown":
         return Decision("limited", "geometry")

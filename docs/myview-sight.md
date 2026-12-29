@@ -62,6 +62,8 @@
 沿通道 `steps` / `zero_speed` 是在用的约束，不代表证实了移动 / 静止。`conflict` 表示墙面测速和里程计冲突。
 `height_conflict` 表示同一地图内几次经过相邻区域时，局部高差与输出高度不一致。此时 `level=limited`、
 `vertical=unknown`，不要按高度确定楼层。水平来源单独读取 `horizontal`。提示消失不代表绝对高度已经校准。
+`height_drift` 也按 `limited`、`vertical=unknown` 处理：长距离开阔行走后高度可能漂移，不能区分真缓坡与累积误差。
+不据此改坐标或楼层。此风险随地图保留，乘梯、恢复和断流等状态优先显示，之后可能再次提示。
 启用短时遮挡保护时，`obstructed`（`limited`）表示回波异常、可能被遮挡，`settling`（`recovering`）
 表示正在等待连续稳定的激光观测。两者都可能出现在 `state=clear`，不等于已失明，也不应显示为正常跟踪。
 不认识原因时按 `level` 提示即可，不能据此移动或冻结位置图标。

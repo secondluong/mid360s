@@ -344,6 +344,8 @@ def bare_node(z):
     m.tunnel = map_frame.Tunnel()
     m.T, m.bridge, m.ride_z0, m.arriving, m.beside, m.floors = IDENTITY, None, None, None, [], []
     m.landings, m.landed, m.stop, m.steps = [], None, None, collections.deque()
+    m.boarding = m.shaft = None
+    m.open_height = map_frame.OpenHeight()
     m.z_out, m.late_step, m.leaving = None, 0.0, None
     m.up, m.leaned, m.refit, m.level_t = None, [0.0, 0.0, 0.0, 0.0], None, 0.0
     m.q_hist, m.car, m.inst, m.det = collections.deque(), CarWalls(), 0, RideDetector()

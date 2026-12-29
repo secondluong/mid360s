@@ -130,6 +130,8 @@ def test_what_the_page_says_of_it():
         {"type": "sight", "state": "clear", "quality": {"level": "recovering", "reason": "settling"}},
         {"type": "sight", "state": "clear", "quality": {"level": "limited", "reason": "height_conflict",
          "vertical": "unknown", "horizontal": "steps"}, "last": {"found": True, "ago": 0}},
+        {"type": "sight", "state": "clear", "quality": {"level": "limited", "reason": "height_drift",
+         "vertical": "unknown", "horizontal": "lio"}, "last": {"found": True, "ago": 0}},
     ]
     js = """
       const THREE = require(require('path').join(require('path').dirname(process.argv[1]), 'three.min.js'));
@@ -163,6 +165,7 @@ def test_what_the_page_says_of_it():
     assert texts[12] == ("finding", "定位受限 · 激光回波异常，可能被遮挡")
     assert texts[13] == ("finding", "定位恢复中 · 等待激光连续稳定")
     assert texts[14] == ("finding", "定位受限 · 重复经过附近时高度不一致，楼层未知")
+    assert texts[15] == ("finding", "定位受限 · 长距离行走后高度可能漂移，楼层待确认")
 
 
 if __name__ == "__main__":

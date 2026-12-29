@@ -92,6 +92,8 @@ class RideDetector:
     # A car the lidar sees out of (_sees_out)
     OUT_STEADY = 0.75    # of the speed the first push left is still there: picked up, it is gone again
     OUT_QUIET_S = 1.0    # the wearer has stood still this long: on stairs nobody does
+    OUT_MIN_SHARE = 0.12  # behind glass some shaft motion must actually be visible
+    OUT_CONFIRM_S = 6.0   # after the push: don't promote an ageing IMU integral
     OUT_LAG = 0.15       # of the height by the accelerometer is missing from Point-LIO's,
     OUT_LAG_M = 1.0      # and this much at least. Recorded: 40%, and 1.0 m two seconds after the push; the
                          # same recording replayed, Point-LIO went with the car further, and 23% were missing
@@ -214,6 +216,11 @@ class RideDetector:
 
         events = []
         sh = self._shadow
+        if sh and "out" in sh and t - sh["t1"] > self.OUT_CONFIRM_S:
+            # Keep the unmatched push for suppressing a spurious opposite
+            # start, but don't integrate a pickup for another minute. A
+            # stationary hand with a small bias can acquire lift speed.
+            self._shadow = sh = None
         if sh:
             sh["v"] += u * dt
             sh["h"] += sh["v"] * dt
@@ -439,8 +446,26 @@ class RideDetector:
         a, b = sh["pose"], self._pose_at(t)
         if a is None or b is None:
             return False
-        behind = (sh["h"] - (b[3] - a[3])) * self._side(sh)
+        seen = b[3] - a[3]
+        if not self._glass_motion(t, seen, sh["h"]):
+            return False
+        # Look for actual shaft motion, not a constant offset from having
+        # picked up the device. Early decisions can still see the push.
+        # Later ones must see motion AFTER it. Allow for a brief LIO stall
+        # behind glass (the last second alone missed a recorded ride).
+        since = t-1.5 if t-sh["t1"] < .8 else max(sh["t1"], t-2.)
+        prev = self._pose_at(since)
+        if prev is None or (b[3]-prev[3])*self._side(sh) < .08:
+            return False
+        behind = (sh["h"] - seen) * self._side(sh)
         return behind > max(self.OUT_LAG_M, self.OUT_LAG * abs(sh["h"]))
+
+    def _glass_motion(self, t, seen, height):
+        # A large disagreement alone is NOT evidence for glass. In a small
+        # room a pickup gave +0.42 m of LIO versus +13.17 m integrated.
+        # Also require current scans: stale car geometry is not evidence.
+        return (seen * height > 0 and abs(seen) >= self.OUT_MIN_SHARE * abs(height)
+                and bool(self._scans) and 0 <= t-self._scans[-1][0] <= self.LIO_FRESH_S)
 
     @staticmethod
     def _side(sh):
@@ -480,7 +505,8 @@ class RideDetector:
         seen = b[3] - a[3]
         if "out" in sh:
             # Both pushes are in dh by now, so less will do than while the car was going.
-            if (dh - seen) * dh < 0 or abs(dh - seen) <= max(self.MIN_DH, self.OUT_LAG * abs(dh)):
+            if (not self._glass_motion(t, seen, dh) or (dh - seen) * dh < 0
+                    or abs(dh - seen) <= max(self.MIN_DH, self.OUT_LAG * abs(dh))):
                 return None
         elif abs(seen) > max(0.2, 0.1 * abs(dh)):
             return None
