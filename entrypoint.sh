@@ -47,9 +47,9 @@ AUX_CPUS="${AUX_CPUS:-0-3}"
 # In service nothing is recorded. The test data are the raw lidar + IMU as
 # rosbags (record_supervisor) and what the lift detector was fed (map_frame.py's
 # RideLog), for scripts/replay-walk.sh and replay_ride.py. They are recorded
-# while the :8080 settings page's "测试数据记录" is ticked: it writes 1 or 0 to
+# while MyView's "测试数据记录" is on: the relay writes 1 or 0 to
 # RECORD_TEST_FLAG, and both follow that within seconds, nothing restarted.
-# Until the box has been touched, RECORD_TEST of config/common.env says whether.
+# Until a flag is saved, RECORD_TEST of config/common.env says whether.
 export RECORD_TEST="${RECORD_TEST:-false}"
 export LIDAR_BAG_DIR="${LIDAR_BAG_DIR:-/var/lib/myview-relay/bags}"
 export RECORD_TEST_LOG_DIR="${ELEVATOR_LOG_DIR:-/var/lib/myview-relay/elevator-log}"
@@ -65,7 +65,7 @@ record_wanted() {
 if record_wanted; then
   echo "[entrypoint] test data: recording to ${LIDAR_BAG_DIR} and ${RECORD_TEST_LOG_DIR}"
 else
-  echo "[entrypoint] test data: not recording (settings page: 测试数据记录)"
+  echo "[entrypoint] test data: not recording (MyView: 测试数据记录)"
 fi
 # Lift rides: Point-LIO publishes under /pointlio/raw and map_frame.py turns
 # that into ODOM_TOPIC / the registered cloud, one map across floors.
@@ -665,7 +665,7 @@ lio_imu_supervisor() {
 
 # Raw lidar + IMU of a walk, to run it through Point-LIO again with other
 # settings (scripts/replay-walk.sh). About 175 MB a minute: for tuning, not
-# for leaving on. Recorded while the settings page's box is ticked
+# for leaving on. Recorded while MyView's recording flag is on
 # (record_wanted): looked at every few seconds, rosbag started and stopped.
 record_supervisor() {
   trap 'stop_bag_recorder; exit 0' TERM INT

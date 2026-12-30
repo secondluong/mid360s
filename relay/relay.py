@@ -69,6 +69,7 @@ from offline_buffer import OfflineRingBuffer
 
 sys.path.insert(0, os.environ.get("SCRIPTS_DIR", "/opt/myview-relay/scripts"))
 import myview_settings  # noqa: E402
+import remote_settings  # noqa: E402
 import walls  # noqa: E402
 from cloud_fields import cloud_array  # noqa: E402
 from fusion import quality_for_frame  # noqa: E402
@@ -335,7 +336,9 @@ class PoseGate:
 # drain it from a single sender thread that owns the socket.
 
 class Sender:
-    def __init__(self, offline: Optional[OfflineRingBuffer] = None, way=None, name: str = ""):
+    def __init__(self, offline: Optional[OfflineRingBuffer] = None, way=None, name: str = "",
+                 settings_reader=None):
+        self._settings_reader = settings_reader
         # name: "wifi" / "4g" where there is a sender for each uplink, "" for the one there mostly is.
         self.name = name
         self._tag = f"[relay/{name}]" if name else "[relay]"
@@ -609,6 +612,20 @@ class Sender:
 
     # ── private ──
 
+    def _read_settings(self, ws):
+        def active():
+            return self._ws is ws and not self._stop.is_set() and not self._moved
+
+        try:
+            self._settings_reader(ws, active, websocket.WebSocketTimeoutException)
+        except Exception as exc:
+            if active():
+                rospy.logwarn("%s settings connection lost: %s", self._tag, type(exc).__name__)
+        finally:
+            # The sender owns reconnect/backfill. Never close a replacement socket.
+            if active():
+                ws.shutdown()
+
     def _connect_once(self) -> bool:
         self._server, self._rides, self._leg = self._way()
         url = build_url(server=self._server)
@@ -618,9 +635,7 @@ class Sender:
             ws = websocket.create_connection(
                 url,
                 timeout=5,
-                # The hub sometimes pushes 'producer:bumped' control
-                # frames; receiving them is fine, we just ignore.
-                # No SSL config needed — server is on the LAN / loopback.
+                enable_multithread=True,  # settings replies share the pose/cloud socket
             )
             with self._ws_lock:
                 self._ws = ws
@@ -796,6 +811,9 @@ class Sender:
                     texts = ()
                 if not all(self._send_one("txt", t) for t in texts):
                     continue
+                if self._settings_reader:
+                    threading.Thread(target=self._read_settings, args=(self._ws,),
+                                     name="relay-settings", daemon=True).start()
 
             if self._sight_pending.is_set():
                 self._sight_pending.clear()
@@ -1373,7 +1391,8 @@ def main():
     if len(push) == 1:
         # No second sender now: what one left there waits for nobody.
         shutil.rmtree(lan_dir, ignore_errors=True)
-    sender = Senders(Sender(offline=offline_for(name), way=way, name=name) for name, way in push)
+    sender = Senders(Sender(offline=offline_for(name), way=way, name=name,
+                            settings_reader=remote_settings.listen) for name, way in push)
     relay = Relay(sender, session)
     sid, reason, changed_at = session.snapshot()
     if session.resumed:

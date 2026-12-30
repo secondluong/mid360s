@@ -20,7 +20,7 @@ its own. The choice is a /32 in the main table for each server pushed to, so
 the relay needs no socket options. Each uplink also gets a source-address
 table so the other one can still be probed while it is not carrying the push.
 
-The page's "测试数据记录" box is here too: a file (RECORD) that says whether
+MyView controls "测试数据记录" through a file (RECORD) that says whether
 the test data — the raw lidar + IMU as rosbags, and what the lift detector
 was fed — are being recorded. entrypoint.sh starts and stops rosbag by it and
 map_frame.py its ride log, within seconds and with nothing restarted.
@@ -56,7 +56,8 @@ ROUTE = "route.json"
 ROUTE_STATE = ".route-state.json"
 RELAY_STATUS = "relay-status.json"
 WIFI_STATUS = "wifi-status.json"    # what the host's wifi_hotspot.py has made of the hotspot asked for
-RECORD = "record-test"      # "1" / "0": the settings page's 测试数据记录; not there: RECORD_TEST of .env
+RECORD = "record-test"      # "1" / "0": MyView's 测试数据记录; fallback: RECORD_TEST
+CLOUD_FIELDS = ("cloudQuality", "cloudHz", "cloudVoxel", "cloudMaxPoints")
 
 DEFAULT_PORT = 3000
 PIN_METRIC = "50"
@@ -540,15 +541,19 @@ def server_url(s: dict, leg: Optional[str] = None) -> str:
     return f"{'wss' if s.get('secure') else 'ws'}://{host}:{port}"
 
 
+def local_push_fields(s: dict) -> dict:
+    """Keep stale :8080 forms from writing back settings managed by MyView."""
+    return {k: v for k, v in s.items() if k not in CLOUD_FIELDS and k != "recordTest"}
+
+
 def public_view(s: dict) -> dict:
-    v = dict(s)
+    v = local_push_fields(s)
     v["hasToken"] = bool(s.get("token"))
     # The hotspot's password stays on the board.
     v.pop("wifiPsk", None)
     v["hasWifiPsk"] = bool(s.get("wifiPsk"))
     v["url"] = server_url(s)
     v["urls"] = {leg: server_url(s, leg) for leg in LEGS}
-    v["cloudQualities"] = CLOUD_QUALITY
     return v
 
 

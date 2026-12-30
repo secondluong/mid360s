@@ -632,7 +632,7 @@ def build_app(hub: Hub) -> web.Application:
         return web.json_response(myview_state())
 
     async def api_myview_save(request):
-        body = await _json_body(request)
+        body = myview_settings.local_push_fields(await _json_body(request))
         saved, errors = myview_settings.save(body)
         if errors:
             return web.json_response({"ok": False, "errors": errors}, status=400)
@@ -655,19 +655,6 @@ def build_app(hub: Hub) -> web.Application:
             asyncio.get_running_loop().call_later(1.0, os.kill, 1, signal.SIGTERM)
         return web.json_response({"ok": True, "lidar": saved, "restarting": restart})
 
-    async def api_record(request):
-        """The page's 测试数据记录 box: entrypoint.sh (rosbag) and map_frame.py
-        (the ride log) follow the file this writes, within seconds."""
-        body = await _json_body(request)
-        if not isinstance(body.get("on"), bool):
-            return web.json_response({"ok": False, "error": "on 要是 true 或 false"}, status=400)
-        try:
-            myview_settings.set_record(body["on"])
-        except OSError as e:
-            return web.json_response({"ok": False, "error": f"写不了设置：{e}"}, status=500)
-        print(f"[viewer] test data recording {'on' if body['on'] else 'off'} (settings page)", flush=True)
-        return web.json_response({"ok": True, "record": myview_settings.record_view()})
-
     async def api_record_clear(request):
         body = await _json_body(request)
         loop = asyncio.get_running_loop()
@@ -675,7 +662,7 @@ def build_app(hub: Hub) -> web.Application:
         return web.json_response(dict(done, ok=True, record=myview_settings.record_view()))
 
     async def api_myview_test(request):
-        body = await _json_body(request)
+        body = myview_settings.local_push_fields(await _json_body(request))
         body.pop("enabled", None)
         candidate, errors = myview_settings.merge(body, dict(myview_settings.load(), enabled=False))
         if errors:
@@ -799,7 +786,6 @@ def build_app(hub: Hub) -> web.Application:
     app.router.add_post("/api/myview", api_myview_save)
     app.router.add_post("/api/myview/test", api_myview_test)
     app.router.add_post("/api/lidar", api_lidar_save)
-    app.router.add_post("/api/record", api_record)
     app.router.add_post("/api/record/clear", api_record_clear)
     app.router.add_get("/ws", ws_handler)
     app.router.add_static("/", STATIC_DIR, name="static")

@@ -43,7 +43,7 @@ def test_settings_saved_before_there_were_qualities():
     s, errors = ms.merge(old, ms.env_defaults())
     assert not errors
     assert s["cloudVoxel"] == 0.4 and s["cloudQuality"] == "standard"
-    # An older page (or a script) that only knows the two numbers still sets them.
+    # Older saved settings can still specify only the two numbers.
     s, errors = ms.merge({"cloudHz": 2, "cloudMaxPoints": 4000}, s)
     assert not errors and (s["cloudHz"], s["cloudMaxPoints"], s["cloudQuality"]) == (2.0, 4000, "custom")
 
@@ -67,8 +67,23 @@ def test_the_relay_starts_again_when_the_quality_changes():
     assert ms.signature(a) == ms.signature(ms.merge({"cloudQuality": "standard"}, a)[0])
 
 
-def test_the_page_is_told_the_qualities():
-    assert ms.public_view(BASE)["cloudQualities"] == ms.CLOUD_QUALITY
+def test_local_push_changes_preserve_myview_settings():
+    with tempfile.TemporaryDirectory() as d:
+        was = _a_board(d)
+        try:
+            cloud = dict(cloudQuality="custom", cloudHz=7, cloudVoxel=0.25, cloudMaxPoints=12000)
+            _, errors = ms.save(dict(BASE, **cloud))
+            assert not errors
+            ms.set_record(True)
+            stale = dict(host="10.0.0.3", recordTest=False, cloudQuality="smooth", **ms.CLOUD_QUALITY["smooth"])
+            local = ms.local_push_fields(stale)
+            assert local == {"host": "10.0.0.3"}
+            saved, errors = ms.save(local)
+            assert not errors and saved["host"] == local["host"]
+            assert {k: saved[k] for k in cloud} == cloud and ms.record_on()
+            assert set(ms.public_view(saved)).isdisjoint(set(cloud) | {"cloudQualities", "recordTest"})
+        finally:
+            _back(was)
 
 
 def _a_board(d, **env):
@@ -95,14 +110,14 @@ def _file(d, name, size, age):
     return full
 
 
-def test_the_record_box_is_what_env_says_until_it_is_touched():
+def test_recording_uses_env_until_myview_changes_it():
     with tempfile.TemporaryDirectory() as d:
         was = _a_board(d)
         try:
             assert ms.record_on() is False
             os.environ["RECORD_TEST"] = "true"
             assert ms.record_on() is True
-            ms.set_record(False)                      # unticked on the page: .env no longer says
+            ms.set_record(False)                      # MyView now overrides the default
             assert ms.record_on() is False
             assert open(ms.path(ms.RECORD)).read() == "0\n"       # entrypoint.sh and map_frame.py read this
             os.environ["RECORD_TEST"] = "false"

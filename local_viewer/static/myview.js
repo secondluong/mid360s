@@ -14,14 +14,6 @@
     both: "WiFi 推局域网服务器、4G 推公网服务器，各推各的，一路断了不影响另一路。两个服务器都要填。",
   };
   const LEGS = ["wifi", "4g"];
-  const QUALITY = { smooth: "流畅", standard: "标清", high: "高清", ultra: "超清", custom: "自定义" };
-  // Used until the board has said its own (settings.cloudQualities, myview_settings.py).
-  const QUALITIES = {
-    smooth: { cloudVoxel: 0.4, cloudHz: 2, cloudMaxPoints: 8000 },
-    standard: { cloudVoxel: 0.4, cloudHz: 5, cloudMaxPoints: 8000 },
-    high: { cloudVoxel: 0.2, cloudHz: 5, cloudMaxPoints: 20000 },
-    ultra: { cloudVoxel: 0, cloudHz: 10, cloudMaxPoints: 20000 },
-  };
   let last = null;
   let busy = false;
   // Per sender of the relay ("wifi" / "4g", or "" for the one there mostly is):
@@ -71,16 +63,6 @@
       return ["MyView 无可用网络", "off", r.reason || "WiFi 和 4G 都不可用"];
     }
     return ["MyView 连接中…", "wait", relay.lastError || r.reason || s.url];
-  }
-
-  function qualities() {
-    return (last && last.settings && last.settings.cloudQualities) || QUALITIES;
-  }
-
-  function qualityText(q) {
-    const voxel = Number(q.cloudVoxel);
-    const each = voxel > 0 ? `每帧每 ${voxel} 米留一个点` : "每帧的点全发";
-    return `${each}，每秒 ${Number(q.cloudHz)} 帧`;
   }
 
   function fmtRate(bps) {
@@ -176,11 +158,11 @@
         lines.push("推送：推送程序启动中…");
       }
       if (relay.connected) {
-        let cloud = `点云清晰度：${QUALITY[s.cloudQuality] || "自定义"}（${qualityText(s)}）`;
-        if (relay.cloudPoints != null) cloud += `，现在每帧 ${relay.cloudPoints} 点`;
+        const cloud = [];
+        if (relay.cloudPoints != null) cloud.push(`当前点云每帧 ${relay.cloudPoints} 点`);
         const one = all.length === 1 ? rate[all[0].leg || ""] : null;
-        if (one != null) cloud += `，点云流量${fmtRate(one)}`;
-        lines.push(cloud);
+        if (one != null) cloud.push(`点云流量${fmtRate(one)}`);
+        if (cloud.length) lines.push(cloud.join("，"));
       }
     }
     const hotspot = hotspotLine(st.wifi);
@@ -204,7 +186,7 @@
     }
   }
 
-  // ── test data: the 测试数据记录 box and 清除测试数据 ──
+  // ── test data: recording status and cleanup ──
 
   let recBusy = false;
 
@@ -215,12 +197,11 @@
 
   function renderRecord(r) {
     if (!r) return;
-    if (!recBusy) $("recOn").checked = !!r.on;
     $("recMinutes").textContent = r.minutes || 30;
     const state = r.on
       ? r.recording
         ? "正在记录"
-        : "已勾选，等采集程序就绪后开始记录"
+        : "已开启，等待采集程序就绪"
       : r.recording
       ? "正在停止…"
       : "没有在记录";
@@ -237,33 +218,6 @@
     $("recMsg").className = `mv-msg ${kind || ""}`;
   }
 
-  async function recPost(url, body, failed) {
-    recBusy = true;
-    $("recClear").disabled = true;
-    try {
-      const { ok, data } = await post(url, body);
-      if (!ok) {
-        setRecMsg(data.error || failed, "bad");
-        return null;
-      }
-      if (last) last.record = data.record;
-      return data;
-    } catch (e) {
-      setRecMsg(`${failed}：${e}`, "bad");
-      return null;
-    } finally {
-      recBusy = false;
-      renderRecord(last && last.record);
-    }
-  }
-
-  async function toggleRecord() {
-    const on = $("recOn").checked;
-    setRecMsg("");
-    const data = await recPost("/api/record", { on }, "没有改成");
-    if (data) setRecMsg(on ? "已开始记录测试数据，几秒内生效。" : "已停止记录测试数据。", "good");
-  }
-
   async function clearRecord() {
     const r = (last && last.record) || {};
     const kept = $("recKept").checked;
@@ -272,14 +226,26 @@
     if (r.on) ask += "\n现在正在记录：正在写的那一分钟留着，记录不会停。";
     if (!window.confirm(ask)) return;
     setRecMsg("正在清除…");
-    const data = await recPost("/api/record/clear", { kept }, "清除失败");
-    if (!data) return;
-    $("recKept").checked = false;
-    renderRecord(data.record);
-    setRecMsg(
-      `已清除 ${data.removed} 个文件，腾出 ${fmtBytes(data.freedBytes)}。` + (data.busy ? `正在写的 ${data.busy} 个文件留着。` : ""),
-      "good"
-    );
+    recBusy = true;
+    $("recClear").disabled = true;
+    try {
+      const { ok, data } = await post("/api/record/clear", { kept });
+      if (!ok) {
+        setRecMsg(data.error || "清除失败", "bad");
+        return;
+      }
+      if (last) last.record = data.record;
+      $("recKept").checked = false;
+      setRecMsg(
+        `已清除 ${data.removed} 个文件，腾出 ${fmtBytes(data.freedBytes)}。` + (data.busy ? `正在写的 ${data.busy} 个文件留着。` : ""),
+        "good"
+      );
+    } catch (e) {
+      setRecMsg(`清除失败：${e}`, "bad");
+    } finally {
+      recBusy = false;
+      renderRecord(last && last.record);
+    }
   }
 
   async function refresh() {
@@ -333,26 +299,6 @@
     $("mvTokenState").textContent = s.hasToken ? "" : " 当前未设置 Token。";
     $("mvSecure").checked = !!s.secure;
     $("mvDevice").value = s.deviceId || "";
-    $("mvHz").value = s.cloudHz != null ? s.cloudHz : 5;
-    $("mvPts").value = s.cloudMaxPoints != null ? s.cloudMaxPoints : 8000;
-    $("mvVoxel").value = s.cloudVoxel != null ? s.cloudVoxel : 0.4;
-    $("mvQuality").value = QUALITY[s.cloudQuality] ? s.cloudQuality : "custom";
-    showQuality();
-  }
-
-  // A named quality is its three numbers: they are shown, and typed only for "custom".
-  function showQuality() {
-    const name = $("mvQuality").value;
-    const q = qualities()[name];
-    if (q) {
-      $("mvHz").value = q.cloudHz;
-      $("mvPts").value = q.cloudMaxPoints;
-      $("mvVoxel").value = q.cloudVoxel;
-    }
-    ["mvHz", "mvPts", "mvVoxel"].forEach((id) => ($(id).disabled = !!q));
-    $("mvQualityNote").textContent = q
-      ? `${qualityText(q)}。越清晰 MyView 上的点云越密、出得越快，流量也越大；连上后下面会写出实际流量。`
-      : "按“高级”里的点云频率、每帧最大点数和抽稀格子发。";
   }
 
   function formBody() {
@@ -369,10 +315,6 @@
       clearToken: !$("mvToken").value.trim(),
       secure: $("mvSecure").checked,
       deviceId: $("mvDevice").value.trim(),
-      cloudQuality: $("mvQuality").value,
-      cloudHz: $("mvHz").value,
-      cloudMaxPoints: $("mvPts").value,
-      cloudVoxel: $("mvVoxel").value,
     };
   }
 
@@ -380,7 +322,7 @@
     form.querySelectorAll(".mv-err").forEach((el) => {
       el.textContent = (errors && errors[el.dataset.for]) || "";
     });
-    if (errors && (errors.deviceId || errors.cloudHz || errors.cloudMaxPoints || errors.cloudVoxel)) {
+    if (errors && errors.deviceId) {
       $("mvAdv").open = true;
     }
   }
@@ -608,11 +550,6 @@
   $("mvPskShow").addEventListener("change", () => {
     $("mvPsk").type = $("mvPskShow").checked ? "text" : "password";
   });
-  $("mvQuality").addEventListener("change", () => {
-    showQuality();
-    if ($("mvQuality").value === "custom") $("mvAdv").open = true;
-  });
-  $("recOn").addEventListener("change", toggleRecord);
   $("recClear").addEventListener("click", clearRecord);
   $("recKept").addEventListener("change", () => renderRecord(last && last.record));
   $("mvBtn").addEventListener("click", open);

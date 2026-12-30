@@ -140,7 +140,7 @@ CAR_OUT_M = 2.5        # where the lidar reaches further than this the device is
                        # 1.7 m, the lobbies before them 2.5 m and more) — unless it rode in a car that itself reached
 CAR_OVER = 1.15        # more, behind a wall that mirrors: then this many times what that car reached (MapFrame.out_m)
 LOG_DIR = os.environ.get("ELEVATOR_LOG_DIR", "")
-# The settings page's "测试数据记录" (entrypoint.sh): the file holds 1 while the
+# MyView's "测试数据记录" (entrypoint.sh): the file holds 1 while the
 # test data are to be recorded, and what the detector is fed is then kept in
 # RECORD_TEST_LOG_DIR. Looked at every few seconds; no file: RECORD_TEST.
 RECORD_FLAG = os.environ.get("RECORD_TEST_FLAG", "")
@@ -149,7 +149,7 @@ RECORD_DEFAULT = os.environ.get("RECORD_TEST", "false") == "true"
 
 
 def record_wanted(flag=None, default=None):
-    """Whether the settings page's box is ticked."""
+    """Whether test recording is enabled."""
     try:
         with open(RECORD_FLAG if flag is None else flag) as f:
             v = f.read().strip()
