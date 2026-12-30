@@ -409,8 +409,7 @@ BUSY_S = 10.0    # a recording written to this lately is still being written
 
 
 def record_on() -> bool:
-    """Whether the test data are to be recorded: as the settings page last
-    said, and until it has said anything, RECORD_TEST of .env."""
+    """MyView's recording switch, falling back to RECORD_TEST until set."""
     try:
         with open(path(RECORD), "r", encoding="utf-8") as f:
             v = f.read().strip()
@@ -484,7 +483,7 @@ def _busy(name: str, age: float) -> bool:
 
 
 def record_view() -> dict:
-    """For the settings page: whether it records, what there is, what room is left."""
+    """For MyView: whether it records, what there is, what room is left."""
     made, kept = _recordings()
     out = {
         "on": record_on(),
@@ -507,14 +506,17 @@ def clear_test_data(kept: bool = False) -> dict:
     """Delete what the test recording wrote: the bags and the ride logs, but
     not a file still being written. kept: what was put aside under keep/ too."""
     made, aside = _recordings()
-    removed = freed = busy = 0
+    removed = freed = busy = failed = 0
     for name, size, age in made + (aside if kept else []):
         if _busy(name, age):
             busy += 1
             continue
         try:
             os.remove(name)
+        except FileNotFoundError:
+            continue
         except OSError:
+            failed += 1
             continue
         removed += 1
         freed += size
@@ -528,7 +530,10 @@ def clear_test_data(kept: bool = False) -> dict:
                     pass
     print(f"[settings] test data cleared: {removed} files, {freed / 1e6:.0f} MB"
           f"{' (keep/ too)' if kept else ''}{f', {busy} still being written' if busy else ''}", flush=True)
-    return {"removed": removed, "freedBytes": freed, "busy": busy}
+    result = {"removed": removed, "freedBytes": freed, "busy": busy}
+    if failed:
+        result["failed"] = failed
+    return result
 
 
 def server_url(s: dict, leg: Optional[str] = None) -> str:

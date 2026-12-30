@@ -182,69 +182,6 @@
     if (!modal.hidden) {
       renderStatus(st);
       renderLidar(st.lidar);
-      renderRecord(st.record);
-    }
-  }
-
-  // ── test data: recording status and cleanup ──
-
-  let recBusy = false;
-
-  function fmtBytes(b) {
-    if (!(b > 0)) return "0";
-    return b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${(b / 1e6).toFixed(0)} MB`;
-  }
-
-  function renderRecord(r) {
-    if (!r) return;
-    $("recMinutes").textContent = r.minutes || 30;
-    const state = r.on
-      ? r.recording
-        ? "正在记录"
-        : "已开启，等待采集程序就绪"
-      : r.recording
-      ? "正在停止…"
-      : "没有在记录";
-    const lines = [`${state} · 已记录 ${fmtBytes(r.bytes)}（${r.files || 0} 个文件）`];
-    let disk = r.freeBytes != null ? `磁盘剩余 ${fmtBytes(r.freeBytes)}` : "";
-    if (r.keptFiles) disk = `留存的分析数据 ${fmtBytes(r.keptBytes)}（${r.keptFiles} 个文件）${disk ? " · " + disk : ""}`;
-    if (disk) lines.push(disk);
-    $("recStatus").textContent = lines.join("\n");
-    $("recClear").disabled = recBusy || !(r.files || ($("recKept").checked && r.keptFiles));
-  }
-
-  function setRecMsg(text, kind) {
-    $("recMsg").textContent = text || "";
-    $("recMsg").className = `mv-msg ${kind || ""}`;
-  }
-
-  async function clearRecord() {
-    const r = (last && last.record) || {};
-    const kept = $("recKept").checked;
-    let ask = `要删除已记录的测试数据（${fmtBytes(r.bytes)}，${r.files || 0} 个文件）吗？删了找不回来。`;
-    if (kept) ask += `\n留存的分析数据（${fmtBytes(r.keptBytes)}，${r.keptFiles || 0} 个文件）也会一起删。`;
-    if (r.on) ask += "\n现在正在记录：正在写的那一分钟留着，记录不会停。";
-    if (!window.confirm(ask)) return;
-    setRecMsg("正在清除…");
-    recBusy = true;
-    $("recClear").disabled = true;
-    try {
-      const { ok, data } = await post("/api/record/clear", { kept });
-      if (!ok) {
-        setRecMsg(data.error || "清除失败", "bad");
-        return;
-      }
-      if (last) last.record = data.record;
-      $("recKept").checked = false;
-      setRecMsg(
-        `已清除 ${data.removed} 个文件，腾出 ${fmtBytes(data.freedBytes)}。` + (data.busy ? `正在写的 ${data.busy} 个文件留着。` : ""),
-        "good"
-      );
-    } catch (e) {
-      setRecMsg(`清除失败：${e}`, "bad");
-    } finally {
-      recBusy = false;
-      renderRecord(last && last.record);
     }
   }
 
@@ -323,7 +260,7 @@
       el.textContent = (errors && errors[el.dataset.for]) || "";
     });
     if (errors && errors.deviceId) {
-      $("mvAdv").open = true;
+      $("mvDevice").focus();
     }
   }
 
@@ -340,15 +277,13 @@
   function open() {
     showErrors(null);
     setMsg("");
-    setRecMsg("");
-    $("recKept").checked = false;
     if (last) {
       fillForm(last.settings || {});
       fillLidar(last.lidar);
       renderStatus(last);
-      renderRecord(last.record);
     }
     modal.hidden = false;
+    form.scrollTop = 0;
   }
 
   function close() {
@@ -550,8 +485,6 @@
   $("mvPskShow").addEventListener("change", () => {
     $("mvPsk").type = $("mvPskShow").checked ? "text" : "password";
   });
-  $("recClear").addEventListener("click", clearRecord);
-  $("recKept").addEventListener("change", () => renderRecord(last && last.record));
   $("mvBtn").addEventListener("click", open);
   $("mvCancel").addEventListener("click", close);
   $("mvTest").addEventListener("click", testConn);

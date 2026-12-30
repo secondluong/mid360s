@@ -1,4 +1,4 @@
-"""The only settings a connected MyView may read/write over the producer WS."""
+"""Device settings and on-demand test data management over the producer WS."""
 import json
 import threading
 
@@ -38,13 +38,29 @@ def _apply(patch):
         ms.set_record(patch["recordTest"])
 
 
+def _test_data(message, request_id):
+    reply = {"type": "testData:result", "requestId": request_id, "ok": False}
+    try:
+        if message["type"] == "testData:clear":
+            if type(message.get("kept")) is not bool:
+                return reply
+            reply.update(ms.clear_test_data(kept=message["kept"]))
+            reply.setdefault("failed", 0)
+        reply.update(record=ms.record_view(), ok=True)
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return reply
+
+
 def handle(message):
-    if not isinstance(message, dict) or message.get("type") != "settings:set":
+    if not isinstance(message, dict) or message.get("type") not in ("settings:set", "testData:get", "testData:clear"):
         return None
     request_id = message.get("requestId")
     if not isinstance(request_id, str) or not 1 <= len(request_id) <= 64:
         return None
     with _lock:
+        if message["type"] != "settings:set":
+            return _test_data(message, request_id)
         try:
             _apply(message.get("settings"))
             ok = True
@@ -60,7 +76,7 @@ def listen(ws, active, timeout_error):
         ws.send(json.dumps(obj, separators=(",", ":")))
 
     last = snapshot()
-    send({"type": "settings:report", "settings": last})
+    send({"type": "settings:report", "settings": last, "testData": True})
     while active():
         try:
             raw = ws.recv()
@@ -68,7 +84,7 @@ def listen(ws, active, timeout_error):
             # The other uplink may have switched recording; cloud changes restart the relay.
             if active() and ms.record_on() != last["recordTest"]:
                 last = snapshot()
-                send({"type": "settings:report", "settings": last})
+                send({"type": "settings:report", "settings": last, "testData": True})
             continue
         if not raw or not active():
             return
@@ -80,5 +96,6 @@ def listen(ws, active, timeout_error):
             continue
         reply = handle(message)
         if reply:
-            last = reply["settings"]
+            if reply["type"] == "settings:ack":
+                last = reply["settings"]
             send(reply)

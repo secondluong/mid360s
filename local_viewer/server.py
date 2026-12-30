@@ -603,7 +603,6 @@ def build_app(hub: Hub) -> web.Application:
             "wifi": myview_settings.wifi_view(settings),
             "route": myview_settings.read_json(myview_settings.ROUTE),
             "relay": myview_settings.relay_status(),
-            "record": myview_settings.record_view(),
         }
 
     def reselect_route() -> None:
@@ -654,12 +653,6 @@ def build_app(hub: Hub) -> web.Application:
             print(f"[viewer] lidar IP {before} -> {saved['lidarIp']}: restarting container", flush=True)
             asyncio.get_running_loop().call_later(1.0, os.kill, 1, signal.SIGTERM)
         return web.json_response({"ok": True, "lidar": saved, "restarting": restart})
-
-    async def api_record_clear(request):
-        body = await _json_body(request)
-        loop = asyncio.get_running_loop()
-        done = await loop.run_in_executor(None, myview_settings.clear_test_data, body.get("kept") is True)
-        return web.json_response(dict(done, ok=True, record=myview_settings.record_view()))
 
     async def api_myview_test(request):
         body = myview_settings.local_push_fields(await _json_body(request))
@@ -786,7 +779,6 @@ def build_app(hub: Hub) -> web.Application:
     app.router.add_post("/api/myview", api_myview_save)
     app.router.add_post("/api/myview/test", api_myview_test)
     app.router.add_post("/api/lidar", api_lidar_save)
-    app.router.add_post("/api/record/clear", api_record_clear)
     app.router.add_get("/ws", ws_handler)
     app.router.add_static("/", STATIC_DIR, name="static")
     app.on_startup.append(on_start)

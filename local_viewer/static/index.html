@@ -4,14 +4,14 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>板载点云 · Mid-360</title>
-  <link rel="stylesheet" href="/style.css?v=15" />
+  <link rel="stylesheet" href="/style.css?v=17" />
 </head>
 <body>
   <header class="bar">
     <div class="brand">板载点云</div>
     <div id="conn" class="pill off">未连接</div>
     <div id="ready" class="pill off">等待里程计</div>
-    <button type="button" id="mvBtn" title="激光雷达 IP、MyView 推送（公网 / WiFi 热点）、测试数据管理">设置</button>
+    <button type="button" id="mvBtn" title="设备接入、激光雷达 IP、MyView 推送（公网 / WiFi 热点）">设置</button>
     <div id="mvPill" class="pill idle" title="">MyView 未启用</div>
 
     <div class="dd" id="layerDd">
@@ -64,6 +64,15 @@
     <form class="modal-card" id="mvForm" autocomplete="off" novalidate>
       <h3>设置</h3>
 
+      <label class="mv-field">Bridge Token
+        <input id="mvToken" placeholder="未填写" spellcheck="false" autocomplete="off" />
+        <small>MyView 里为雷达生成的 Bridge Token，不是浏览器登录用的 eyJ 开头的 token。清空后保存即删除。<span id="mvTokenState"></span></small>
+      </label>
+      <label class="mv-field">设备 ID
+        <input id="mvDevice" spellcheck="false" />
+        <span class="mv-err" data-for="deviceId"></span>
+      </label>
+
       <div class="mv-section">激光雷达</div>
       <div class="mv-grid">
         <label class="mv-field">雷达 IP
@@ -76,19 +85,11 @@
       </div>
       <small class="mv-note">Mid-360 出厂 IP 是 192.168.1.1 加机身序列号后两位，例如序列号以 14 结尾就是 192.168.1.114。填序列号后两位会自动算出 IP。更换雷达 IP 后采集程序会重启，约 1 分钟，页面上已有的点云会清空。<span id="lidarState"></span></small>
 
-      <div class="mv-section">测试数据</div>
-      <small class="mv-note">录制开关和点云参数请在 MyView 的“设备管理”中编辑感知终端。原始数据每分钟约 180 MB，保留最近 <span id="recMinutes">30</span> 分钟。</small>
-      <div class="mv-status" id="recStatus">—</div>
-      <div class="mv-row rec-clear">
-        <button type="button" id="recClear">清除测试数据</button>
-        <label class="chk" title="data/bags/keep 里另外留着做分析、回归对比用的数据"><input type="checkbox" id="recKept" /> 连留存的分析数据一起清</label>
-      </div>
-      <div class="mv-msg" id="recMsg"></div>
-
       <div class="mv-section">MyView 推送</div>
       <p class="modal-sub">把轨迹和点云推送到 MyView，由 MyView 在自己的平台上重建点云、画轨迹。有两个方案：公网方案经 4G 推到公网服务器；WiFi 方案让本机 WiFi 连上指定的热点，推到热点局域网里的服务器。</p>
 
       <label class="chk mv-row"><input type="checkbox" id="mvEnabled" /> 启用推送</label>
+      <label class="chk mv-row"><input type="checkbox" id="mvSecure" /> 使用加密连接（wss）</label>
       <label class="mv-field">推送路由
         <select id="mvVia">
           <option value="auto">自动切换（优先 WiFi，WiFi 不通时走 4G）</option>
@@ -140,19 +141,6 @@
         <small class="mv-note">保存后本机 WiFi 就按这个名称和密码去连热点：搜得到就连过去，搜不到时留在原来的 WiFi 上，一搜到就连。局域网服务器 IP 不填时，WiFi 这一路也推到公网服务器（热点能上网才通）。</small>
       </div>
 
-      <details id="mvAdv">
-        <summary>高级</summary>
-        <label class="mv-field">Bridge Token
-          <input id="mvToken" placeholder="未填写" spellcheck="false" autocomplete="off" />
-          <small>MyView 里为雷达生成的 Bridge Token，不是浏览器登录用的 eyJ 开头的 token。清空后保存即删除。<span id="mvTokenState"></span></small>
-        </label>
-        <label class="chk mv-row"><input type="checkbox" id="mvSecure" /> 使用加密连接（wss）</label>
-        <label class="mv-field">设备 ID
-          <input id="mvDevice" spellcheck="false" />
-          <span class="mv-err" data-for="deviceId"></span>
-        </label>
-      </details>
-
       <div class="mv-status" id="mvStatus">—</div>
       <div class="mv-msg" id="mvMsg"></div>
 
@@ -173,6 +161,6 @@
   <script src="/walls.js?v=7"></script>
   <script src="/sight.js?v=6"></script>
   <script src="/viewer.js?v=82"></script>
-  <script src="/myview.js?v=9"></script>
+  <script src="/myview.js?v=11"></script>
 </body>
 </html>
