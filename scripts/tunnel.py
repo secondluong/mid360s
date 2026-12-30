@@ -639,75 +639,195 @@ class ReturnHeight:
 # to find them: it already includes the very steps we are checking.
 BIN_M = 0.10
 SEARCH = 40                    # ±4 m in two seconds
+SIDE = 20                      # ignore ±2 m abreast of the scanner
 LAG_S = 2.0
 STILL_M = 0.20                 # maximum displacement for a stop vote
 
 
-def _profiles(xyz, r, axis):
-    """Unroll the tunnel into strips, indexed by distance down its axis.
-
-    Separate very bright returns from ordinary wall texture. In the latter
-    subtract the local mean (angle of incidence). Keep a second copy
-    without the patch abreast of the scanner: a bright spot follows it.
-    """
+def _scan_basis(axis):
+    """Build one common coordinate frame for the two scans being matched."""
     across = np.cross([0., 0., 1.], axis)
     across /= np.linalg.norm(across)
-    along, y, z = (xyz @ np.stack((axis, across, np.cross(axis, across))).T).T
+    return np.stack((axis, across, np.cross(axis, across)))
+
+
+def _project_scan(xyz, r, basis):
+    """Keep each projected coordinate contiguous for filtering and binning."""
+    along, y, z = basis @ xyz.T
     radius2 = y*y + z*z
     wall = (radius2 > 1.5**2) & (radius2 < 12**2)
     distance = np.abs(along)
 
-    def cells(points, strips, half):
+    def coordinates(points, strips, half):
         # The two reflectivity bands are disjoint. Only project returns
         # that contribute to a profile, in their original scan order.
         angle = (np.arctan2(z[points], y[points]) + np.pi) / (2 * np.pi)
-        i = (angle * strips).astype(int) % strips
         j = np.floor(along[points] / BIN_M).astype(int) + half
-        return i * (2 * half) + j
+        return angle * strips, j
 
     bright_points = np.flatnonzero(wall & (distance < 24) & (r > 165))
-    ids = cells(bright_points, 8, 240)
-    bright = np.bincount(ids, minlength=8*480).reshape(8, 480).clip(0, 5)
-    marks = 2 * bright + np.roll(bright, 1, 1) + np.roll(bright, -1, 1)
+    if not bright_points.size:
+        marks = np.zeros((8, 480))
+    else:
+        bins, column = coordinates(bright_points, 8, 240)
+        ids = (bins.astype(int) % 8)*480 + column
+        bright = np.bincount(ids, minlength=8*480).reshape(8, 480).clip(0, 5)
+        marks = (2 * bright + np.roll(bright, 1, 1) + np.roll(bright, -1, 1)).astype(float)
     # Do not let the same bright marks also count as independent wall
     # evidence. Even one reflector otherwise suffices on a uniform wall.
     use = np.flatnonzero(wall & (distance < 14) & (r <= 130))
-    ids = cells(use, 16, 140)
-    count = np.bincount(ids, minlength=16*280).reshape(16, 280)
-    total = np.bincount(ids, r[use], minlength=16*280).reshape(16, 280)
+    bins, column = coordinates(use, 16, 140)
+    return marks, (bins, column, r[use])
+
+
+def _texture(projection, *, half_strip=False):
+    """Bin the projected returns, subtract local means and mask glare."""
+    bins, column, weights = projection
+    if not column.size:
+        return np.zeros((16, 280)), np.zeros((16, 280))
+
+    # Empty end columns contribute neither counts nor weight to any
+    # window. Skip the bounds scan on dense inputs and only re-bin if
+    # at least a quarter of the axial grid can be omitted.
+    left, width = 0, 280
+    if column.size < 16*280:
+        lo, hi = int(column.min()), int(column.max())
+        if hi-lo < 210:
+            left, width = lo, hi-lo+1
+            column = column - left
+
+    # Keep fractional angles intact so a retry can move strip boundaries
+    # without repeating the rotation, filtering and angular projection.
+    if half_strip:
+        bins = bins + .5
+    ids = (bins.astype(int) % 16)*width + column
+    count = np.bincount(ids, minlength=16*width).reshape(16, width)
+    total = np.bincount(ids, weights, minlength=16*width).reshape(16, width)
 
     def local(a):
-        sums = np.pad(a, ((0, 0), (7, 6))).cumsum(axis=1)
+        # Prefix sums for the centred 13-bin window. Clip at both
+        # scan ends without padding and summing a second full grid.
+        sums = np.empty((a.shape[0], a.shape[1]+13), dtype=a.dtype)
+        sums[:, :7] = 0
+        np.cumsum(a, axis=1, out=sums[:, 7:-6])
+        sums[:, -6:] = sums[:, -7:-6]
         return sums[:, 13:] - sums[:, :-13]
 
     mean = local(total) / np.maximum(1, local(count))
     contrast = ((total - count * mean) / np.maximum(2, count)).clip(-24, 24)
+    if width < 280:
+        full = np.zeros((16, 280))
+        full[:, left:left+width] = contrast
+        contrast = full
     distant = contrast.copy()
-    distant[:, 120:160] = 0
-    return marks.astype(float), distant, contrast
+    distant[:, 140-SIDE:140+SIDE] = 0
+    return distant, contrast
 
 
-def _peak(old, new):
+def _peak(old, new, shared=False):
     """Signed shift along the scan pair's axis, peak strength and margin."""
     x = old[:, SEARCH:-SEARCH]
     energy = (x*x).sum()
     if energy < 1:
         return None
-    dot = sum(np.correlate(a, b, 'valid') for a, b in zip(new, x))
-    sums = np.r_[0., (new*new).sum(axis=0).cumsum()]
+    # Only overlapping strips contribute to the dot product. Keep all
+    # strips in both norms so unmatched texture still lowers the score.
+    rows = np.flatnonzero(x.any(axis=1) & new.any(axis=1))
+    if not rows.size:
+        return None
+    dot = sum(np.correlate(new[i], x[i], 'valid') for i in rows)
+
+    def energy_prefix(profile):
+        columns = (profile*profile).sum(axis=0)
+        prefix = np.empty(columns.size+1, dtype=columns.dtype)
+        prefix[0] = 0
+        columns.cumsum(out=prefix[1:])
+        return prefix
+
+    sums = energy_prefix(new)
     n = x.shape[1]
-    scores = dot / np.sqrt(energy * (sums[n:] - sums[:-n]).clip(min=0) + 1e-6)
+    other_energy = sums[n:] - sums[:-n]
+    if shared:
+        # Both distant profiles already have a zeroed central strip, so
+        # the dot product excludes both blind regions. For each shift,
+        # exclude the same regions from the two norms as well.
+        old_sums = energy_prefix(x)
+        shift = np.arange(-SEARCH, SEARCH+1)
+        i = n//2 - shift
+        j = new.shape[1]//2 + shift
+        energy = energy - (old_sums[i+SIDE] - old_sums[i-SIDE])
+        other_energy -= sums[j+SIDE] - sums[j-SIDE]
+        scores = np.zeros_like(dot)
+        valid = (energy >= 1) & (other_energy >= 1)
+        scores[valid] = dot[valid] / np.sqrt(energy[valid]*other_energy[valid] + 1e-6)
+    else:
+        scores = dot / np.sqrt(energy * other_energy.clip(min=0) + 1e-6)
     peak = int(scores.argmax())
-    other = scores[np.abs(np.arange(len(scores)) - peak) > 4]
     if peak in (0, len(scores)-1):
         return None
-    return (peak - SEARCH) * BIN_M, scores[peak], scores[peak] - other.max()
+    best = scores[peak]
+    scores[max(0, peak-4):peak+5] = -np.inf
+    return (peak - SEARCH) * BIN_M, best, best - scores.max()
 
 
 def _shift(old, new, threshold, gap):
     """A weak/repeated pattern is unknown, NOT evidence for zero travel."""
     peak = _peak(old, new)
     return peak[0] if peak and peak[1] >= threshold and peak[2] >= gap else None
+
+
+def _spread_support(old, new, shift):
+    """A single patch can correlate perfectly even with just two returns."""
+    start = SEARCH + round(shift / BIN_M)
+    x = old[:, SEARCH:-SEARCH]
+    support = np.maximum(x * new[:, start:start+x.shape[1]], 0.)
+    total = support.sum()
+    if total <= 0:
+        return False
+    # Require 10% of the positive match outside one local contrast window
+    # along the tunnel OR outside three neighbouring angular strips. Only
+    # the angular coordinate wraps around the scanner.
+    sums = np.r_[0., support.sum(axis=0).cumsum()]
+    if (sums[13:] - sums[:-13]).max() <= .9 * total:
+        return True
+    strips = support.sum(axis=1)
+    return (strips + np.roll(strips, 1) + np.roll(strips, -1)).max() <= .9 * total
+
+
+def _travel_conflict(off, wall):
+    return (wall is not None and abs(wall[0]) > STILL_M and abs(wall[0]-off[0]) > 0.4 + 1e-9
+            and wall[1] >= .32 and wall[2] >= .15 and wall[1] > off[1])
+
+
+def _supported_travel(off, wall, x, y, full_x, full_y):
+    """Bobbing can move unrelated patches into the same angular strip."""
+    # A single patch needs the same peak quality as an isolated marker.
+    if (off[1] >= .60 and off[2] >= .25) or _spread_support(x, y, off[0]):
+        return True
+    # The full profile contains the distant patch too. Agreement alone
+    # isn't another vote: require a strong peak or wider support there.
+    if (not wall or abs(wall[0]) <= STILL_M or abs(wall[0]-off[0]) > BIN_M + 1e-9
+            or wall[1] < .32 or wall[2] < .15):
+        return False
+    return (wall[1] >= .60 and wall[2] >= .25) or _spread_support(full_x, full_y, wall[0])
+
+
+def _confirm_travel(shift, first, second):
+    """Move angular boundaries, never the proposed axial displacement."""
+    x, full_x = _texture(first, half_strip=True)
+    y, full_y = _texture(second, half_strip=True)
+    off = _peak(x, y)
+    if not off or off[0] != shift or off[1] < .25 or off[2] < .12:
+        return False
+    wall = _peak(full_x, full_y)
+    return not _travel_conflict(off, wall) and _supported_travel(off, wall, x, y, full_x, full_y)
+
+
+def _wall_moved(wall, full_x, full_y):
+    """Only a clear, distributed displacement can cancel a held stop."""
+    return (wall is not None and abs(wall[0]) > STILL_M
+            and wall[1] >= .32 and wall[2] >= .15
+            and _spread_support(full_x, full_y, wall[0]))
 
 
 class Motion:
@@ -717,11 +837,13 @@ class Motion:
     def __init__(self):
         self.scans = collections.deque(maxlen=6)
         self.stationary = collections.deque(maxlen=5)
+        self._shifted_stops = 0
         self.trial = StopTrial()
         self.trial_still = None
 
     def _release(self):
         self.stationary.clear()
+        self._shifted_stops = 0
         self.trial = StopTrial()
 
     def add(self, t, xyz, r, normals, record=False):
@@ -738,24 +860,43 @@ class Motion:
             return False, None
         while self.scans and t - self.scans[0][0] > LAG_S + 0.25:
             self.scans.popleft()
+        # Matching endpoints can hide a turn and return between them.
+        # Keep the longest suffix with mutually compatible tunnel axes.
+        # Eigenvector sign is arbitrary; a sign flip is not a turn.
+        turn = next((s[0] for s in reversed(self.scans) if abs(u @ s[3]) < 0.97), None)
+        if turn is not None:
+            while self.scans and self.scans[0][0] <= turn:
+                self.scans.popleft()
+            self._release()
         self.scans.append((t, xyz, r, u))
         before, points, reflectivity, v = self.scans[0]
         dt = t - before
-        if dt < LAG_S - 0.25 or abs(u @ v) < 0.97:
+        if dt < LAG_S - 0.25:
             self._release()
             return False, None
+        # Reset before any conflict or missing match can return early.
+        # Consecutive scans are <0.85 s apart, so three fit within 2.1 s.
+        previous_shifted = self._shifted_stops
+        self._shifted_stops = 0
         axis = u + v if u @ v > 0 else u - v
         axis /= np.linalg.norm(axis)
-        a, x, full_x = _profiles(points, reflectivity, axis)
-        b, y, full_y = _profiles(xyz, r, axis)
+        basis = _scan_basis(axis)
+        a, first = _project_scan(points, reflectivity, basis)
+        x, full_x = _texture(first)
+        b, second = _project_scan(xyz, r, basis)
+        y, full_y = _texture(second)
         marks = _shift(a, b, 0.60, 0.25) if min(a.sum(), b.sum()) >= 20 else None
         off = _peak(x, y)
         texture = off[0] if off and off[1] >= 0.25 and off[2] >= 0.12 else None
         can_stop = marks is None or abs(marks) <= STILL_M
+        check_travel = marks is None and texture is not None and abs(texture) > STILL_M
+        check_stop = marks is None and texture is not None and abs(texture) <= STILL_M
+        wall = _peak(full_x, full_y) if record or check_travel or check_stop else None
         if record or texture is None:
             xf, yf = x[:, SEARCH:-SEARCH], y[:, SEARCH:-SEARCH]
             agreement = (xf * yf).sum() / math.sqrt((xf*xf).sum() * (yf*yf).sum() + 1e-6)
-            wall = _peak(full_x, full_y) if record or marks is not None or agreement > 0.08 else None
+            if not record and (marks is not None or agreement > 0.08 or self.stationary or off is not None):
+                wall = _peak(full_x, full_y)
             if texture is None and wall and wall[1] >= 0.32 and wall[2] >= 0.15:
                 if abs(wall[0]) <= STILL_M:
                     # A specular spot can follow the scanner.
@@ -765,6 +906,13 @@ class Motion:
                     # A moving peak here can only cross-check a reflector.
                     # The reflector still supplies the speed if they agree.
                     texture = wall[0]
+                elif off is not None:
+                    # Retry only an inconclusive distant match. The full
+                    # wall cannot supply speed or create a stop on its own.
+                    common = _peak(x, y, shared=True)
+                    if (common and common[0] == wall[0] and common[1] >= 0.25
+                            and common[2] >= 0.12 and _spread_support(x, y, common[0])):
+                        texture = common[0]
             if record:
                 self.trial_still = self.trial.vote(t, marks, texture, off, wall, agreement)
         # The axis can flip between pairs, but both profiles use the same
@@ -772,6 +920,44 @@ class Motion:
         # Nor should a stationary reflector overrule a moving wall.
         if (marks is not None and texture is not None
                 and (abs(marks - texture) > 0.4 + 1e-9 or can_stop != (abs(texture) <= STILL_M))):
+            self.stationary.clear()
+            return False, None
+        # A distant patch can match an unrelated patch after the original
+        # enters the side strip. A stronger, incompatible moving peak on
+        # the full wall can veto it, never replace it. A stationary glare
+        # near the scanner cannot veto travel.
+        if check_travel and _travel_conflict(off, wall):
+            self.stationary.clear()
+            return False, None
+        if (check_travel and not _supported_travel(off, wall, x, y, full_x, full_y)
+                and not _confirm_travel(texture, first, second)):
+            # Uncertain travel cannot calibrate a stride or sustain a stop.
+            self.stationary.clear()
+            return False, None
+        # Check only stop candidates, after the independent motion veto.
+        # The full-wall fallback also needs distributed off-centre evidence.
+        recheck_stop = False
+        if texture is not None and abs(texture) <= STILL_M:
+            if not _spread_support(x, y, texture):
+                recheck_stop = (check_stop and wall is not None and wall[0] == texture
+                                and wall[1] >= .32 and wall[2] >= .15)
+                texture = None
+                if self.stationary and marks is not None and not record:
+                    wall = _peak(full_x, full_y)
+            elif (check_stop and wall and wall[1] > off[1]
+                  and _wall_moved(wall, full_x, full_y)):
+                # Different patches can line up at rest as they cross the
+                # excluded strip. A moving foreground alone is not enough:
+                # the common distant region must prefer that same shift.
+                common = _peak(x, y, shared=True)
+                if (common and common[0] == wall[0] and common[1] > off[1]
+                        and common[2] >= .12):
+                    self.stationary.clear()
+                    return False, None
+        # A missing wall vote may bridge a stop, but a clear displacement
+        # across several parts of the full wall contradicts that stop.
+        # Never use this veto as a speed measurement.
+        if self.stationary and texture is None and _wall_moved(wall, full_x, full_y):
             self.stationary.clear()
             return False, None
         # Only the established detector drives the velocity filter.
@@ -785,6 +971,23 @@ class Motion:
             # three fresh wall votes. A fixed reflector cannot renew them.
             self.stationary.clear()
         still = len(self.stationary) >= 3 and t - self.stationary[-3] <= 2.1
+        if dist is None and (still or recheck_stop):
+            p, old = _texture(first, half_strip=True)
+            q, new = _texture(second, half_strip=True)
+            shifted = _peak(old, new)
+            if still and _wall_moved(shifted, old, new):
+                self.stationary.clear()
+                return False, None
+            # A strip boundary can hide a second patch. Require both
+            # shifted profiles to show distributed support at exactly
+            # the original shift. Never feed this into speed or hold it
+            # through a dropout, even for one scan.
+            if (recheck_stop and shifted and shifted[0] == off[0]
+                    and shifted[1] >= .32 and shifted[2] >= .15
+                    and _shift(p, q, .25, .12) == off[0]
+                    and _spread_support(p, q, off[0]) and _spread_support(old, new, off[0])):
+                self._shifted_stops = min(3, previous_shifted + 1)
+                still = still or self._shifted_stops == 3
         return still, abs(dist) / dt if dist is not None else None
 
 

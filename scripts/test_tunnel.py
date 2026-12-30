@@ -8,8 +8,9 @@ import math
 
 import numpy as np
 
-from tunnel import (Motion, ReturnHeight, StopTrial, Tunnel, _cell_groups, _profiles,
-                    _shift, faces, held, scan_held)
+from tunnel import (Motion, ReturnHeight, StopTrial, Tunnel, _cell_groups, _peak,
+                    _project_scan, _scan_basis, _shift, _spread_support, _texture,
+                    faces, held, scan_held)
 
 
 def wall(rng, a, b, z0, z1, n):
@@ -1076,22 +1077,85 @@ def test_weak_wall_peaks_can_only_bridge_a_confirmed_stop():
     assert trial.confirmed is None
 
 
+def test_tilted_scan_pair_uses_the_same_signed_axial_and_angular_coordinates():
+    basis = _scan_basis(np.array([0., .8, .6]))
+    # Local coordinates (along, across, up) = (3.05, 4, 1).
+    point = np.array([[-4., 1.84, 2.63]])
+    for shift in (0., -.8, .8):
+        xyz = point + np.array([0., .8*shift, .6*shift])
+        _, (bins, columns, _) = _project_scan(xyz, np.array([50]), basis)
+        np.testing.assert_allclose(bins, [8 + 8*math.atan2(1, 4)/math.pi])
+        np.testing.assert_array_equal(columns, [170 + round(10*shift)])
+
+
 def test_texture_bins_keep_point_weights_and_exclude_unused_returns():
-    axis = np.array([1., 0., 0.])
+    basis = _scan_basis(np.array([1., 0., 0.]))
     # Interleave an isolated mark, unused intensities, out-of-range
     # points and ordinary returns sharing one of two neighbouring cells.
     xyz = np.array([[3.05, 4., 0.], [5.05, 4., 0.], [3.05, 1.5, 0.],
                     [3.15, 4., 0.], [3.05, 4., 0.], [3.05, 12., 0.],
                     [3.05, 4., 0.], [24., 4., 0.], [3.05, 4., 0.]])
     r = np.array([50, 166, 100, 120, 131, 255, 70, 255, 165], dtype=np.uint8)
-    marks, distant, full = _profiles(xyz, r, axis)
+    marks, projection = _project_scan(xyz, r, basis)
+    distant, full = _texture(projection)
     expected = np.zeros((16, 280))
     expected[8, 170:172] = [-20., 20.]
     np.testing.assert_array_equal(full, expected)
     np.testing.assert_array_equal(distant, expected)
     assert marks.sum() == 4 and marks[4, 290] == 2
-    for grid in _profiles(xyz[:0], r[:0], axis):
+    # The remaining bright returns are outside the wall or range limits.
+    r[1] = 165
+    unmarked, ordinary = _project_scan(xyz, r, basis)
+    assert unmarked.shape == marks.shape and unmarked.dtype == marks.dtype
+    assert not unmarked.any()
+    for grid in _texture(ordinary):
+        np.testing.assert_array_equal(grid, expected)
+    marks, empty = _project_scan(xyz[:0], r[:0], basis)
+    for grid in (marks, *_texture(empty), *_texture(empty, half_strip=True)):
         assert not grid.any()
+
+
+def test_half_strip_retry_does_not_mutate_or_reproject_the_original_scan():
+    rng = np.random.default_rng(59)
+    xyz = tunnel(rng)
+    r = rng.integers(0, 256, len(xyz), dtype=np.uint8)
+    _, projection = _project_scan(xyz, r, _scan_basis(np.array([1., 0., 0.])))
+    original = _texture(projection)
+    shifted = _texture(projection, half_strip=True)
+    assert not np.array_equal(original[1], shifted[1])
+    for half, expected in ((True, shifted), (False, original)):
+        for actual, grid in zip(_texture(projection, half_strip=half), expected):
+            np.testing.assert_array_equal(actual, grid)
+
+
+def test_narrow_texture_restores_columns_before_masking_and_rechecking():
+    for left in (0, 119, 159, 278):
+        projection = (np.array([15.75, 15.75]), np.array([left, left+1]),
+                      np.array([20, 60], dtype=np.uint8))
+        for half, row in ((False, 15), (True, 0)):
+            distant, full = _texture(projection, half_strip=half)
+            expected = np.zeros((16, 280))
+            expected[row, left:left+2] = [-10., 10.]
+            np.testing.assert_array_equal(full, expected)
+            expected[:, 120:160] = 0.
+            np.testing.assert_array_equal(distant, expected)
+
+
+def test_texture_window_clips_at_both_scan_ends_without_wrapping():
+    # One return per bin; use direct means so the reference has no
+    # padding or prefix-sum indexing in common with the fast path.
+    x = np.arange(280)*.1 - 13.95
+    xyz = np.column_stack((x, np.full(len(x), 4.), np.zeros(len(x))))
+    r = np.random.default_rng(58).integers(5, 130, len(x), dtype=np.uint8)
+    mean = np.array([r[max(0, i-6):i+7].mean() for i in range(len(r))])
+    expected = ((r-mean)/2).clip(-24, 24)
+    _, projection = _project_scan(xyz, r, _scan_basis(np.array([1., 0., 0.])))
+    for half in (False, True):
+        distant, full = _texture(projection, half_strip=half)
+        np.testing.assert_array_equal(full[8], expected)
+        np.testing.assert_array_equal(distant[8, :120], expected[:120])
+        np.testing.assert_array_equal(distant[8, 160:], expected[160:])
+        assert not distant[:, 120:160].any()
 
 
 def test_trial_does_not_change_the_motion_measurement():
@@ -1138,6 +1202,117 @@ def test_missing_or_repeating_texture_does_not_mean_still():
         assert motion.add(i * 0.5, points, np.full(len(points), 33, np.uint8), normals) == (False, None)
     repeats = np.tile([0., 0., 0., 1.], (16, 70))
     assert _shift(repeats, repeats, 0.25, 0.12) is None
+
+
+def test_stop_evidence_must_extend_beyond_one_patch():
+    for shift in (-2, 0, 2):
+        x = np.zeros((16, 280))
+        x[15, 170:173] = [10., -20., 10.]
+        x[0, 172:175] = [10., -20., 10.]  # same patch across the angular seam
+        for strip, column, strength, expected in (
+                (1, 180, 1., False), (8, 170, .01, False),
+                (8, 170, 1., True), (15, 195, 1., True)):
+            old = x.copy()
+            old[strip, column:column+3] = strength*x[15, 170:173]
+            new = np.roll(old, shift, axis=1)
+            assert bool(_spread_support(old, new, shift*.1)) == expected
+            # A second patch on only one visit is not supporting evidence.
+            assert not _spread_support(old, np.roll(x, shift, axis=1), shift*.1)
+
+
+def test_one_textured_patch_cannot_prove_a_stop_or_override_real_motion():
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    patch = np.array([[4.05, 4., 1.], [4.15, 4., 1.]])
+    marks = np.repeat([[5., 4.5, 1.], [-6., -4.5, 1.5], [9., -4.5, 2.]], 12, axis=0)
+    for record in (False, True):
+        m = Motion()
+        levels = np.array([130, 5], dtype=np.uint8)
+        for i in range(8):
+            assert m.add(i/2, patch, levels, normals, record) == (False, None)
+        assert not m.stationary
+        # A moving peak still supplies speed, even when support is local.
+        assert m.add(4., patch-(1., 0., 0.), levels, normals, record) == (False, .5)
+        m = Motion()
+        levels = np.r_[levels, np.full(len(marks), 255, np.uint8)]
+        for i in range(8):
+            result = m.add(i/2, np.vstack((patch, marks)), levels, normals, record)
+            assert result == (False, None if i < 4 else 0.)
+        moved = np.vstack((patch, marks-(1., 0., 0.)))
+        assert m.add(4., moved, levels, normals, record) == (False, None)
+
+
+def test_shifted_stop_needs_three_consecutive_votes_and_never_bridges_a_gap():
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    # The second patch straddles the seam on the ordinary grid.
+    xyz = np.array([[4.05, 4., 1.], [4.15, 4., 1.], [6.05, -4., -.02], [6.15, -4., .08]])
+    levels = np.array([80, 10, 80, 10], dtype=np.uint8)
+    for record in (False, True):
+        for interruption in ('blank', 'one_patch', 'move', 'gap'):
+            m = Motion()
+            for i in range(7):
+                assert m.add(i/2, xyz, levels, normals, record) == (i == 6, None)
+                assert not m.stationary
+            if interruption == 'gap':
+                assert m.add(4., xyz, levels, normals, record) == (False, None)
+                assert m._shifted_stops == 0
+                continue
+            r = levels.copy()
+            moved = xyz
+            if interruption == 'blank':
+                r[:] = 33
+            elif interruption == 'one_patch':
+                r[-1] = 80
+            else:
+                moved = xyz + (.8, 0., 0.)
+            assert not m.add(3.5, moved, r, normals, record)[0]
+            for i in (8, 9, 10):
+                assert m.add(i/2, xyz, levels, normals, record) == (i == 10, None)
+            assert not m.add(5.5, xyz, levels, normals, record)[0]
+
+
+def test_half_strip_recheck_recovers_motion_but_cannot_choose_another_shift():
+    from tunnel import _confirm_travel
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    points = np.array([[3.05, 4., .033], [3.15, 4., .101],
+                       [5.05, 4., -.071], [5.15, 4., -.113],
+                       [7.05, 4., -.086], [7.15, 4., -.026]])
+    r = np.array([59, 15, 109, 103, 10, 124], dtype=np.uint8)
+    basis = _scan_basis(np.array([1., 0., 0.]))
+    _, first = _project_scan(points, r, basis)
+    for sign in (-1., 1.):
+        shifted = points + (sign*.8, 0., .08)
+        _, second = _project_scan(shifted, r, basis)
+        assert _confirm_travel(sign*.8, first, second)
+        for wrong in (-sign*.8, sign*.7, 0.):
+            assert not _confirm_travel(wrong, first, second)
+        for record in (False, True):
+            m = Motion()
+            for i in range(4):
+                m.add(i/2, points, r, normals, record)
+            assert m.add(2., shifted, r, normals, record) == (False, .4)
+
+
+def test_vertical_bob_cannot_turn_two_unrelated_patches_into_a_stride():
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    # At y=4 the strip boundaries are z=0 and z=1.657. As one pair
+    # enters a strip, another pair a metre away leaves it.
+    points = np.array([[4.05, 4., -.02], [4.15, 4., .08],
+                       [5.05, 4., 1.59], [5.15, 4., 1.64],
+                       [-7.05, 4., -.08], [-7.15, 4., -.02],
+                       [-4.05, -4., -.02], [-4.15, -4., .08]])
+    levels = np.array([70, 10]*4, np.uint8)
+    for sign in (-1., 1.):
+        xyz = points*(1., 1., sign)
+        for record in (False, True):
+            for travel in (False, True):
+                m = Motion()
+                for i in range(7):
+                    still, _ = m.add(i/2, xyz, levels, normals, record)
+                assert still
+                shift = (sign, 0., 0.) if travel else (0., 0., sign*.05)
+                result = m.add(3.5, xyz+shift, levels, normals, record)
+                assert result == (False, .5 if travel else None)
+                assert not m.stationary
 
 
 def test_expired_wall_votes_cannot_resume_a_stop_after_texture_loss():
@@ -1238,6 +1413,176 @@ def test_near_wall_motion_can_veto_a_reflector_but_never_supply_speed():
                     assert abs(speed - expected) < 1e-6, (record, sign, travel, marker, speed)
 
 
+def test_stronger_full_wall_motion_can_veto_but_not_replace_distant_travel():
+    rng = np.random.default_rng(48)
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    near = wall(rng, (-.6, 4.), (.6, 4.), -1., 2., 1200)
+    outer = np.array([[4.05, 4., 1.], [4.15, 4., 1.], [6.05, -4., 1.], [6.15, -4., 1.]])
+    xyz = np.vstack((near, near*(1., -1., 1.), outer))
+    r = np.r_[rng.integers(5, 100, 2*len(near), dtype=np.uint8),
+              np.array([60, 30, 30, 60], dtype=np.uint8)]
+    changed = r.copy()
+    changed[-1] = 33  # still a clear distant peak, weaker than the full wall
+    for record in (False, True):
+        for sign in (-1., 1.):
+            for shift, expected in ((-.8, None), (.3, None), (0., .4), (.4, .4), (.8, .4)):
+                m = Motion()
+                for i in range(7):
+                    still, _ = m.add(i/2, xyz, r, normals, record)
+                assert still
+                moved = xyz.copy()
+                moved[:-4, 0] += sign*shift
+                moved[-4:, 0] += sign*.8
+                assert m.add(3.5, moved, changed, normals, record) == (False, expected)
+                assert not m.stationary
+
+
+def test_unmatched_strips_reduce_peak_strength_but_cannot_produce_a_match():
+    for shared in (False, True):
+        old, new = np.zeros((2, 16, 280))
+        old[1, 70], new[2, 70] = 3., 4.
+        assert _peak(old, new, shared) is None
+        # Only strip 5 matches, but both scans have total energy 25.
+        old[5, 70], new[5, 70] = 4., 3.
+        score = 12. / math.sqrt(25.*25. + 1e-6)
+        np.testing.assert_allclose(_peak(old, new, shared), (0., score, score))
+
+
+def test_shared_texture_score_matches_explicit_overlap_at_each_shift():
+    rng = np.random.default_rng(47)
+    for shift in (-39, -11, 0, 13, 39):
+        old = rng.normal(size=(16, 280))
+        new = np.roll(old, shift, axis=1) + rng.normal(scale=.3, size=old.shape)
+        old[:, 120:160] = new[:, 120:160] = 0.
+        scores = []
+        for start in range(81):
+            cols = np.arange(200)
+            mask = (abs(cols+40-139.5) > 20) & (abs(cols+start-139.5) > 20)
+            a, b = old[:, 40:240][:, mask], new[:, start:start+200][:, mask]
+            scores.append((a*b).sum()/math.sqrt((a*a).sum()*(b*b).sum()+1e-6))
+        best = scores[shift+40]
+        runner = max(s for k, s in enumerate(scores) if abs(k-shift-40) > 4)
+        np.testing.assert_allclose(_peak(old, new, shared=True), (shift*.1, best, best-runner),
+                                   rtol=0., atol=1e-12)
+
+
+def test_crossing_the_side_strip_requires_two_matching_distant_patches():
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    # A bright contrast pair enters the excluded strip while another
+    # leaves it. Neither can support a match on both visits.
+    near = np.array([[-2.65, 4., 1.], [-2.55, 4., 1.], [1.35, 4., -1.], [1.45, 4., -1.]])
+    outer = np.array([[4.05, 4., 1.], [4.15, 4., 1.], [7.05, -4., 1.], [7.15, -4., 1.]])
+    for sign in (-1., 1.):
+        for patches in (0, 1, 2):
+            points = np.vstack((near, outer[:2*patches]))*(sign, 1., 1.)
+            levels = np.array([5, 130, 130, 5]+[60, 30]*patches, dtype=np.uint8)
+            for record in (False, True):
+                m = Motion()
+                for i in range(4):
+                    m.add(i/2, points, levels, normals, record)
+                moved = points + (sign*1.2, 0., 0.)
+                still, speed = m.add(2., moved, levels, normals, record)
+                assert not still
+                if patches < 2:
+                    assert speed is None
+                else:
+                    assert abs(speed-.6) < 1e-9
+                    # The two distant patches still agree with each other
+                    # but now disagree with the dominant full-wall shift.
+                    moved[len(near):, 0] -= sign*.4
+                    assert m.add(2.5, moved, levels, normals, record) == (False, None)
+
+
+def test_different_patches_crossing_the_side_strip_cannot_renew_a_stop():
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    # Two strong pairs meet two weaker pairs at the same axial bins on
+    # opposite visits. The common region still shows the 1.2 m shift.
+    points = np.array([(base+dx, 4., 1.) for base in (-3.65, -2.45, 1.25, 2.45)
+                       for dx in (0., .1)])
+    levels = np.array([60, 30, 130, 5, 130, 5, 60, 30], dtype=np.uint8)
+    for sign in (-1., 1.):
+        xyz = points*(sign, 1., 1.)
+        for record in (False, True):
+            m = Motion()
+            for i in range(7):
+                still, _ = m.add(i/2, xyz, levels, normals, record)
+            assert still
+            moved = xyz + (sign*1.2, 0., 0.)
+            for t in (3.5, 4., 4.5):
+                assert m.add(t, moved, levels, normals, record) == (False, None)
+                assert not m.stationary
+
+
+def test_moving_foreground_cannot_cancel_a_stationary_distant_background():
+    rng = np.random.default_rng(53)
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    near = wall(rng, (-.6, 4.), (.6, 4.), -1., 2., 1200)
+    outer = np.array([[4.05, 4., 1.], [4.15, 4., 1.], [6.05, -4., 1.], [6.15, -4., 1.]])
+    xyz = np.vstack((near, near*(1., -1., 1.), outer))
+    levels = np.r_[rng.integers(5, 100, 2*len(near), dtype=np.uint8),
+                   np.array([60, 30, 30, 60], dtype=np.uint8)]
+    changed = levels.copy()
+    changed[-1] = 42
+    for record in (False, True):
+        m = Motion()
+        for i in range(7):
+            m.add(i/2, xyz, levels, normals, record)
+        moved = xyz.copy()
+        moved[:-4, 0] += 1.2
+        assert m.add(3.5, moved, changed, normals, record) == (True, 0.)
+        assert m.stationary[-1] == 3.5
+
+
+def test_distributed_wall_motion_breaks_a_stop_when_distant_texture_disappears():
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    outer = np.array([[4.05, 4., 1.], [4.15, 4., 1.], [6.05, -4., 1.], [6.15, -4., 1.]])
+    patch = np.array([[.05, 4., 1.], [.15, 4., 1.]])
+    for both_sides in (False, True):
+        near = np.vstack((patch, patch*(1., -1., 1.))) if both_sides else patch
+        points = np.vstack((near, outer))
+        levels = np.array([130, 5]*(len(near)//2) + [60, 30, 30, 60], dtype=np.uint8)
+        obscured = levels.copy()
+        obscured[-4:] = 33
+        for record in (False, True):
+            for shift in (-1.2, 0., 1.2):
+                m = Motion()
+                for i in range(7):
+                    still, speed = m.add(i/2, points, levels, normals, record)
+                assert still and speed == 0.
+                still, speed = m.add(3.5, points + (shift, 0., 0.), obscured, normals, record)
+                assert speed is None
+                assert still == (not both_sides or shift == 0.)
+                if not still:
+                    assert not m.stationary
+                    assert not m.add(4., points, levels, normals, record)[0]
+                    assert not m.add(4.5, points, levels, normals, record)[0]
+
+
+def test_half_strip_motion_veto_only_breaks_a_held_stop_with_distributed_support():
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    outer = np.array([[4.05, 4., 1.], [4.15, 4., 1.], [6.05, -4., 1.], [6.15, -4., 1.]])
+    # Each near pair straddles the original angular seam. Only the
+    # shifted grid sees both points together before and after the bob.
+    patch = np.array([[.05, 4., -.02], [.15, 4., .08]])
+    for both_sides in (False, True):
+        near = np.vstack((patch, patch*(1., -1., 1.))) if both_sides else patch
+        points = np.vstack((near, outer))
+        levels = np.array([130, 5]*(len(near)//2) + [60, 30, 30, 60], dtype=np.uint8)
+        obscured = levels.copy()
+        obscured[-4:] = 33
+        for record in (False, True):
+            for shift in (-1.2, 0., 1.2):
+                m = Motion()
+                for i in range(7):
+                    still, _ = m.add(i/2, points, levels, normals, record)
+                assert still
+                held = not both_sides or shift == 0.
+                moved = points + (shift, 0., .05)
+                assert m.add(3.5, moved, obscured, normals, record) == (held, None)
+                assert len(m.stationary) == (3 if held else 0)
+                assert m.add(4., moved, obscured, normals, record) == (False, None)
+
+
 def test_slow_texture_motion_releases_stop_without_reflectors():
     rng = np.random.default_rng(43)
     walls = tunnel(rng)
@@ -1253,6 +1598,31 @@ def test_slow_texture_motion_releases_stop_without_reflectors():
         # Two more stationary votes cannot immediately revive the old stop.
         for t in (4.5, 5.):
             assert m.add(t, walls, r, normals) == (False, 0.)
+
+
+def test_motion_pairs_must_keep_the_same_tunnel_axis_between_scans():
+    rng = np.random.default_rng(44)
+    points = tunnel(rng)
+    r = rng.integers(5, 100, len(points), dtype=np.uint8)
+    for case in ('alternating', 'turn', 'bend', 'gradual_return'):
+        m = Motion()
+        for i in range(16):
+            degrees = {'alternating': (i % 2)*55,
+                       'turn': 70 if i == 8 else 0,
+                       'bend': i*2,
+                       'gradual_return': max(0, 18-9*abs(i-8))}[case]
+            a = math.radians(degrees)
+            normals = np.repeat([[0., 0., 1.], [math.sin(a), math.cos(a), 0.]], 12, axis=0)
+            still, speed = m.add(i/2, points, r, normals, record=True)
+            if case == 'alternating':
+                assert (still, speed) == (False, None) and len(m.scans) == 1
+            elif case == 'bend' or i < 8:
+                assert still == (i >= 6) and speed == (0. if i >= 4 else None)
+            else:
+                # After the last incompatible axis, rebuild a two-second
+                # pair, then accumulate three supported stops from scratch.
+                assert speed == (0. if i >= 13 else None), (case, i)
+                assert still == (i >= 15) and bool(m.trial_still) == still
 
 
 def test_scan_gaps_and_lost_geometry_clear_the_motion_history():
