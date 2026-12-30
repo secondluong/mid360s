@@ -37,23 +37,63 @@ class Result(NamedTuple):
                     held_out_before_m=self.before, held_out_after_m=self.after)
 
 
-def _solve(rows, target, spacing):
-    """Fit a drift field, not a new altitude profile. Penalise changes
-    between knots ~10 m apart and departure from the online estimate.
-    The first knot is fixed (its column has been removed). Huber weights
-    bound the influence of an isolated bad pair on the least squares fit.
-    """
-    size = rows.shape[1]
-    steps = np.eye(size) - np.eye(size, k=-1)
-    prior = (0.08 / (0.004 * spacing))**2 * (steps.T @ steps)
-    prior += (0.08 / 0.25)**2 * np.eye(size)
+def _link_weights(s, i, j, knots):
+    """Each offset[i] - offset[j] touches at most four knots."""
+    positions = np.column_stack((s[i], s[j]))
+    left = np.searchsorted(knots, positions, side="right").clip(1, len(knots)-1) - 1
+    fraction = (positions-knots[left]) / (knots[left+1]-knots[left])
+    a, b = left.T
+    u, v = fraction.T
+    return (np.column_stack((a, a+1, b, b+1)),
+            np.column_stack((1-u, u, v-1, -v)))
+
+
+def _prior(n, spacing):
+    # Squared differences between adjacent knots, with knot zero fixed,
+    # plus a penalty for moving away from the online estimate.
+    scale = (0.08 / (0.004 * spacing))**2
+    prior = np.zeros((n, n))
+    np.fill_diagonal(prior, 2*scale + (0.08 / 0.25)**2)
+    prior[-1, -1] -= scale
+    np.fill_diagonal(prior[1:], -scale)
+    np.fill_diagonal(prior[:, 1:], -scale)
+    return prior
+
+
+def _solve(cols, coeff, target, prior):
+    """Huber reweighting with a compact normal matrix for each iteration."""
+    size = len(prior)+1
+    # Accumulate all 4x4 products, including repeated indices when both
+    # endpoints share a knot. Drop the fixed row/column only at solve time.
+    pairs = (cols[:, :, None]*size + cols[:, None, :]).ravel()
+    products = coeff[:, :, None]*coeff[:, None, :]
     bias = np.zeros(size)
     for _ in range(4):
-        residual = rows @ bias - target
+        residual = np.sum(coeff*bias[cols], axis=1) - target
         weight = 0.10 / np.maximum(0.10, np.abs(residual))
-        lhs = rows.T * weight
-        bias = np.linalg.solve(lhs @ rows + prior, lhs @ target)
+        normal = np.bincount(pairs, (products*weight[:, None, None]).ravel(),
+                             minlength=size*size).reshape(size, size)
+        rhs = np.bincount(cols.ravel(), (coeff*(weight*target)[:, None]).ravel(),
+                          minlength=size)
+        bias[1:] = np.linalg.solve(normal[1:, 1:] + prior, rhs[1:])
     return bias
+
+
+def _folds(t, i, j):
+    """Hold out 20 s blocks with 13 s on either side and disjoint endpoints."""
+    blocks = (t[i]-t[i[0]]) / 20
+    held = np.zeros(len(t), dtype=bool)
+    for fold in range(3):
+        phase = (blocks-fold) % 3
+        test = phase < 1
+        # A later visit can reuse an earlier reference, or even refer to
+        # a prior return. Filtering by the current timestamp alone leaks
+        # the same recorded height into both the fit and its evaluation.
+        held.fill(False)
+        held[i[test]] = True
+        held[j[test]] = True
+        train = (phase >= 1.65) & (phase < 2.35) & ~held[i] & ~held[j]
+        yield train, test
 
 
 def adjust(keys):
@@ -75,7 +115,7 @@ def adjust(keys):
     if len(i) < 30:
         return unchanged
     j = index[i]
-    if t[i[-1]]-t[i[0]] < 60 or np.ptp(t[j]) < 60:
+    if len(np.unique(j)) < 30 or t[i[-1]]-t[i[0]] < 60 or np.ptp(t[j]) < 60:
         return unchanged
     # The correction is constant at a halt, outside the supported span
     # and across missing intervals. Do not invent travel through the gap.
@@ -90,29 +130,25 @@ def adjust(keys):
     n = min(192, int(np.ceil(s[-1]/10)))
     spacing = s[-1]/n
     knots = np.linspace(0, s[-1], n+1)
-    basis = np.maximum(0., 1 - np.abs(s[:, None]-knots[1:])/spacing)
-    rows = basis[i]-basis[j]
+    cols, coeff = _link_weights(s, i, j, knots)
+    prior = _prior(n, spacing)
     target = z[j]+dz[i]-z[i]
-    # Hold out contiguous 20 s blocks. Exclude the 13 seconds beside
-    # them too: six hits at up to 2.5 s intervals. These scores
-    # compare against the same online baseline, not external ground truth.
-    blocks = (t[i]-t[i[0]]) / 20
+    # Count distinct historical observations, not repeated pairings.
+    # Scores compare against the online baseline, not ground truth.
     error = np.empty(len(i))
-    for fold in range(3):
-        phase = (blocks-fold) % 3
-        test = phase < 1
-        train = (phase >= 1.65) & (phase < 2.35)
-        if test.sum() < 5 or train.sum() < 10:
+    for train, test in _folds(t, i, j):
+        if len(np.unique(j[test])) < 5 or len(np.unique(j[train])) < 10:
             return unchanged
-        error[test] = target[test] - rows[test] @ _solve(rows[train], target[train], spacing)
+        fit = _solve(cols[train], coeff[train], target[train], prior)
+        error[test] = target[test] - np.sum(coeff[test]*fit[cols[test]], axis=1)
     before = np.percentile(np.abs(target), [50, 90])
     after = np.percentile(np.abs(error), [50, 90])
     report = unchanged._replace(before=tuple(before.round(4)), after=tuple(after.round(4)))
     if after[0] > before[0]-0.005 or after[1] > before[1]:
         return report._replace(reason="no_gain")
-    bias = _solve(rows, target, spacing)
+    bias = _solve(cols, coeff, target, prior)
     if (not np.isfinite(bias).all() or np.max(np.abs(bias)) > 0.5
-            or np.max(np.abs(np.diff(np.r_[0., bias]))) > 0.01*spacing):
+            or np.max(np.abs(np.diff(bias))) > 0.01*spacing):
         return report._replace(reason="limit")
     # On opposite sidewalks projected separation and simple height
     # agreement may move in opposite directions. Flag the comparison
@@ -120,7 +156,7 @@ def adjust(keys):
     gap = np.percentile(np.abs(z[i]-z[j]), [50, 90])
     proposed_gap = np.percentile(np.abs(dz[i]-error), [50, 90])
     review = np.any(proposed_gap > gap+0.05)
-    return report._replace(offset=basis @ bias, reason="review" if review else "candidate")
+    return report._replace(offset=np.interp(s, knots, bias), reason="review" if review else "candidate")
 
 
 def segments(lines):

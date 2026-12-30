@@ -510,42 +510,52 @@ def livox_xyz(buff, reflectivity=False):
     at = 16 + name + 16   # header; then timebase, point_num, lidar_id, rsvd[3]
     (count,) = struct.unpack_from("<I", buff, at)
     pts = np.frombuffer(buff, dtype=LIVOX_POINT, count=count, offset=at + 4)
-    xyz = np.stack([pts["x"], pts["y"], pts["z"]], axis=1)
+    # Copy each strided wire field into a contiguous channel for the
+    # per-scan range tests. The transpose is a view, still one row per point.
+    xyz = np.stack([pts["x"], pts["y"], pts["z"]]).T
+    intensity = pts["r"] if reflectivity else None
     finite = np.isfinite(xyz)
     if not finite.all():
         valid = finite.all(axis=1)
-        xyz, pts = xyz[valid], pts[valid]
+        xyz = xyz[valid]
+        if intensity is not None:
+            intensity = intensity[valid]
     scan = sec + nsec * 1e-9, xyz
-    return (*scan, pts["r"]) if reflectivity else scan
+    return (*scan, intensity) if reflectivity else scan
 
 
 def bunched(xy, angles, cell, far):
     """How well the points xy (n, 2), none further than `far` from (0, 0),
     bunch along axes turned by each of angles (rad): walls that run along
     the axes fall into few cells of `cell` m, each way."""
-    # One contiguous row per direction. Keep the projection and its
-    # histogram in cache even during a full 90-degree search. The old
-    # n x 2k array and its copies cost ~80 ms/scan on the little cores.
-    x, y = np.ascontiguousarray(xy.T)
-    axes = ((x, y), (y, -x))
-    c, s = np.cos(angles)[:, None], np.sin(angles)[:, None]
+    if not len(xy) or not len(angles):
+        return np.zeros(len(angles))
+    # Pack both perpendicular directions into one stream. Keep the same
+    # projection order and floor before the integer offset (negative bins).
+    points = np.ascontiguousarray(xy.T)
+    c, s = np.cos(angles), np.sin(angles)
+    axes = np.vstack((np.column_stack((c, s)), np.column_stack((-s, c))))
     span = int(2 * far / cell) + 4
-    batch = max(1, 16384 // max(1, len(x)))
-    scores = np.zeros(len(angles))
-    for start in range(0, len(angles), batch):
-        sl = slice(start, start + batch)
-        n = len(c[sl])
-        offsets = (np.arange(n) * span + span // 2)[:, None]
-        for a, b in axes:
-            w = a * c[sl] + b * s[sl]
-            w /= cell
-            np.floor(w, out=w)
-            idx = w.astype(np.int64)
-            idx += offsets
-            h = np.bincount(idx.ravel(), minlength=n * span).reshape(n, span)
-            h = h[:, 1:] + h[:, :-1]   # include both cells at a wall edge
-            scores[sl] += (h * h).sum(axis=1)
-    return scores
+    batch = min(len(axes), max(1, 16384 // len(xy)))
+    offsets = (np.arange(batch, dtype=np.intp) * span + span // 2)[:, None]
+    # Reuse bounded scan-local buffers; do not share scratch space with
+    # the concurrent floor search, or form two full projection products.
+    projected = np.empty((batch, len(xy)), dtype=np.result_type(points, axes))
+    indices = np.empty(projected.shape, dtype=np.intp)
+    scores = np.empty(len(axes))
+    for start in range(0, len(axes), batch):
+        directions = axes[start:start + batch]
+        n = len(directions)
+        w, idx = projected[:n], indices[:n]
+        np.einsum("ij,jk->ik", directions, points, out=w)
+        w /= cell
+        np.floor(w, out=w)
+        idx[:] = w
+        idx += offsets[:n]
+        h = np.bincount(idx.ravel(), minlength=n * span).reshape(n, span)
+        h = h[:, 1:] + h[:, :-1]   # include both cells at a wall edge
+        scores[start:start + n] = np.einsum("ij,ij->i", h, h)
+    return scores[:len(angles)] + scores[len(angles):]
 
 
 class CarWalls:
@@ -647,7 +657,7 @@ class CarWalls:
         seen = r > self.NEAR_M
         if seen.sum() < self.LEAST:
             return None
-        reach = float(np.percentile(r[seen], 80))
+        reach = float(np.percentile(r[seen], 80, overwrite_input=True))
         while self.rows and self.rows[0][0] < t - self.KEEP_S:
             self.rows.popleft()
         if reach > self.far:
@@ -753,8 +763,12 @@ def shift_frame(T, yaw, pivot, d, slope=(0.0, 0.0)):
     x, y, z = T[1][0] - pivot[0], T[1][1] - pivot[1], T[1][2]
     q = q_mul((0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)), T[0])
     t = (c * x - s * y + pivot[0] + d[0], s * x + c * y + pivot[1] + d[1], z + d[2])
-    if slope[0] or slope[1]:
-        tilt = q_turn((slope[1], -slope[0], 0.0))
+    grade = math.hypot(*slope)
+    if grade:
+        # Both the ceiling plane and the gravity ratios give rise/run,
+        # not radians. Rotate their normal (sx, sy, 1) onto vertical.
+        scale = math.atan(grade) / grade
+        tilt = q_turn((slope[1] * scale, -slope[0] * scale, 0.0))
         about = [p + m for p, m in zip(pivot, d)]
         t = [a + r for a, r in zip(about, move_point((tilt, (0.0, 0.0, 0.0)), *[v - a for v, a in zip(t, about)]))]
         q, t = q_mul(tilt, q), tuple(t)
@@ -950,6 +964,20 @@ def top_cells(xyz, z):
     sensor at height z: the ceiling. Returns (packed cells, sorted; heights)."""
     up = xyz[xyz[:, 2] > z + 0.8]
     ij = np.floor(up[:, :2] / TOP_CELL).astype(np.int64) + (1 << 30)
+    # A refit can contain 100 scans of the same ceiling. Reduce directly
+    # into local cells, in packed-key order. Never allocate a full outdoor
+    # extent for sparse returns or a single distant point.
+    if len(up) >= 4096 and up.dtype.kind == "f":
+        i, j = ij.T
+        x0, y0 = int(i.min()), int(j.min())
+        stride = int(j.max()) - y0 + 1
+        size = (int(i.max()) - x0 + 1) * stride
+        if size <= min(262144, 4 * len(up)):
+            heights = np.full(size, -np.inf, dtype=up.dtype)
+            np.maximum.at(heights, (i - x0) * stride + (j - y0), up[:, 2])
+            used = np.flatnonzero(heights > -np.inf)
+            row, col = np.divmod(used, stride)
+            return ((row + x0) << 32) | (col + y0), heights[used]
     key = (ij[:, 0] << 32) | ij[:, 1]
     order = np.argsort(key)
     key, h = key[order], up[order, 2]
@@ -988,6 +1016,27 @@ class WallHistory:
             twice.update(same)
         self.scans.append((stamp, cells))
         return stable
+
+
+def _ceiling_support(xy):
+    """Inlier mask supporting a tilt, or None for an effectively narrow ceiling."""
+    centered = xy - xy.mean(axis=0)
+    variance, axes = np.linalg.eigh(centered.T @ centered / len(xy))
+    if variance[0] < TOP_REACH_M**2:
+        return None
+    # A few distant returns can give a thin corridor a very large apparent
+    # width. Measure distance in units of each principal axis's own spread
+    # so a long corridor does not mask outliers across it.
+    short, long = (centered @ axes).T
+    core = short**2 / variance[0] + long**2 / variance[1] <= 3.0**2
+    if not core.all():
+        points = xy[core]
+        if len(points) < TOP_MIN:
+            return None
+        points -= points.mean(axis=0)
+        if np.linalg.eigvalsh(points.T @ points / len(points))[0] < TOP_REACH_M**2:
+            return None
+    return core
 
 
 class Floor:
@@ -1048,9 +1097,10 @@ class Floor:
         k = np.array([b[0] for b in both], np.int64)
         d = np.array([b[1] for b in both])
         xy = (np.stack([(k >> 32) - (1 << 30), (k & 0xFFFFFFFF) - (1 << 30)], axis=1) + 0.5) * TOP_CELL
-        if slope and min(xy.std(axis=0)) >= TOP_REACH_M:
+        if slope:
             # A plane through the differences, without the cells that are something else.
-            A = np.column_stack([np.ones(len(d)), xy])
+            center = xy.mean(axis=0)
+            A = np.column_stack([np.ones(len(d)), xy - center])
             fit = np.array([np.median(d), 0.0, 0.0])
             for within in (0.4, 0.2, 0.1, 0.1):
                 ok = np.abs(d - A @ fit) < within
@@ -1058,9 +1108,15 @@ class Floor:
                     break
                 fit = np.linalg.lstsq(A[ok], d[ok], rcond=None)[0]
             else:
-                lo, hi = np.percentile(d - A @ fit, [25, 75])
-                if hi - lo < TOP_SPREAD_M and max(abs(fit[1]), abs(fit[2])) < TOP_SLOPE:
-                    return tuple(map(float, fit))
+                support = _ceiling_support(xy[ok])
+                if support is not None:
+                    if not support.all():
+                        core = np.flatnonzero(ok)[support]
+                        fit = np.linalg.lstsq(A[core], d[core], rcond=None)[0]
+                    lo, hi = np.percentile(d - A @ fit, [25, 75])
+                    if hi - lo < TOP_SPREAD_M and math.hypot(fit[1], fit[2]) < TOP_SLOPE:
+                        fit[0] -= center @ fit[1:]  # return the plane at the map origin
+                        return tuple(map(float, fit))
         lo, mid, hi = np.percentile(d, [25, 50, 75])
         return (float(mid), 0.0, 0.0) if hi - lo < TOP_SPREAD_M else None
 
@@ -1095,7 +1151,7 @@ class LoopCheck:
         self.turns.append((deg, float(support.max())))
 
     def finish(self, best, m, limit):
-        _, deg, i, j, grid, self.score = best
+        _, deg, i, j, grid, self.score, _ = best
         dx, dy = (i-m)*CELL, (j-m)*CELL
         self.cells = int(grid.sum())
         far = (self.shifts[:, None]-dx)**2 + (self.shifts[None, :]-dy)**2
@@ -1111,8 +1167,42 @@ class LoopCheck:
             self.status = "unique"
 
 
+def _floor_window(x, y, pivot, degrees, reach):
+    """Bound every rotated wall point, including an off-centre view.
+
+    The original 32 m window still decides which observations count.
+    Each point sweeps at most |x|(1-cos a) + |y|sin a along x (and vice
+    versa), so entire unused strips can be skipped for all trial angles.
+    """
+    n = int(2 * FLOOR_HALF_M / CELL)
+    origin = np.floor(np.asarray(pivot) / CELL).astype(np.int64) - n//2
+    a = math.radians(min(180., degrees))
+    c, s = 1 - math.cos(a), math.sin(min(a, math.pi/2))
+    pad = reach + 1  # include the half-weight neighbour of an exact match
+    sizes = (64, 80, 96, 120, 128, 144, 160, 192, 216, 240, 256, 288, 300, 320, 336, 360, 384)
+
+    def axis(u, v, at, start):
+        delta = c * np.abs(u) + s * np.abs(v)
+        # Round outward at cell boundaries, even after subtracting the pivot.
+        low = max(start, math.floor((at + np.min(u - delta)) / CELL - 1e-7))
+        high = min(start + n - 1, math.floor((at + np.max(u + delta)) / CELL + 1e-7))
+        if high < low:
+            return None
+        # Either pad the full map once, or leave a margin on both sides
+        # of the observations. Neither allows a cyclic FFT match.
+        need = min(n + pad, high - low + 1 + 2*pad)
+        size = next((k for k in sizes if k >= need), need)
+        left = max(start, low - pad)
+        return left, min(start + n, high + pad + 1) - left, size
+
+    rows = axis(x, y, pivot[0], origin[0])
+    cols = axis(y, x, pivot[1], origin[1])
+    if rows is not None and cols is not None:
+        return rows, cols
+
+
 def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M, step_deg=0.5, wide_deg=0.0,
-               check=None):
+               check=None, min_fit=FLOOR_FIT):
     """Where new wall points xy (n, 2) fit remembered wall cells: (yaw rad about
     pivot, dx, dy, share of the new cells that land on or beside old ones).
 
@@ -1120,55 +1210,95 @@ def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M,
     turn_deg and shift_m. A fit that needs less moving is preferred a little,
     so that a plain corridor does not slide the map along itself.
 
-    Turns out to wide_deg are tried only when that found nothing, or its best
-    was the last turn it tried: after three rides and two other floors the
+    Turns out to wide_deg are tried only when the first pass falls short
+    of min_fit or hits the turn limit: after three rides and two other floors the
     heading came back 7.5° out, and a search to 5° stopped at 5.0°. Each turn
     costs about 30 ms on an A55, so not always.
     """
-    n = int(2 * FLOOR_HALF_M / CELL)
-    lo = np.floor((np.asarray(pivot, np.float64) - FLOOR_HALF_M) / CELL) * CELL   # on the cells' own grid
+    m = int(round(shift_m / CELL))
+    # An FFT correlates on a torus. Without a guard strip, walls 31.5 m
+    # apart can look like a perfect 0.5 m shift across the 32 m window.
+    # Protect the rival search too. For local views crop the old map to
+    # the furthest possible rotated observation plus the entire search.
+    reach = max(m, int(round(check.REACH / CELL)) if check is not None else 0)
+    xy = np.asarray(xy, np.float64)
+    relative = xy - pivot
+    if not len(relative) or not len(cells):
+        return 0.0, 0.0, 0.0, 0.0
+    x, y = np.ascontiguousarray(relative.T)
+    window = _floor_window(x, y, pivot, max(turn_deg, wide_deg), reach)
+    if window is None:
+        return 0.0, 0.0, 0.0, 0.0
+    (x0, width, nx), (y0, height, ny) = window
+    shape = (nx, ny)
 
-    def grid(ij):
-        ok = (ij >= 0).all(axis=1) & (ij < n).all(axis=1)
-        g = np.zeros((n, n), np.float32)
-        g[ij[ok, 0], ij[ok, 1]] = 1
-        return g
+    # Rotation must not improve the score simply by hiding unmatched
+    # walls beyond the 32 m window. Only points originally in the window
+    # can be lost; distant returns outside it throughout never count.
+    n = int(2 * FLOOR_HALF_M / CELL)
+    origin = np.floor(np.asarray(pivot) / CELL).astype(np.int64) - n//2
+    original = np.floor(xy / CELL).astype(np.int64) - origin
+    inside = ((original >= 0) & (original < n)).all(axis=1)
+
+    def grid(i, j, observed=False):
+        ok = (i >= 0) & (i < width) & (j >= 0) & (j < height)
+        g = np.zeros(shape, np.float32)
+        g[i[ok], j[ok]] = 1
+        lost = 0
+        if observed and not ok.all():
+            clipped = inside & ~ok
+            if clipped.any():
+                # Quantise and deduplicate at this turn, just like g.
+                lost = np.unique((i[clipped] << 32) | (j[clipped] & 0xFFFFFFFF)).size
+        return g, lost
 
     keys = np.fromiter(cells, np.int64, len(cells))
     ref = np.stack([(keys >> 32) - (1 << 30), (keys & 0xFFFFFFFF) - (1 << 30)], axis=1)
-    a = grid(ref - np.round(lo / CELL).astype(np.int64))
+    a, _ = grid(ref[:, 0] - x0, ref[:, 1] - y0)
     # A cell either way still counts, the walls being 5 cm of noise thick, but
     # half: with all three alike a turn of 2° goes unnoticed within 5 m.
     near = np.maximum.reduce([a, np.roll(a, 1, 0), np.roll(a, -1, 0), np.roll(a, 1, 1), np.roll(a, -1, 1)])
-    fa = np.fft.rfft2(np.maximum(a, 0.5 * near))
-    m = int(round(shift_m / CELL))
+    fa = np.fft.rfft2(a + near)  # integer weights 2 and 1
     shifts = np.arange(-m, m + 1) * CELL
     cost = 0.02 * np.hypot(shifts[:, None], shifts[None, :])
-    idx = np.r_[n - m:n, 0:m + 1]   # shifts of -m … m cells sit at the corners of the correlation
+    idx = np.ix_(np.arange(-m, m+1), np.arange(-m, m+1))
+    # Only these displacements need the second half of the inverse FFT.
+    # Keep zero first and negative shifts at the end, as in LoopCheck.
+    rows = np.r_[0:reach+1, -reach:0]
 
     def look(turns, best):
         for deg in turns:
             th = math.radians(deg)
-            rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
-            b = grid(np.floor(((xy - pivot) @ rot.T + pivot - lo) / CELL).astype(np.int64))
+            c, s = math.cos(th), math.sin(th)
+            # Quantise on the map grid before changing to local indices.
+            # Otherwise a grid resize can put a wall in a different cell.
+            b, lost = grid(np.floor((c*x - s*y + pivot[0]) / CELL).astype(np.int64) - x0,
+                           np.floor((s*x + c*y + pivot[1]) / CELL).astype(np.int64) - y0,
+                           observed=True)
             total = float(b.sum())
             if total < 1:
                 continue
-            corr = np.fft.irfft2(fa * np.conj(np.fft.rfft2(b)), s=(n, n))
+            total += lost
+            partial = np.fft.ifft(fa * np.conj(np.fft.rfft2(b)), axis=0)
+            corr = np.fft.irfft(partial[rows], n=ny)
+            # Recover exact half-cell votes. A different FFT size must
+            # not break a tie between repeated bays or change a veto.
+            np.rint(corr, out=corr)
+            corr *= 0.5
             if check is not None:
                 check.observe(corr, deg, total)
-            want = corr[np.ix_(idx, idx)] / total - cost - 0.002 * abs(deg)
+            want = corr[idx] / total - cost - 0.002 * abs(deg)
             i, j = np.unravel_index(want.argmax(), want.shape)
             if best is None or want[i, j] > best[0]:
-                best = (want[i, j], deg, i, j, b, float(corr[i-m, j-m] / total))
+                best = (want[i, j], deg, i, j, b, float(corr[i-m, j-m] / total), total)
         return best
 
     def fit(best):
-        _, _, i, j, b, _ = best
-        return float((near * np.roll(b, (i - m, j - m), axis=(0, 1))).sum() / b.sum())
+        _, _, i, j, b, _, total = best
+        return float((near * np.roll(b, (i - m, j - m), axis=(0, 1))).sum() / total)
 
     best = look(np.arange(-turn_deg, turn_deg + 0.01, step_deg), None)
-    if wide_deg > turn_deg and (best is None or abs(best[1]) > turn_deg - 0.01 or fit(best) < FLOOR_FIT):
+    if wide_deg > turn_deg and (best is None or abs(best[1]) > turn_deg - 0.01 or fit(best) < min_fit):
         more = np.arange(turn_deg + step_deg, wide_deg + 0.01, step_deg)
         best = look(np.r_[-more[::-1], more], best)
     if best is None:
@@ -1178,29 +1308,65 @@ def find_floor(cells, xy, pivot, turn_deg=FLOOR_TURN_DEG, shift_m=FLOOR_SHIFT_M,
     return math.radians(best[1]), shifts[best[2]], shifts[best[3]], fit(best)
 
 
-def may_fit(cells, xy, pivot, reach_m):
-    """The most find_floor could make of it: the share of the new wall points
-    xy (n, 2) with a remembered wall cell within reach_m, as they lie.
+class WallWindow:
+    """One observation, compared to several possible floors before FFT fitting."""
+    N = int(2 * FLOOR_HALF_M / CELL)
 
-    A staircase is a floor every few steps, with the stairwell's walls and
-    nothing else: a lobby 10 m from it is not looked for in each of them, at a
-    second or two a time with every callback waiting.
-    """
-    n = int(2 * FLOOR_HALF_M / CELL)
-    lo = np.round(np.floor((np.asarray(pivot, np.float64) - FLOOR_HALF_M) / CELL)).astype(np.int64)
-    r = int(round(reach_m / CELL))
-    keys = np.fromiter(cells, np.int64, len(cells))
-    ij = np.stack([(keys >> 32) - (1 << 30), (keys & 0xFFFFFFFF) - (1 << 30)], axis=1) - lo + r
-    ok = (ij >= 0).all(axis=1) & (ij < n + 2 * r).all(axis=1)
-    a = np.zeros((n + 2 * r, n + 2 * r), np.int32)
-    a[ij[ok, 0], ij[ok, 1]] = 1
-    c = np.zeros((n + 2 * r + 1, n + 2 * r + 1), np.int32)
-    c[1:, 1:] = a.cumsum(axis=0).cumsum(axis=1)
-    w = 2 * r + 1
-    near = c[w:, w:] - c[:-w, w:] - c[w:, :-w] + c[:-w, :-w] > 0   # (n, n): an old cell within r cells, either way
-    new = np.unique(np.floor(np.asarray(xy, np.float64) / CELL).astype(np.int64) - lo, axis=0)
-    new = new[(new >= 0).all(axis=1) & (new < n).all(axis=1)]
-    return float(near[new[:, 0], new[:, 1]].mean()) if len(new) else 0.0
+    def __init__(self, xy, pivot, turn_deg=0.0):
+        pivot = np.asarray(pivot, np.float64)
+        self.lo = np.floor(pivot / CELL).astype(np.int64) - self.N // 2
+        # Mark each cell once, regardless of how many scans saw the wall.
+        i, j = np.floor(np.asarray(xy, np.float64) / CELL).astype(np.int64).T
+        i -= self.lo[0]
+        j -= self.lo[1]
+        ok = (i >= 0) & (i < self.N) & (j >= 0) & (j < self.N)
+        occupied = np.zeros((self.N, self.N), bool)
+        occupied[i[ok], j[ok]] = True
+        self.rows, self.cols = occupied.nonzero()
+        self.rx = self.ry = self.pad = 0
+        if turn_deg and len(self.rows):
+            # Far walls sweep farther than the former 8 m estimate. Bound
+            # both axes of each occupied cell, including its outer edge
+            # and the neighbour counted by find_floor. Keep the old
+            # allowance near the device, and reuse the bounds across floors.
+            a = math.radians(turn_deg)
+            c, s = 1 - math.cos(a), math.sin(a)
+            x = np.abs(self.rows + self.lo[0] + 0.5 - pivot[0] / CELL) + 0.5
+            y = np.abs(self.cols + self.lo[1] + 0.5 - pivot[1] / CELL) + 0.5
+            base = round(a * FLOOR_HALF_M / (2 * CELL))
+            self.rx = np.maximum(base, np.ceil(c*x + s*y).astype(np.intp) + 1)
+            self.ry = np.maximum(base, np.ceil(s*x + c*y).astype(np.intp) + 1)
+            self.pad = int(max(self.rx.max(), self.ry.max()))
+
+    def coverage(self, cells, reach_m):
+        """Share with an old wall within the allowed translation and turn."""
+        if not len(self.rows) or not len(cells):
+            return 0.0
+        shift = int(round(reach_m / CELL))
+        r = shift + self.pad
+        side = self.N + 2 * r
+        keys = np.fromiter(cells, np.int64, len(cells))
+        i = (keys >> 32) - (1 << 30) - self.lo[0] + r
+        j = (keys & 0xFFFFFFFF) - (1 << 30) - self.lo[1] + r
+        ok = (i >= 0) & (i < side) & (j >= 0) & (j < side)
+        if not ok.any():
+            return 0.0
+        # Summed area table with a zero border. Query only observed cells.
+        c = np.zeros((side + 1, side + 1), np.int32)
+        c[i[ok] + 1, j[ok] + 1] = 1
+        c.cumsum(axis=1, dtype=np.int32, out=c)
+        c.cumsum(axis=0, dtype=np.int32, out=c)
+        x, y = self.rows + r, self.cols + r
+        rx, ry = shift + self.rx, shift + self.ry
+        x0, x1 = x - rx, x + rx + 1
+        y0, y1 = y - ry, y + ry + 1
+        count = c[x1, y1] - c[x0, y1] - c[x1, y0] + c[x0, y0]
+        return float((count > 0).mean())
+
+
+def may_fit(cells, xy, pivot, reach_m):
+    """Single-floor precheck. Reuse WallWindow when comparing several floors."""
+    return WallWindow(xy, pivot).coverage(cells, reach_m)
 
 
 def ambiguous_floor(floors, chosen, walls, here, found):
@@ -1218,7 +1384,8 @@ def ambiguous_floor(floors, chosen, walls, here, found):
     c, s = math.cos(yaw), math.sin(yaw)
     pivot = np.asarray(here[:2])
     moved = (walls-pivot) @ np.array([[c, s], [-s, c]]) + pivot + (dx, dy)
-    return any(may_fit(f.cells, moved, pivot, CELL) >= max(FLOOR_FIT, fit-0.06) for f in rivals)
+    window = WallWindow(moved, pivot)
+    return any(window.coverage(f.cells, CELL) >= max(FLOOR_FIT, fit-0.06) for f in rivals)
 
 
 def returning_shaft(landings, boarding, z, floors):
@@ -3244,7 +3411,11 @@ class MapFrame:
         if got is None:
             return None
         x, y, z = move_point((self.T[0], (0.0, 0.0, 0.0)), got[0], got[1], 1.0)
-        return (x / z, y / z, math.degrees(math.atan(math.hypot(x, y) / z)), got[2])
+        # A sideways or inverted tie has no usable upward slope. In
+        # particular, a negative z must not bypass the positive tilt limit.
+        if z <= 1e-9 or not all(map(math.isfinite, (x, y, z))):
+            return None
+        return (x / z, y / z, math.degrees(math.atan2(math.hypot(x, y), z)), got[2])
 
     def _tilt(self, slope, pivot):
         """Tilt the frame about pivot (map frame) so that what lies along x and y rises by slope."""
@@ -3585,7 +3756,8 @@ class MapFrame:
         turn_deg, wide_deg, step_deg = turns
         if check is None and (LOOP_GUARD == "true" or (LOOP_GUARD == "watch" and reports is not None)):
             check = LoopCheck()
-        found = find_floor(floor.cells, walls, here[:2], turn_deg, shift_m, step_deg, wide_deg, check=check)
+        found = find_floor(floor.cells, walls, here[:2], turn_deg, shift_m, step_deg, wide_deg,
+                           check=check, min_fit=threshold)
         if check is None:
             return found
         yaw, dx, dy, fit = found
@@ -3618,11 +3790,13 @@ class MapFrame:
         if the same placement fits both.
         """
         walls = xyz[(xyz[:, 2] > here[2] + 0.2) & (xyz[:, 2] < here[2] + 1.5), :2].astype(np.float64)
-        first = None
+        first = window = None
         for floor in floors:
-            reach = shift_m + math.radians(FLOOR_WIDE_DEG) * 0.5 * FLOOR_HALF_M
-            if first is not None and may_fit(floor.cells, walls, here[:2], reach) < FLOOR_FIT:
-                continue
+            if first is not None:
+                if window is None:
+                    window = WallWindow(walls, here[:2], FLOOR_WIDE_DEG)
+                if window.coverage(floor.cells, shift_m) < FLOOR_FIT:
+                    continue
             found = self._measure_floor(floor, walls, here, (FLOOR_TURN_DEG, FLOOR_WIDE_DEG, 0.5),
                                         shift_m, "lift", reports)
             if found is None:
@@ -3851,9 +4025,9 @@ class MapFrame:
         if self.tunnel.inside:
             return None   # its walls fit anywhere along it (_lay_on)
         walls = xyz[(xyz[:, 2] > here[2] + 0.2) & (xyz[:, 2] < here[2] + 1.5), :2].astype(np.float64)
-        reach = REFIT_SHIFT_M + math.radians(REFIT_WIDE_DEG) * 0.5 * FLOOR_HALF_M
+        window = WallWindow(walls, here[:2], REFIT_WIDE_DEG)
         for floor in near:
-            if may_fit(floor.cells, walls, here[:2], reach) < FLOOR_FIT:
+            if window.coverage(floor.cells, REFIT_SHIFT_M) < FLOOR_FIT:
                 continue   # not where its walls are, whatever is done with them
             found = self._floor_match(floor, walls, here, (REFIT_TURN_DEG, REFIT_WIDE_DEG, 0.25),
                                       REFIT_SHIFT_M, "stairs", WALKED_FIT)
@@ -3902,8 +4076,11 @@ class MapFrame:
         moved = xyz @ np.asarray(q_matrix(fitted[0]), np.float32).T + np.asarray(fitted[1], np.float32)
         up = floor.height_off(moved, here[2], slope)
         by = "the ceiling"
+        # Compare the correction at the aligned device, not at the map
+        # origin: on a 3% slope those differ by 2.4 m after 80 m.
+        dz = None if up is None else up[0] + up[1] * (here[0] + dx) + up[2] * (here[1] + dy)
         # Further than 1.5 m it is some other ceiling, unless that is how far the floor itself is (_which_floor).
-        if up is None or (abs(up[0]) > 1.5 and (not level or abs(up[0] - (floor.level - here[2])) > 0.5)):
+        if dz is None or (abs(dz) > 1.5 and (not level or abs(dz - (floor.level - here[2])) > 0.5)):
             up, by = (floor.level - here[2], 0.0, 0.0), "the height it was walked at before"
             if not level:
                 up, by = (0.0, 0.0, 0.0), "nothing: too little ceiling in view"
@@ -3948,7 +4125,7 @@ class MapFrame:
         rospy.logwarn("[map-frame] back on a floor mapped before — laid on it: moved %+.2f, %+.2f m, turned "
                       "%+.1f° (%d%% of the walls fit), height %+.2f m by %s, tilt %.1f°", dx, dy,
                       math.degrees(yaw), 100 * fit, up[0] + up[1] * px + up[2] * py, by,
-                      math.degrees(math.hypot(up[1], up[2])))
+                      math.degrees(math.atan(math.hypot(up[1], up[2]))))
         return move
 
     def _new_map(self, why):

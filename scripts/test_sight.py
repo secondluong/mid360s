@@ -187,6 +187,42 @@ def test_no_further_than_it_may_be():
     assert not found or found[0][0] < 0.6, found[:1]
 
 
+def test_one_wide_peak_cannot_hide_a_similar_wing_at_the_same_heading():
+    # The first four perfect shifts all describe the same place. A second
+    # place shares nine walls out of ten, inside the 12-point ambiguity gap.
+    new = np.array([(0, y) for y in (-19, -17, -14, -10, -5, 1, 5, 8, 13, 19)]) + 0.25
+    old = np.vstack([new + (x, y) for x in (0, 1) for y in (0, 1)] + [new[:-1] + (8, 0)])
+    found = find_wide(old, new, (0, 0), 8, view_m=20, cell=1, step_deg=360)
+    assert found[0][0] == 1 and found[1] == (0.9, 0.0, 8.0, 0.0), found
+
+
+def test_wide_partial_fft_matches_direct_wall_votes_at_both_edges():
+    # Odd FFT size; signed shifts, duplicate returns and half-weight neighbours.
+    rng = np.random.default_rng(18)
+    old = rng.uniform(-12, 12, (90, 2))
+    new = np.array([[-5.99, 0], [5.99, 0], [0, -5.99], [0, 5.99], [0, 5.99], [1, -2]])
+    cells = set(map(tuple, np.floor(old).astype(int)))
+    near = {(x+i, y+j) for x, y in cells for i, j in ((1, 0), (-1, 0), (0, 1), (0, -1))}
+    seen = set(map(tuple, np.floor(new).astype(int)))
+    expect = {}
+    for dx in range(-5, 6):
+        for dy in range(-5, 6):
+            if math.hypot(dx, dy) > 6:
+                continue
+            moved = {(x+dx, y+dy) for x, y in seen}
+            votes = len(cells & moved) + 0.5 * len((near - cells) & moved)
+            if votes:
+                expect[dx, dy] = votes / len(seen)
+    found = find_wide(old, new, (0, 0), 5, view_m=6, cell=1, step_deg=360, most=121, apart_m=0)
+    assert {(x, y): share for share, _, x, y in found} == expect
+
+
+def test_wide_zero_reach_has_only_one_shift_and_no_spurious_match():
+    new = np.array([[0.2, 0.2]])
+    assert find_wide(new, new, (0, 0), 0, step_deg=360) == [(1.0, 0.0, 0.0, 0.0)]
+    assert find_wide(new + 3, new, (0, 0), 0, step_deg=360) == []
+
+
 def test_nothing_seen_or_nothing_drawn_is_nothing_found():
     rng = np.random.default_rng(5)
     world = yard(rng)

@@ -211,6 +211,274 @@ def test_a_floor_seen_again_sloping_is_levelled():
     assert np.abs(back - true[::400]).max() < 0.08, np.abs(back - true[::400]).max()
 
 
+def test_ceiling_slope_limit_is_independent_of_map_heading():
+    x, y = np.mgrid[-5:5:.2, -5:5:.2].reshape(2, -1) + .1
+    ceiling = np.column_stack((x, y, np.full_like(x, 6.)))
+    floor = Floor(1.2)
+    floor.add(ceiling, 1.2)
+    for degrees in (0., 30., 45., 90., 135., 225.):
+        a = math.radians(degrees)
+        for grade in (.17, .19):
+            sx, sy = grade * math.cos(a), grade * math.sin(a)
+            seen = ceiling.copy()
+            seen[:, 2] -= .2 + sx*x + sy*y
+            up = floor.height_off(seen, 1.2, slope=True)
+            if grade < map_frame.TOP_SLOPE:
+                assert np.allclose(up, (.2, sx, sy)), (degrees, up)
+            else:
+                assert up is None, (degrees, up)
+
+
+def test_tilt_levels_a_known_plane_about_the_translated_pivot():
+    pivot = np.array([74., -83., 4.2])
+    shift = np.array([1., -.4, .3])
+    yaw = math.radians(38.)
+    for deg in (0., .2, 5., 9.9):
+        a = math.radians(deg)
+        for heading in (0., .7, -2.4):
+            slope = (math.tan(a)*math.cos(heading), math.tan(a)*math.sin(heading))
+            move = shift_frame(IDENTITY, yaw, pivot, shift, slope)
+            assert close(move_point(move, *pivot), pivot + shift, 1e-10)
+            # Construct the 100 m baseline independently of shift_frame.
+            direction = heading - yaw
+            along = np.array([math.cos(a)*math.cos(direction), math.cos(a)*math.sin(direction), -math.sin(a)])
+            end = move_point(move, *(pivot + 100*along))
+            expected = pivot + shift + 100*np.array([math.cos(heading), math.sin(heading), 0.])
+            assert close(end, expected, 1e-9), (deg, heading, end)
+
+
+def test_invalid_or_inverted_gravity_cannot_tilt_the_map():
+    from unittest.mock import Mock
+    m = bare_node(0.)
+    m.up = Mock()
+    for angle, sx in ((90., 0.), (175., 0.), (0., np.nan), (0., np.inf)):
+        m.up.slope.return_value = (sx, 0., 12.)
+        before = m.T = (quat(0., math.radians(angle), 0.), (1., 2., 3.))
+        assert m._up_in_map() is None
+        m._level((0., 0., 0.))
+        m._keep_level()
+        assert m.T is before
+    m.up.where.assert_not_called()
+
+
+def test_ceiling_limit_is_at_the_aligned_device_not_the_map_origin():
+    x, y = np.mgrid[-5:5:.2, -5:5:.2].reshape(2, -1) + .1
+    for origin in (0., 80., -80.):
+        floor = Floor(1.2)
+        top = np.column_stack((origin + x, y, np.full_like(x, 5.)))
+        floor.add(top, 1.2)
+        for dz in (.25, 1.48, 1.52, 2.):
+            # A horizontal fit moves the device 1 m before levelling.
+            here = (origin - 1., 0., 1.2)
+            observed = top - (1., 0., dz)
+            observed[:, 2] -= .03 * x
+            up, _ = MapFrame._floor_correction(floor, observed, here, (0., 1., 0., .9), True, False)
+            if dz > 1.5:
+                assert up == (0., 0., 0.), (origin, dz, up)
+            else:
+                assert abs(up[0] + origin*up[1] - dz) < .005, (origin, dz, up)
+                assert abs(up[1] - .03) < .001, up
+
+
+def test_diagonal_ceiling_strip_cannot_set_cross_corridor_tilt():
+    # Ten metres along each axis, only three cells across. Support for
+    # a height translation, not for tilting the rest of the building.
+    x, side = np.mgrid[-10:10:.2, -1:2].reshape(2, -1)
+    top = np.column_stack((x + .1, x + .1 + side*.2, np.full_like(x, 3.)))
+    floor = Floor(1.2)
+    floor.add(top, 1.2)
+    top[:, 2] -= .25 + side*.02
+    up = floor.height_off(top, 1.2, slope=True)
+    assert close(up, (.25, 0., 0.)), up
+
+
+def test_remote_ceiling_patch_cannot_give_a_corridor_false_width():
+    x = np.arange(-12., 12., .2) + .1
+    for diagonal in (False, True):
+        strip = np.vstack([np.column_stack((x, (x if diagonal else x*0) + d)) for d in (-.2, 0., .2)])
+        patch = np.array([(-18.9 + .2*k, 22.1) for k in range(4)])
+        xy = np.vstack((strip, patch))
+        top = np.column_stack((xy, np.full(len(xy), 4.)))
+        floor = Floor(1.2)
+        floor.add(top, 1.2)
+        top[:, 2] -= .2
+        top[-4:, 2] -= .35
+        # These four cells alone make the short-axis spread exceed 2 m.
+        assert np.linalg.eigvalsh(np.cov(xy.T, bias=True))[0] >= map_frame.TOP_REACH_M**2
+        assert close(floor.height_off(top, 1.2, slope=True), (.2, 0., 0.))
+        # Too much variation even for a vertical translation: do nothing.
+        top[:len(strip), 2] -= .03 * strip[:, 0]
+        assert floor.height_off(top, 1.2, slope=True) is None
+
+
+def test_broad_ceiling_is_refitted_without_a_remote_patch():
+    x, y = np.mgrid[-4:4:.2, -4:4:.2].reshape(2, -1) + .1
+    xy = np.vstack((np.column_stack((x, y)), [[20.1 + .2*k, 12.1] for k in range(6)]))
+    top = np.column_stack((xy, np.full(len(xy), 4.)))
+    floor = Floor(1.2)
+    floor.add(top, 1.2)
+    top[:, 2] -= .2 + .012*xy[:, 0] - .015*xy[:, 1]
+    top[-6:, 2] -= .09  # within the residual gate but well outside the room
+    assert close(floor.height_off(top, 1.2, slope=True), (.2, .012, -.015))
+
+
+def test_ceiling_maxima_match_single_scan_keys_even_with_distant_returns():
+    rng = np.random.default_rng(74)
+    for dtype in (np.float32, np.float64):
+        # Several observations in each cell, including negative coordinates.
+        xy = np.mgrid[-40:40, -15:15].reshape(2, -1).T * map_frame.TOP_CELL + .03
+        top = np.column_stack((xy, rng.uniform(2.1, 3., len(xy)))).astype(dtype)
+        lower = top.copy()
+        lower[:, 2] -= .2
+        dense = np.vstack((lower, top, lower))
+        rng.shuffle(dense)
+        for extra in ([], [[-5000., 5000., 2.5]]):
+            extra = np.asarray(extra, dtype=dtype).reshape(-1, 3)
+            # A single outlier must not cause a room-sized grid to grow
+            # to the size of a city. Both paths produce sorted packed keys.
+            expected = map_frame.top_cells(np.vstack((top, extra)), 0.)
+            actual = map_frame.top_cells(np.vstack((dense, extra)), 0.)
+            for got, want in zip(actual, expected):
+                assert got.dtype == want.dtype
+                np.testing.assert_array_equal(got, want)
+        assert not len(map_frame.top_cells(dense, 5.)[0])
+
+
+def test_wall_window_reuses_unique_cells_without_counting_outside_the_window():
+    # The observation stops at the 32 m window, but old walls just beyond
+    # it can still be within reach. Repeated points get no extra votes.
+    xy = np.array([[-15.95, .05]] * 500 + [[15.95, .05], [.05, .05], [16.05, .05], [-16.05, .05]])
+    window = map_frame.WallWindow(xy, (0., 0.))
+    center = wall_cells(np.array([[.05, .05, 1.]]), 0.)
+    edges = wall_cells(np.array([[-16.05, .05, 1.], [16.05, .05, 1.]]), 0.)
+    assert window.coverage(center, 0.) == 1/3
+    assert window.coverage(edges, 0.) == 0.
+    assert window.coverage(edges, .1) == 2/3
+    assert window.coverage(center, .1) == 1/3
+    assert window.coverage(set(), .1) == 0.
+    assert may_fit(edges, xy[:0], (0., 0.), 1.) == 0.
+    assert may_fit(edges, xy, (100., 100.), 1.) == 0.
+
+
+def test_wall_window_covers_rotated_outer_cells_and_their_neighbours():
+    rng = np.random.default_rng(57)
+    for limit, shift in ((16, 1.5), (6, 2.5)):
+        for sign in (-1, 1):
+            pivot = rng.uniform(-100, 100, 2)
+            xy = rng.uniform(-15.9, 15.9, (500, 2))
+            angle = math.radians(sign * limit)
+            c, s = math.cos(angle), math.sin(angle)
+            moved = xy @ np.array([[c, s], [-s, c]]) + pivot + (shift, -shift)
+            moved[:, 0] += map_frame.CELL
+            cells = wall_cells(np.column_stack((moved, np.ones(len(xy)))), 0.)
+            window = map_frame.WallWindow(xy + pivot, pivot, limit)
+            assert window.coverage(cells, shift) == 1.
+            assert window.coverage(set(), shift) == 0.
+
+
+def distant_walls(spacing, degrees, dy):
+    x = np.linspace(12.7, 15.65, 200)
+    xy = np.vstack([np.column_stack((x, y + .25*np.sin(5*x + 2*y))) for y in (-spacing, 0., spacing)])
+    a = math.radians(degrees)
+    c, s = math.cos(a), math.sin(a)
+    drawn = xy @ np.array([[c, s], [-s, c]]) + (0., dy)
+    z = np.ones(len(xy))
+    return np.column_stack((xy, z)), set(wall_cells(np.column_stack((drawn, z)), 0.))
+
+
+def test_lift_does_not_skip_a_second_floor_when_only_distant_walls_are_visible():
+    xyz, cells = distant_walls(.4, 15., 1.2)
+    nearest, landing = Floor(0.), Floor(1.9)
+    nearest.cells = set(wall_cells(xyz - (20., 0., 0.), 0.))
+    landing.cells = cells
+    # The old precheck assumed walls 8 m away and discarded this floor.
+    reach = FLOOR_SHIFT_M + math.radians(FLOOR_WIDE_DEG) * 8
+    assert may_fit(cells, xyz[:, :2], (0., 0.), reach) < FLOOR_FIT
+    with given(map_frame, LOOP_GUARD="true"):
+        floor, fit = bare_node(0.)._which_floor([nearest, landing], xyz, (0., 0., 0.), FLOOR_SHIFT_M, [])
+    assert floor is landing and np.allclose(fit, (math.radians(15.), 0., 1.2, 1.))
+
+
+def test_stair_search_continues_when_first_pass_only_meets_lift_threshold():
+    xyz, cells = distant_walls(1., 5.5, 2.3)
+    narrow = find_floor(cells, xyz[:, :2], (0., 0.), 3., 2.5, .25)
+    assert FLOOR_FIT <= narrow[3] < map_frame.WALKED_FIT
+    m, floor = bare_node(0.), Floor(0.)
+    floor.cells, floor.seen = cells, WALKED_SEEN
+    m.floors = [floor]
+    with given(map_frame, LOOP_GUARD="true"):
+        move = m._walked_back({}, xyz, (0., 0., 0.))
+    assert move is not None and np.allclose(move[1], (0., 2.3, 0.))
+    assert abs(math.degrees(turn_of(move[0])[2]) - 5.5) < 1e-6
+
+
+def test_opposite_edges_of_the_floor_window_are_not_neighbours():
+    y = np.arange(120)*.1 - 5.97
+    for axis in (0, 1):
+        for sign in (-1., 1.):
+            wall = np.empty((len(y), 2))
+            wall[:, axis], wall[:, 1-axis] = sign*15.75, y
+            cells = wall_cells(np.column_stack((wall, np.ones_like(y))), 0.)
+            for check in (None, map_frame.LoopCheck()):
+                opposite = wall.copy()
+                opposite[:, axis] *= -1
+                found = find_floor(cells, opposite, (0., 0.), turn_deg=0., check=check)
+                assert found[3] == 0., found
+                if check is not None:
+                    assert max(check.score, check.rival) < 1e-6
+            # A real shift on the same edge still fits.
+            moved = wall.copy()
+            moved[:, axis] -= sign*.5
+            found = find_floor(cells, moved, (0., 0.), turn_deg=0.)
+            assert found[axis+1] == sign*.5 and found[3] == 1., found
+
+
+def clipped_view():
+    rng = np.random.default_rng(123)
+    center = rng.uniform(-3., 3., (160, 2))
+    edge = rng.uniform([14.9, -15.8], [15.8, -8.5], (1500, 2))
+    angle = math.radians(12.)
+    c, s = math.cos(angle), math.sin(angle)
+    rot = np.array([[c, s], [-s, c]])
+    return center, edge, rot
+
+
+def test_rotating_unmatched_walls_out_of_view_cannot_place_a_floor():
+    center, edge, rot = clipped_view()
+    floor = Floor(0.)
+    floor.cells = set(wall_cells(np.column_stack((center @ rot, np.ones(len(center)))), 0.))
+    xy = np.vstack((center, edge))
+    xyz = np.column_stack((xy, np.ones(len(xy))))
+    total = len(wall_cells(np.column_stack((xy @ rot, xyz[:, 2])), 0.))
+    # The surviving patch alone used to give a unique, 100% placement.
+    assert len(floor.cells) > map_frame.LoopCheck.MIN_CELLS
+    reports = []
+    m = bare_node(0.)
+    with given(map_frame, LOOP_GUARD="true"):
+        _, fit = m._which_floor([floor], xyz, (0., 0., 0.), FLOOR_SHIFT_M, reports)
+    assert reports[0][2] == "no_fit" and fit[3] < FLOOR_FIT
+    assert fit[3] == reports[0][-2] == len(floor.cells) / total
+    assert m._lay_on(floor, xyz, (0., 0., 0.), None, FLOOR_SHIFT_M, False, found=fit) is None
+    assert m.T == IDENTITY
+
+
+def test_clipped_wall_counts_once_and_always_distant_points_do_not_count():
+    center, edge, rot = clipped_view()
+    # Mirror the scene to exercise the opposite edge and signed bin keys.
+    for sign in (-1., 1.):
+        pivot = np.array([37.25, -83.75])
+        drawn = sign * center @ rot + pivot
+        cells = wall_cells(np.column_stack((drawn, np.ones(len(drawn)))), 0.)
+        once = sign * np.vstack((center, edge[:20])) @ rot + pivot
+        total = len(wall_cells(np.column_stack((once, np.ones(len(once)))), 0.))
+        xy = sign * np.vstack((center, np.repeat(edge[:20], 10, axis=0), edge + 40)) + pivot
+        check = map_frame.LoopCheck()
+        fit = find_floor(cells, xy, pivot, 16., step_deg=2., check=check)
+        assert check.cells == len(cells) and check.status == "unique"
+        assert fit[3] == check.score == len(cells) / total > map_frame.WALKED_FIT
+        assert np.allclose(fit[:3], (math.radians(12.), 0., 0.))
+
+
 def test_a_plain_corridor_does_not_slide_the_map_along_itself():
     rng = np.random.default_rng(2)
     u = rng.random(20000) * 30
@@ -247,6 +515,49 @@ def test_loop_guard_for_repeated_corridors_and_columns():
         assert best[3] > 0.95 and abs(best[1]-0.4) < 0.11, best
         assert check.status == "ambiguous" and check.rival > 0.9, vars(check)
         assert best == find_floor(cells, observed, (0., 0.))
+
+
+def test_cropped_floor_search_preserves_all_competing_positions():
+    # Compare to a full 32 m window plus padding, regardless of where the
+    # observations lie. Check every rival score, not just the winning pose.
+    def full(x, y, pivot, degrees, reach):
+        n = round(2 * map_frame.FLOOR_HALF_M / map_frame.CELL)
+        start = np.floor(np.asarray(pivot) / map_frame.CELL).astype(int) - n//2
+        return tuple((v, n, n + 2*(reach+1)) for v in start)
+
+    def measure():
+        check = map_frame.LoopCheck()
+        fit = find_floor(cells, observed, pivot, 6., 2.5, 1., 12., check)
+        return fit, check
+
+    rng = np.random.default_rng(154)
+    pivot = np.array([48.23, -22.37])
+    for sign in (-1., 1.):
+        for axis in (0, 1):
+            points = repeated_bays(columns=axis == 1)
+            points[:, :2] += pivot
+            cells = wall_cells(points, 0.)
+            observed = points[sign * (points[:, 0] - pivot[0]) > 4., :2] - (sign*.4, .2)
+            # Include a thin band straddling the original window edge.
+            edge = rng.uniform(-2., 2., (300, 2)) + pivot
+            edge[:, axis] += sign*15.5
+            observed = np.vstack((observed, edge))
+            actual, check = measure()
+            with given(map_frame, _floor_window=full):
+                expected, reference = measure()
+            assert actual == expected, (actual, expected)
+            assert (check.status, check.cells, check.turns) == (reference.status, reference.cells, reference.turns)
+            np.testing.assert_array_equal(check.peaks, reference.peaks)
+
+
+def test_off_center_floor_window_skips_empty_space_but_not_the_opposite_search_margin():
+    # Looking down a side corridor should not allocate the full window.
+    pivot = (0., 0.)
+    x, y = np.array([10., 14.]), np.array([-.3, .3])
+    rows, cols = map_frame._floor_window(x, y, pivot, 0., 50)
+    assert rows[2] < 200 and cols[2] < 160, (rows, cols)
+    assert rows[0] <= 49 and rows[0]+rows[1] == 160
+    assert map_frame._floor_window(x+10, y, pivot, 0., 50) is None
 
 
 def test_loop_guard_defers_a_bad_lift_fit_and_does_not_switch_storeys():
@@ -918,18 +1229,31 @@ def yaw_of(q):
 
 def test_batched_wall_angles_are_identical_to_full_histograms():
     rng = np.random.default_rng(413)
-    for n, cell, far in ((800, 0.03, 2.5), (7999, 0.03, 2.5), (2500, 0.08, 20)):
+    # A batch can straddle the two axes, or end with just one direction.
+    for n, count, cell, far in ((800, 90, .03, 2.5), (7999, 90, .03, 2.5), (2500, 90, .08, 20),
+                                (4000, 17, .03, 2.5), (5500, 9, .03, 2.5), (16385, 1, .05, 15)):
         xy = rng.uniform(-0.7*far, 0.7*far, (n, 2))
         xy[:3] = [[0., 0.], [cell, -cell], [-cell, 0.]]
-        a = np.radians(np.arange(90))
+        a = np.radians(np.arange(count) if count == 90 else (np.arange(count) - count//2) * .05)
         x, y = xy[:, :1], xy[:, 1:]
         c, s = np.cos(a), np.sin(a)
         w = np.concatenate((x*c+y*s, y*c-x*s), axis=1)
         span = int(2*far/cell)+4
-        idx = np.floor(w/cell).astype(np.int64)+span//2+np.arange(180)*span
-        h = np.bincount(idx.ravel(), minlength=180*span).reshape(180, span)
+        idx = np.floor(w/cell).astype(np.int64)+span//2+np.arange(2*count)*span
+        h = np.bincount(idx.ravel(), minlength=2*count*span).reshape(2*count, span)
         score = ((h[:, 1:]+h[:, :-1])**2).sum(axis=1)
-        np.testing.assert_array_equal(map_frame.bunched(xy, a, cell, far), score[:90]+score[90:])
+        np.testing.assert_array_equal(map_frame.bunched(xy, a, cell, far), score[:count]+score[count:])
+
+
+def test_wall_angle_search_handles_empty_and_read_only_inputs():
+    a = np.radians([-2., -.05, 0., .05, 2.])
+    xy = np.array([[.03, -.03, 1.], [-.06, .09, 2.], [0., 0., 3.]], np.float32)[:, :2]
+    xy.setflags(write=False)
+    a.setflags(write=False)
+    np.testing.assert_array_equal(map_frame.bunched(xy[:0], a, .03, 2.5), np.zeros(len(a)))
+    assert map_frame.bunched(xy, a[:0], .03, 2.5).shape == (0,)
+    expected = map_frame.bunched(xy.astype(np.float64), a, .03, 2.5)
+    np.testing.assert_array_equal(map_frame.bunched(xy, a, .03, 2.5), expected)
 
 
 def test_idle_wall_search_resumes_on_motion_and_does_not_block_odom():
@@ -1172,6 +1496,25 @@ def test_a_scan_is_read_as_the_lidar_sent_it():
     assert abs(stamp - 1796710950.25) < 1e-6 and got.dtype == np.float32 and (got == xyz).all()
     stamp, got = livox_xyz(wire(12.5, xyz[:0], name=b"")._buff)
     assert stamp == 12.5 and got.shape == (0, 3)
+
+
+def test_livox_range_boundaries_and_reflectivity_survive_bad_returns():
+    half, two = np.float32(0.5), np.float32(2)
+    xyz = np.array([[0, 0, half], [np.nextafter(half, np.float32(0)), 0, 0],
+                    [0, -two, 0], [0, 0, -np.nextafter(two, np.float32(0))],
+                    [0, 0, 0]], np.float32)
+    levels = [255, 0, 7, 126, 1]
+    bad = np.array([[np.nan, 0, 0], [1, np.inf, 0], [0, 2, -np.inf]], np.float32)
+    for points, values in ((xyz, levels), (np.insert(xyz, [0, 2, 5], bad, axis=0),
+                                           [9, 255, 0, 8, 7, 126, 1, 6])):
+        buff = wire(42.125, points, name=b"a", reflectivity=values)._buff
+        stamp, got, intensity = livox_xyz(buff, True)
+        assert stamp == 42.125 and np.array_equal(got, xyz)
+        assert intensity.dtype == np.uint8 and intensity.tolist() == levels
+        assert np.array_equal(livox_xyz(buff)[1], xyz)
+        assert map_frame.range_counts(got) == (3, 1)
+    _, got, intensity = livox_xyz(wire(12, bad)._buff, True)
+    assert got.shape == (0, 3) and intensity.shape == (0,)
 
 
 def in_a_car(walls, seconds, runs_off, turn=lambda t: 0.0, tilt=(0.05, -0.08), every=0.1, rng=None):

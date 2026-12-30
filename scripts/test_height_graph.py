@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from height_graph import Keyframe, adjust, segments
+from height_graph import Keyframe, _folds, _link_weights, _prior, _solve, adjust, segments
 
 
 def route(drift, curb=0.0):
@@ -22,6 +22,31 @@ def route(drift, curb=0.0):
 
 
 class HeightGraphTest(unittest.TestCase):
+    def test_compact_fit_matches_dense_fit_even_for_shared_knots(self):
+        rng = np.random.default_rng(39)
+        for n, length in ((6, 60.), (17, 166.3), (192, 3400.)):
+            spacing = length/n
+            knots = np.linspace(0, length, n+1)
+            s = np.sort(np.r_[knots, knots, rng.uniform(0, length, 200)])
+            i = np.arange(1, len(s))
+            j = i-1
+            j[::2] //= 2  # mix long links, adjacent points and halts
+            target = rng.normal(0., .2, len(i))
+            basis = np.maximum(0., 1-np.abs(s[:, None]-knots[1:])/spacing)
+            rows = basis[i]-basis[j]
+            steps = np.eye(n)-np.eye(n, k=-1)
+            prior = (20/spacing)**2 * (steps.T @ steps) + .32**2 * np.eye(n)
+            expected = np.zeros(n)
+            for _ in range(4):
+                weight = .1/np.maximum(.1, np.abs(rows @ expected-target))
+                expected = np.linalg.solve((rows.T*weight) @ rows + prior,
+                                           rows.T @ (weight*target))
+            cols, coeff = _link_weights(s, i, j, knots)
+            fit = _solve(cols, coeff, target, _prior(n, spacing))
+            self.assertEqual(fit[0], 0.)
+            np.testing.assert_allclose(np.interp(s, knots, fit), basis @ expected,
+                                       rtol=0., atol=1e-11)
+
     def test_robust_correction_preserves_grade_and_an_actual_step_up(self):
         keys = route(0.24, 0.30)
         keys[321] = keys[321]._replace(dz=-0.65)  # one false correspondence
@@ -42,6 +67,32 @@ class HeightGraphTest(unittest.TestCase):
         result = adjust(route(-0.20, 0.40))
         self.assertEqual(result.reason, "review")
         self.assertLess(result.after[0], result.before[0])
+
+    def test_repeated_visits_do_not_create_independent_references(self):
+        keys = route(.2)
+        # Three reverse passes over the same 25 references, spanning 72 s.
+        for k in range(240, 421):
+            x = abs((k-240) % 48-24)*3
+            ref = keys[x].t if (k-240) % 48 <= 24 else keys[k].t
+            keys[k] = keys[k]._replace(x=x, ref=ref)
+        result = adjust(keys)
+        self.assertGreater(result.links, 30)
+        self.assertEqual(result.reason, "insufficient")
+        self.assertFalse(result.offset.any())
+
+    def test_validation_excludes_shared_endpoints_in_either_role(self):
+        t = np.arange(421, dtype=float)
+        i, j = np.arange(240, 421), np.arange(180, -1, -1)
+        j[35], j[65], j[95] = j[0], i[35], i[0]
+        coverage = np.zeros(len(i), dtype=int)
+        for train, test in _folds(t, i, j):
+            coverage += test
+            self.assertGreaterEqual(train.sum(), 10)
+            fitted = set(i[train]) | set(j[train])
+            held = set(i[test]) | set(j[test])
+            self.assertTrue(fitted.isdisjoint(held))
+            self.assertGreaterEqual(np.abs(i[train, None]-i[test]).min(), 13)
+        self.assertTrue(np.all(coverage == 1))
 
     def test_missing_links_no_drift_or_excessive_drift_do_not_move_the_track(self):
         for keys, expected in [(route(0.0, 0.3), "no_gain"), (route(2.), "limit"),

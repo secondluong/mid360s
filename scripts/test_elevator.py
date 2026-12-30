@@ -278,6 +278,91 @@ def test_a_push_while_the_hand_tilts_is_not_a_lift():
     assert rejected(run(pushes((5, 0), (1.5, 0.8)), 20, pitch=pitch)[0], "tilted")
 
 
+def tilt_in_car(t):
+    # t6-203 walk1: about 35 degrees, 0.45 rad/s RMS over the push.
+    return 0.1 + 0.61 * min(max((t - 6) / 0.6, 0.0), 1.0)
+
+
+def test_long_push_in_a_steady_closed_car_can_tolerate_tilt():
+    for sign in (1, -1):
+        acc = pushes((5, 0), (2.5, sign * 0.6), (6, 0), (2.5, -sign * 0.6))
+        det = RideDetector()
+        events, h = run(acc, 20, pitch=tilt_in_car, reach=lambda t: 1.5 + 0.04 * math.sin(t), det=det)
+        assert kinds(events) == ["start", "stop"] and det.seen == 0.0, events
+        assert events[0][2] < 8.5 and abs(events[0][1] - 5) < 0.5, events
+        assert abs(events[1][1] - h) < 0.3, (events, h)
+
+
+def test_tilt_can_bridge_only_one_short_hole_with_independent_coverage():
+    class DropFrames(RideDetector):
+        def __init__(self, scans=(), poses=()):
+            super().__init__()
+            self.scans, self.poses = scans, poses
+
+        def add_scan(self, t, reach):
+            if round(t * 10) not in self.scans:
+                super().add_scan(t, reach)
+
+        def add_pose(self, t, *xyz):
+            if round(t * 10) not in self.poses:
+                super().add_pose(t, *xyz)
+
+    acc = pushes((5, 0), (2.5, 0.6), (6, 0), (2.5, -0.6))
+    expected, _ = run(acc, 20, pitch=tilt_in_car)
+    pair = (60, 61)
+    for det in (DropFrames(scans=pair), DropFrames(poses=pair)):
+        events, _ = run(acc, 20, pitch=tilt_in_car, det=det)
+        assert events == expected and kinds(events) == ["start", "stop"], events
+    for det in (DropFrames(pair, pair), DropFrames(pair, (61,)),
+                DropFrames(scans=(60, 61, 62)), DropFrames(poses=(60, 61, 70, 71)),
+                DropFrames(scans=(40, 41, 42)), DropFrames(poses=(80, 81, 82))):
+        events, _ = run(acc, 20, pitch=tilt_in_car, det=det)
+        assert kinds(events) == ["reject", "late"], events
+    # Still in a compact car, but a 12 cm range step across the outage.
+    events, _ = run(acc, 20, pitch=tilt_in_car, det=DropFrames(scans=pair),
+                    reach=lambda t: 1.5 if t < 6 else 1.62)
+    assert kinds(events) == ["reject", "late"], events
+
+
+def test_tilt_requires_continuous_evidence_not_just_matching_endpoints():
+    class Interrupted(RideDetector):
+        def __init__(self, fault):
+            super().__init__()
+            self.fault = fault
+
+        def add_pose(self, t, x, y, z):
+            if 6 < t < 7:
+                if self.fault == "pose gap":
+                    return
+                x += 0.4 if self.fault == "step" else 0.0
+                z += 0.3 if self.fault == "pickup" else 0.0
+            super().add_pose(t, x, y, z)
+
+        def add_scan(self, t, reach):
+            if self.fault == "scan gap" and 6 < t < 7:
+                return
+            if self.fault == "stale" and t > 7.5:
+                return
+            super().add_scan(t, reach)
+
+    acc = pushes((5, 0), (2.5, 0.6), (6, 0), (2.5, -0.6))
+    for fault in ("pose gap", "scan gap", "stale", "step", "pickup"):
+        events, _ = run(acc, 20, pitch=tilt_in_car, det=Interrupted(fault))
+        assert kinds(events) == ["reject", "late"], (fault, events)
+    for reach in (lambda t: 2.7, lambda t: 4.5 if t < 4.8 else 1.5, lambda t: 1.5 + 0.2 * math.sin(5*t)):
+        events, _ = run(acc, 20, pitch=tilt_in_car, reach=reach)
+        assert kinds(events) == ["reject", "late"], events
+
+
+def test_long_tilted_push_alone_cannot_override_other_vetoes():
+    acc = pushes((5, 0), (2.5, 0.6))
+    for pitch in (lambda t: 1.5 * tilt_in_car(t), lambda t: 0.3 + 0.14 * math.sin(2 * math.pi * t)):
+        assert rejected(run(acc, 12, pitch=pitch)[0], "tipping")
+    assert rejected(run(acc, 12, pitch=tilt_in_car, lio_follows=True)[0], "height change")
+    reverse = pushes((5, 0), (2.5, 0.6), (2.5, -0.6))
+    assert "start" not in kinds(run(reverse, 14, pitch=tilt_in_car)[0])
+
+
 def test_a_wearer_swaying_as_the_car_starts_is_still_a_lift():
     # Worn on a person who shifts their weight: 0.35 rad/s of tipping on the
     # ride recorded. Half as much again is not trusted until the car stops.
@@ -430,6 +515,48 @@ def test_the_level_at_rest_outlives_a_reset():
 
 def test_no_point_lio_no_verdict():
     assert rejected(run(LIFT_UP, 20, lio=False)[0], "no Point-LIO pose")
+
+
+def test_short_imu_loss_does_not_cut_braking_short():
+    class DropImu(RideDetector):
+        def __init__(self, start, duration):
+            super().__init__()
+            self.start, self.end = start, start + duration
+
+        def add_imu(self, t, *sample):
+            if self.start <= t < self.end:
+                return []
+            return super().add_imu(t, *sample)
+
+    for sign in (1, -1):
+        acc = pushes((5, 0), (2.5, sign * 0.6), (11, 0), (2.5, -sign * 0.6))
+        full, h = run(acc, 25, shake=0)
+        for start in (7.35, 18.55, 20.85):
+            events, _ = run(acc, 25, shake=0, det=DropImu(start, 0.05))
+            assert kinds(events) == ["start", "stop"], events
+            assert abs(events[-1][1] - full[-1][1]) < 0.02, events
+            assert abs(events[-1][1] - h) < 0.05, events
+    # A large outage still invalidates the ride, even in a closed car.
+    events, _ = run(acc, 15, shake=0, det=DropImu(10, 0.25))
+    assert kinds(events) == ["start", "abort"] and events[-1][1] == "imu gap", events
+
+
+def test_gap_fill_does_not_supply_quiet_samples_or_bridge_long_outages():
+    def window(gap):
+        det = RideDetector()
+        run(LIFT_UP, 9, shake=0, det=det)
+        assert det.riding
+        mean, variance = det._smooth(det._t + gap, G + 1.0)
+        n = len(det._win)
+        assert abs(variance - (1 - 1/n)/n) < 1e-8  # real observations only
+        return det, mean
+
+    det, mean = window(0.055)
+    assert len(det._fill) == 10 and abs(mean - 6/(len(det._win)+10)) < 1e-8
+    det.reset()
+    assert not det._fill
+    det, mean = window(0.105)
+    assert not det._fill and abs(mean - 1/len(det._win)) < 1e-8
 
 
 def test_ride_without_a_stop_ends_when_we_walk_off():

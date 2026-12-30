@@ -7,9 +7,10 @@ one push as it starts and an opposite one as it stops. RideDetector finds that
 pair and integrates the height in between.
 
 The push alone is not enough: picking the device up or turning it in the hand
-produced one in the field. A ride is only called when, during the push, the
-device was also held steady, Point-LIO saw it neither climb nor walk, and the
-lidar saw a space the size of a lift car.
+produced one in the field. Normally the device must also be held steady,
+Point-LIO see it neither climb nor walk, and the lidar see a space the size
+of a lift car. For a long push in a small closed car, continuous evidence
+that the device stayed in place can allow a change of tilt.
 
 Whoever wears the device will not stand still for it, and a ride that is
 missed draws the next floor on top of this one. So when only the wearer was
@@ -77,6 +78,14 @@ class RideDetector:
     LIO_MAX_XY = 0.3     # m moved while the car starts: taking steps
     SCANS_MIN = 3
 
+    # Extra evidence required to tolerate a change of tilt (_steady_car).
+    CAR_TURN_MAX = 0.5   # rad/s RMS
+    CAR_TILT_MAX = 40.0  # degrees
+    CAR_GAP_S = 0.25     # 10 Hz scans and poses, allow a missed frame
+    CAR_BRIDGE_S = 0.35  # two missed frames, once, covered by the other stream
+    CAR_COVER_S = 0.15   # normal 10 Hz cadence plus jitter
+    CAR_DRIFT_M = 0.15   # 3-D displacement relative to the car
+
     # The ride
     STOP_FRAC = 0.25     # of top speed: slower than this is stopped
     STOP_V = 0.15        # m/s
@@ -88,6 +97,8 @@ class RideDetector:
     RIDE_MAX_S = 90.0
     OPEN_SCANS = 10      # this many scans in a row reaching past the car
     IMU_GAP_S = 0.2
+    IMU_PERIOD_S = 0.005  # Mid-360, 200 Hz
+    IMU_FILL_S = 0.065    # longer intervals can span a reversal, not a straight line
 
     # A car the lidar sees out of (_sees_out)
     OUT_STEADY = 0.75    # of the speed the first push left is still there: picked up, it is gone again
@@ -126,6 +137,7 @@ class RideDetector:
         self._t = None
         self._t_first = None
         self._win = collections.deque()
+        self._fill = collections.deque()
         self._sum = 0.0
         self._sumsq = 0.0
         self._t_rough = None     # when the device was last not quiet
@@ -335,6 +347,17 @@ class RideDetector:
 
     def _smooth(self, t, a):
         d = a - G
+        # A short outage in a push can empty the tail of the box filter
+        # early and end braking too soon. Restore only the missing weight
+        # in the mean, never extra votes for quiet or extra detector ticks.
+        if self._win and (self.state != IDLE or self._shadow):
+            prev, v = self._win[-1]
+            gap = t - prev
+            if (0.02 < gap <= self.IMU_FILL_S and not self._fill
+                    and len(self._win) >= 0.9 * self.BOX_S / self.IMU_PERIOD_S):
+                steps = round(gap / self.IMU_PERIOD_S)
+                for i in range(1, steps):
+                    self._fill.append((prev + gap*i/steps, v + (d-v)*i/steps))
         self._win.append((t, d))
         self._sum += d
         self._sumsq += d * d
@@ -344,7 +367,12 @@ class RideDetector:
             self._sumsq -= old * old
         n = len(self._win)
         mean = self._sum / n
-        return mean, max(0.0, self._sumsq / n - mean * mean)
+        var = max(0.0, self._sumsq / n - mean * mean)
+        if self._fill:
+            while self._fill and self._fill[0][0] < t - self.BOX_S:
+                self._fill.popleft()
+            mean = (self._sum + sum(x for _, x in self._fill)) / (n + len(self._fill))
+        return mean, var
 
     def _pose_at(self, t):
         for p in reversed(self._poses):
@@ -372,7 +400,7 @@ class RideDetector:
         if prev and t - prev["t"] < self.RIDE_MAX_S and -2.0 < self.v / prev["v"] < -0.5:
             return None, (sh and self._rode_unseen(t, sh)) or "the stop of a ride that was not followed"
         lidar = self._lidar_disagrees(t)
-        busy = None if lidar else self._wearer_busy()
+        busy = None if lidar else self._wearer_busy(t)
         if busy or lidar:
             at = self._poses[-1] if self._poses else None
             self._unmatched = {"t": t, "v": self.v, "xy": at and at[1:3], "open": 0}
@@ -387,23 +415,68 @@ class RideDetector:
             return None, lidar or busy
         return self._pose_at(self._t_open - self.BOX_S / 2), None
 
-    def _wearer_busy(self):
+    def _wearer_busy(self, t):
         """Why this push cannot be trusted on its own, though it may well be a lift."""
         rough = math.sqrt(self._rough / max(self._n, 1))
         if rough > self.ROUGH_MAX:
             return "shaking %.1f m/s²" % rough
         turn = math.sqrt(max(self._turn, 0.0) / max(self._n_push, 1))
-        if turn > self.TURN_MAX:
-            return "tipping %.2f rad/s" % turn
         dot = sum(a * b for a, b in zip(self.up, self._up0))
         tilt = math.degrees(math.acos(max(-1.0, min(1.0, dot))))
-        if tilt > self.TILT_MAX:
-            return "tilted %.0f°" % tilt
+        if turn > self.TURN_MAX or tilt > self.TILT_MAX:
+            if turn > self.CAR_TURN_MAX or tilt > self.CAR_TILT_MAX or not self._steady_car(t):
+                return "tipping %.2f rad/s" % turn if turn > self.TURN_MAX else "tilted %.0f°" % tilt
         lag = self.BOX_S / 2
         a, b = self._pose_at(self._t0 - lag), self._pose_at(self._t_open - lag)
         if math.dist(a[1:3], b[1:3]) > self.LIO_MAX_XY:
             return "walking %.2f m" % math.dist(a[1:3], b[1:3])
         return None
+
+    def _steady_car(self, t):
+        """t6-203 walk1: 35° of tilt, but under 10 cm of motion in a 1.5 m car.
+
+        Require a strong, quiet push ending in a coast, not a reversal.
+        Check the whole path from a second before onset: a pickup and
+        return may leave both endpoints in exactly the same place.
+        """
+        onset = self._t0 - self.BOX_S / 2
+        if (self._guess or self._t_rough >= onset or self._t_open - self._t0 < 2.5
+                or abs(self.v) < 1.3 or abs(self._h_open) < 1.5
+                or t - self._t_open < self.END_HOLD_S):
+            return False
+
+        since = onset - 1.0
+        poses = [p for p in self._poses if p[0] >= since]
+        scans = [s for s in self._scans if s[0] >= since]
+        if not self._car_coverage(since, t, poses, scans):
+            return False
+        reach = [r for _, r in scans]
+        return (all(1.0 <= r <= 2.0 for r in reach) and max(reach) - min(reach) <= 0.25
+                and all(math.dist(poses[0][1:], p[1:]) <= self.CAR_DRIFT_M for p in poses))
+
+    def _car_coverage(self, since, t, poses, scans):
+        """Allow one short interior hole, never missing history or a stale tail."""
+        bridged = False
+        for stream, other in ((poses, scans), (scans, poses)):
+            if (not stream or stream[0][0] - since > self.CAR_GAP_S
+                    or not 0 <= t - stream[-1][0] <= self.CAR_GAP_S):
+                return False
+            for a, b in zip(stream, stream[1:]):
+                gap = b[0] - a[0]
+                if not 0 <= gap <= self.CAR_BRIDGE_S:
+                    return False
+                if gap <= self.CAR_GAP_S:
+                    continue
+                # Two missing frames: the other sensor must have observed
+                # the interval at normal cadence. Don't join a position
+                # or range jump across a hole, even inside the car limits.
+                if bridged or math.dist(a[1:], b[1:]) > 0.08:
+                    return False
+                coverage = [a[0]] + [p[0] for p in other if a[0] < p[0] < b[0]] + [b[0]]
+                if len(coverage) < 4 or any(y-x > self.CAR_COVER_S for x, y in zip(coverage, coverage[1:])):
+                    return False
+                bridged = True
+        return True
 
     def _lidar_disagrees(self, t):
         """Why this push was not a lift, whatever the wearer was doing."""

@@ -242,7 +242,8 @@ def find_wide(old_xy, new_xy, pivot, reach_m, view_m=16.0, cell=0.4, step_deg=3.
     on a finer one (map_frame.find_floor) before it is believed.
 
     Both are laid on grids about pivot and correlated at every heading
-    step_deg apart, every shift at once by the FFT. On an A55 that takes
+    step_deg apart, every shift at once by the FFT. Before skipping empty
+    rows and suppressing nearby peaks the full search on an A55 took
     4.3 s at a reach of 50 m (120 headings on a grid of 360 × 360), 1.6 s at
     30 m and 0.5 s at 10 m; numpy lets go of the interpreter meanwhile (a
     200 Hz callback beside it ran 6 ms late at worst).
@@ -253,48 +254,61 @@ def find_wide(old_xy, new_xy, pivot, reach_m, view_m=16.0, cell=0.4, step_deg=3.
     old = np.asarray(old_xy, np.float64) - pivot
     half = reach_m + view_m + cell
     old = old[(np.abs(old) < half).all(axis=1)]
-    if not len(new) or not len(old):
+    if not len(new) or not len(old) or most < 1:
         return []
     n = _size(int(math.ceil(2 * half / cell)) + 2)
     mid = n // 2
+    # A rotated observation never leaves the view circle. Skip the empty
+    # rows in the first FFT pass, padding to n in the second pass. Move
+    # the reference origin by the same amount to preserve all shifts.
+    band = min(mid, math.ceil(view_m / cell) + 1)
 
-    def grid(xy):
-        ij = np.floor(xy / cell).astype(np.int64) + mid
-        ok = (ij >= 0).all(axis=1) & (ij < n).all(axis=1)
-        g = np.zeros((n, n), np.float32)
-        g[ij[ok, 0], ij[ok, 1]] = 1
+    def grid(xy, rows, origin):
+        # Both inputs have already been clipped, with a spare cell.
+        ij = np.floor(xy / cell).astype(np.intp)
+        g = np.zeros((rows, n), np.float32)
+        g[ij[:, 0] + origin, ij[:, 1] + mid] = 1
         return g
 
-    a = grid(old)
+    a = grid(old, n, mid)
     # A cell either way counts half: a wall is on the edge between two as often as not.
     near = np.maximum.reduce([a, np.roll(a, 1, 0), np.roll(a, -1, 0), np.roll(a, 1, 1), np.roll(a, -1, 1)])
-    fa = np.fft.rfft2(np.maximum(a, 0.5 * near))
+    fa = np.fft.rfft2(np.roll(a + near, band - mid, axis=0))  # integer weights 2 and 1
     m = int(reach_m / cell)
-    idx = np.r_[n - m:n, 0:m + 1]        # shifts of -m … m cells sit at the corners of the correlation
-    shifts = np.arange(-m, m + 1) * cell
+    idx = np.arange(-m, m + 1)
+    shifts = idx * cell
     # No further than reach_m in all, not reach_m each way.
     within = np.hypot(shifts[:, None], shifts[None, :]) <= reach_m + cell
+    radius = min(2 * m, math.ceil(apart_m / cell))
+    d = np.arange(-radius, radius + 1)
+    di, dj = np.nonzero(np.hypot(d[:, None], d[None, :]) * cell <= apart_m + 1e-9)
+    di, dj = di - radius, dj - radius
     found = []
     for deg in np.arange(0.0, 360.0, step_deg):
         th = math.radians(deg)
         rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
-        b = grid(new @ rot.T)
+        b = grid(new @ rot.T, 2 * band, band)
         total = float(b.sum())
-        if total < 1:
-            continue
-        corr = np.fft.irfft2(fa * np.conj(np.fft.rfft2(b)), s=(n, n))[np.ix_(idx, idx)]
+        fb = np.fft.rfft2(b, s=(n, n), axes=(0, 1))
+        partial = np.fft.ifft(fa * np.conj(fb), axis=0)
+        corr = np.take(np.fft.irfft(partial[idx], n=n), idx, axis=1)
+        np.rint(corr, out=corr)  # restore exact votes before comparing tied locations
         corr[~within] = 0.0
-        # The few best of this heading: the second best place may be at the same heading (a building
-        # with two wings alike).
-        flat = np.argpartition(corr.ravel(), -most)[-most:]
-        for k in flat:
-            i, j = divmod(int(k), corr.shape[1])
-            found.append((float(corr[i, j]) / total, th, float(shifts[i]), float(shifts[j])))
+        # Suppress neighbours *before* spending the next candidate slot.
+        # Otherwise one broad peak can hide a second wing at the same yaw.
+        for _ in range(most):
+            i, j = divmod(int(corr.argmax()), len(idx))
+            if corr[i, j] <= 0:
+                break
+            found.append((float(corr[i, j]) / (2 * total), th, float(shifts[i]), float(shifts[j])))
+            ii, jj = i + di, j + dj
+            ok = (ii >= 0) & (ii < len(idx)) & (jj >= 0) & (jj < len(idx))
+            corr[ii[ok], jj[ok]] = 0
     found.sort(reverse=True)
     out = []
     for f in found:
         if all(abs((f[1] - o[1] + math.pi) % (2 * math.pi) - math.pi) > math.radians(apart_deg)
-               or math.hypot(f[2] - o[2], f[3] - o[3]) > apart_m for o in out):
+               or math.hypot(f[2] - o[2], f[3] - o[3]) > apart_m + 1e-9 for o in out):
             out.append(f)
             if len(out) >= most:
                 break

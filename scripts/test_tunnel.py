@@ -8,7 +8,8 @@ import math
 
 import numpy as np
 
-from tunnel import Motion, ReturnHeight, StopTrial, Tunnel, _shift, faces, held, scan_held
+from tunnel import (Motion, ReturnHeight, StopTrial, Tunnel, _cell_groups, _profiles,
+                    _shift, faces, held, scan_held)
 
 
 def wall(rng, a, b, z0, z1, n):
@@ -43,6 +44,34 @@ def room(rng, half=4.0):
 
 
 LEVEL = np.eye(3)
+
+
+def test_cell_groups_match_sorted_coordinates_across_dense_and_sparse_scans():
+    rng = np.random.default_rng(28)
+    # Include holes, repeated cells, negative coordinates and grid boundaries.
+    xyz = rng.uniform(-3., 3., (1024, 6))[:, ::2]
+    xyz[:4] = [[0., 0., 0.], [-1., 0., 1.], [-.001, -.5, .5], [0., 0., 0.]]
+    for points in (xyz, xyz.astype(np.float32), xyz[::30], xyz[:1],
+                   np.vstack([xyz, [5000., -2000., 1.]]),
+                   np.array([[0., 0., 0.], [2.**21, 0., 0.], [0., 2.**21, 2.**21]])):
+        for cell in (1., .5):
+            coords = np.floor(points / cell).astype(np.int64)
+            _, expected, counts = np.unique(coords, axis=0, return_inverse=True, return_counts=True)
+            inv, actual = _cell_groups(points, cell)
+            np.testing.assert_array_equal(inv, expected.reshape(-1))
+            np.testing.assert_array_equal(actual, counts)
+
+
+def test_sparse_outlier_cannot_change_the_normals_of_a_dense_scan():
+    # A single distant return forces sparse grouping but isn't a surface.
+    # Adding it must not change the order or weight of existing normals.
+    rng = np.random.default_rng(39)
+    for points in (room(rng), tunnel(rng, turned=.6)):
+        expected = faces(points)
+        assert len(expected) > 10
+        actual = faces(np.vstack([points, [1000., -1000., 200.]]))
+        np.testing.assert_array_equal(actual, expected)
+        assert held(actual) == held(expected)
 
 
 def test_a_tunnel_holds_the_pose_across_and_not_along():
@@ -124,6 +153,38 @@ def test_scans_that_say_nothing_are_no_tunnel():
     assert t.sure and t.median == 0.5
 
 
+def test_height_replay_uses_recorded_time_and_keeps_both_endpoints():
+    from replay_tunnel_height import resample, select_segment
+
+    for hz in (5, 10, 20, 50):
+        # Same 201 poses at different rates with alternating sample jitter.
+        t = (np.arange(201) + .1*(np.arange(201) % 2))/hz
+        x = 16.07*t/t[-1]
+        poses = np.column_stack((t, 3.+x, np.zeros_like(x), .03*x))
+        path = select_segment(poses)
+        assert np.allclose(path[:, 0], np.linspace(0., 16.07, 201))
+        for speed in (.55, 1., 1.8, 2.):
+            walk, back = resample(path, speed), resample(path[::-1], speed)
+            assert np.array_equal(walk[[0, -1]], path[[0, -1]])
+            assert np.allclose(walk, back[::-1])
+            assert np.all(np.diff(walk[:, 0]) > 0)
+            assert abs((len(walk)-1)/10 - 16.07/speed) <= .05
+        poses[100:, 0] += .5
+        assert select_segment(poses) is None  # do not interpolate through loss
+
+
+def test_height_replay_checks_both_lanes_and_both_bias_signs():
+    from replay_tunnel_height import check_pass
+
+    x = np.arange(201)/10
+    walk = np.column_stack((x, 0*x, .03*x))
+    errors, failures = check_pass(walk, walk[::-1], np.array([0., 1., 0.]))
+    assert not failures
+    assert set(errors) == {(1, -.8), (1, .8), (-1, -.8), (-1, .8)}
+    assert max(errors.values()) < .5
+    assert max(errors.values())-min(errors.values()) < 1e-9
+
+
 def test_height_scatter_cannot_turn_a_small_median_into_a_correction():
     # Both windows pass the original 55 cm range and 10 cm bias gates.
     for sign in (-1, 1):
@@ -131,6 +192,92 @@ def test_height_scatter_cannot_turn_a_small_median_into_a_correction():
         stable = [sign*z for z in (0.11, 0.12, 0.14, 0.14, 0.15, 0.16)]
         assert ReturnHeight._correction(noisy) == 0
         assert abs(ReturnHeight._correction(stable)-sign*0.014) < 1e-9
+
+
+def test_small_residual_cannot_start_restart_or_accelerate_height_correction():
+    for sign in (-1., 1.):
+        active = sign*.006
+        shrinking = [sign*z for z in (.12, .10, .09, .08, .07, .06)]
+        assert ReturnHeight._correction(shrinking) == 0.
+        assert ReturnHeight._correction(shrinking, -active) == 0.
+        assert ReturnHeight._correction(shrinking[1:], active) == 0.
+        assert ReturnHeight._correction(shrinking, active) == active
+        assert ReturnHeight._correction(shrinking[::-1], active) == 0.
+        assert ReturnHeight._correction([sign*.08]*6, active) == 0.
+        assert ReturnHeight._correction(shrinking[:2]+[-sign*.01]+shrinking[3:], active) == 0.
+        assert ReturnHeight._correction([e*.5 for e in shrinking], active) == 0.
+
+
+def test_stable_return_tapers_below_ten_centimetres_without_overshoot():
+    up = (0., 0., 1.)
+    for bias in (-.3, -.15, -.09, .09, .15, .3):
+        h = ReturnHeight()
+        for i in range(601):
+            h.add(i/10, (i/10, 0., 0.), up, 0.)
+        total = 0.
+        for i in range(401):
+            dz = h.add(100+i/10, (60-i/10, 2., .3), up, .3+bias+total)
+            assert dz*bias <= 0.
+            total += dz
+            assert abs(total) <= abs(bias)
+        if abs(bias) < .1:
+            assert total == 0.
+        else:
+            assert abs(total+bias) < .05 and h.rate == 0.
+
+
+def test_latest_height_can_brake_but_not_reverse_the_median():
+    up = (0., 0., 1.)
+    for sign in (-1, 1):
+        for remaining in (0., -.15, .01):
+            h = ReturnHeight()
+            for i in range(601):
+                h.add(i/10, (i/10, 0., 0.), up, 0.)
+            # Establish a 35 cm residual, then abruptly remove, reverse
+            # or nearly eliminate it. Keep the real 30 cm sidewalk step.
+            change = 0.
+            for i in range(301):
+                error = sign*.35 if i < 200 else sign*remaining-change
+                dz = h.add(100+i/10, (60-i/10, 2., .3), up, .3-error)
+                if i == 190:
+                    assert sign*h.rate > .03
+                if i >= 200:
+                    change += dz
+                    assert dz*error >= 0
+                    assert abs(change) <= abs(remaining)+1e-9
+                if i == 200:
+                    assert h.link is not None  # retain the independent graph link
+                    if remaining <= 0.:
+                        assert h.rate == 0.
+            if remaining:
+                assert change*remaining*sign > 0
+
+
+def test_between_keyframes_height_can_only_brake_after_actual_vertical_travel():
+    up = (0., 0., 1.)
+    for sign in (-1, 1):
+        for delay in (1, 5, 9):
+            for residual in (0., -.1, .001):
+                h = ReturnHeight()
+                for i in range(601):
+                    h.add(i/10, (i/10, 0., 0.), up, 0.)
+                for i in range(201):
+                    h.add(100+i/10, (60-i/10, 2., .25), up, .25-sign*.4)
+                assert h.link and sign*h.rate > .039
+                votes = list(h.matches)
+                for i in range(1, 10):
+                    # Real rise and published rise move together; only
+                    # the abrupt change in their difference should brake.
+                    z = .25 + sign*i*.05
+                    error = sign*(residual if i == delay else .4)
+                    dz = h.add(120+i/10, (40-i/10, 2., z), up, z-error)
+                    assert not h.keyframe and not h.link and list(h.matches) == votes
+                    if i < delay:
+                        assert abs(dz-sign*.004) < 1e-9
+                    elif i == delay:
+                        assert abs(dz-sign*max(residual, 0.)) < 1e-9
+                    else:
+                        assert dz == 0.  # cannot restart on a non-keyframe
 
 
 def test_reverse_traversal_preserves_grade_and_lateral_height():
@@ -151,6 +298,578 @@ def test_reverse_traversal_preserves_grade_and_lateral_height():
         assert abs(dz) <= 0.00401
         correction += dz
     assert 0.85 < correction < 1.1, correction
+
+
+def test_reverse_height_requires_both_verticals_and_is_symmetric():
+    vertical = (0., 0., 1.)
+    for degrees in (1.7, -1.7):
+        angle = math.radians(degrees)
+        tilted = (0., math.sin(angle), math.cos(angle))
+        # Sidewalks 5 m apart. The first projection is 62 cm, the
+        # second either 77 cm (outside the gate) or 47 cm (inside).
+        projected = 5 * tilted[1] + .62 * tilted[2]
+        expected = (.62 + projected) / 2
+        corrections = []
+        for outbound, inbound in ((vertical, tilted), (tilted, vertical)):
+            h = ReturnHeight()
+            for i in range(601):
+                h.add(i/10, (i/10, 0., 0.), outbound, 0.)
+            total = 0.
+            links = 0
+            for i in range(401):
+                height = .62 - 1. + total
+                total += h.add(70+i/10, (60-i/10, 5., .62), inbound, height)
+                if h.link is not None:
+                    links += 1
+                    assert abs(h.link[1] - expected) < 1e-9
+                    assert abs(h.check.observation[3] - (height - expected)) < 1e-9
+            if projected > .7:
+                assert links == 0 and total == 0.
+            else:
+                assert links > 20 and total > .6
+            corrections.append(total)
+        assert abs(corrections[0] - corrections[1]) < 1e-9
+
+
+def test_incompatible_vertical_breaks_a_confirmed_height_sequence():
+    h = ReturnHeight()
+    up = (0., 0., 1.)
+    for i in range(601):
+        h.add(i/10, (i/10, 0., 0.), up, 0.)
+    for i in range(211):
+        # Only the current vertical's projection fails, at one keyframe.
+        a = math.radians(1.7) if i == 160 else 0.
+        dz = h.add(70+i/10, (60-i/10, 5., .62), (0., math.sin(a), math.cos(a)), -.38)
+        if i in (150, 210):
+            assert h.link is not None and dz > 0.
+        if 160 <= i < 210:
+            assert h.link is None and dz == 0.
+
+
+def test_contradiction_breaks_height_votes_even_without_a_direction():
+    up = (0., 0., 1.)
+    for fault in ('distance', 'level', 'tilt_at_turn', 'height', 'turn'):
+        h = ReturnHeight()
+        for i in range(601):
+            h.add(i/10, (i/10, 0., 0.), up, 0.)
+        recovered = False
+        for i in range(251):
+            x, y, z = 60-i/10, 2., .3
+            axis, bias = up, -.8
+            if i == 160:
+                if fault == 'distance':
+                    y = 7.
+                elif fault == 'level':
+                    z = 2.5
+                elif fault == 'tilt_at_turn':
+                    axis = (0., .1, math.sqrt(.99))
+                    x += 2.5
+                elif fault == 'height':
+                    bias = -4.
+                elif fault == 'turn':
+                    x += 2.5
+            dz = h.add(100+i/10, (x, y, z), axis, z+bias)
+            if i == 150:
+                assert h.link and dz > 0
+            if i == 160:
+                assert not h.matches and h.last_progress is None, fault
+            if 160 <= i < 210:
+                assert not h.link and dz == 0., (fault, i)
+            if i > 160 and h.link:
+                assert len(h.matches) >= 5 and all(v[0] > 116 for v in h.matches)
+                recovered = True
+        assert recovered, fault
+
+
+def test_between_keyframe_contradiction_cancels_pending_and_active_matches():
+    up = (0., 0., 1.)
+    for fault in ('distance', 'level', 'tilt', 'height', 'turn'):
+        for at in (61, 161, 169):
+            h = ReturnHeight()
+            for i in range(601):
+                h.add(i/10, (i/10, 0., 0.), up, 0.)
+            for i in range(at+61):
+                x, y, z, bias, axis = 60-i/10, 2., .3, -.8, up
+                if i == at:
+                    assert len(h.matches) >= 4
+                    assert (h.rate > 0) == (at > 100)
+                    if fault == 'distance':
+                        y = 7.
+                    elif fault == 'level':
+                        z = 2.5
+                    elif fault == 'tilt':
+                        axis = (0., .1, math.sqrt(.99))
+                    elif fault == 'height':
+                        bias = -4.
+                    else:
+                        x = 60-at//10+.4
+                dz = h.add(100+i/10, (x, y, z), axis, z+bias)
+                if i == at:
+                    assert not h.keyframe and not h.matches and not h.check.votes
+                if at <= i < (at//10+5)*10:
+                    assert dz == 0. and not h.link, (fault, at, i)
+            assert h.rate > 0 and all(v[0] > 100+at/10 for v in h.matches)
+
+
+def test_intermediate_pose_on_grade_can_move_beyond_the_previous_reference():
+    # Near the 6 m and 70 cm limits, the old reference goes out of range
+    # before the next keyframe. The adjacent point is still compatible.
+    h = ReturnHeight()
+    up = (0., 0., 1.)
+    for i in range(601):
+        h.add(i/10, (i/10, 0., -.01*i), up, -.01*i)
+    for i in range(201):
+        x = 60-i/10
+        z = -.1*x+.64
+        dz = h.add(100+i/10, (x, 5.94, z), up, z-.8)
+        if i >= 80:
+            assert dz > 0., i
+            assert bool(h.link) == h.keyframe
+
+
+def test_slower_return_needs_distinct_reference_frames_for_height():
+    up = (0., 0., 1.)
+    for speed in (1.4, 1.8, 2.):
+        for drift in (0., -.8, .8):
+            h = ReturnHeight()
+            for i in range(601):
+                # Two bad outbound heights must not become a majority
+                # just because the wearer comes back more slowly.
+                bias = .35 if not drift and i in (420, 430) else 0.
+                h.add(i/10, (speed*i/10, 0., 0.), up, bias)
+            links = []
+            total = 0.
+            for i in range(451):
+                dz = h.add(70+i/10, (60*speed-i/10, 2., 0.), up, drift+total)
+                total += dz
+                assert abs(dz) <= .00401
+                if not drift:
+                    assert dz == 0.
+                if h.link is not None:
+                    refs = [hit[1] for hit in h.matches]
+                    assert len(set(refs)) == len(refs) >= 5
+                    assert all(a > b for a, b in zip(refs, refs[1:]))
+                    links.append(h.link[0])
+            assert len(set(links)) == len(links) > 10
+            assert abs(total + drift) < .1
+
+
+def test_bend_uses_the_same_stretch_in_both_directions():
+    from replay_tunnel_height import replay, resample
+
+    for radius, speed in ((6., 1.), (10., 1.6), (12., 2.)):
+        for side in (-1, 1):
+            angle = np.linspace(0., 18/radius, 201)
+            path = radius*np.column_stack((np.sin(angle), side*(1-np.cos(angle)), 0*angle))
+            walk = resample(path, speed)
+            back = resample(path[::-1], .75) + [0., 0., .3]
+            for bias in (-.8, .8):
+                correction, _ = replay(walk, back, bias)
+                assert abs(correction+bias) < .7
+            assert replay(walk, back, 0.)[1] == 0.
+            assert replay(walk, back[::-1], -.8)[1] == 0.
+            assert replay(walk, back+[0., 0., 2.], -.8)[1] == 0.
+
+
+def test_departure_cannot_rescue_a_sharp_corner_stop_or_gap():
+    up = np.array([0., 0., 1.])
+    for fault in ('none', 'corner', 'gap', 'stop', 'return_stop'):
+        angles = [-30, -20, -10, 0, 10, 20]
+        if fault == 'corner':
+            angles = [-20]*3 + [10]*3
+        theta = np.radians(angles)
+        steps = np.column_stack((np.cos(theta), np.sin(theta), 0*theta))
+        if fault == 'stop':
+            steps[4] = 0.
+        path = np.vstack((np.zeros(3), np.cumsum(steps, axis=0)))
+        past = np.array([(i, *p, *up, 0., 4. if fault == 'gap' and i >= 4 else 0.)
+                         for i, p in enumerate(path)])
+        h = ReturnHeight()
+        h.since = 60.
+        history = past[4:][::-1].copy()
+        history[:, 0] = [60., 61., 62.]
+        if fault == 'return_stop':
+            history[-1, 1:4] = path[3]
+        h._reverse(63., path[3], up, -.8, past, 3, history, np.zeros(3))
+        assert bool(h.matches) == (fault == 'none'), fault
+
+
+def test_fast_bend_can_use_two_intervals_only_with_two_metres_on_both_sides():
+    up = (0., 0., 1.)
+    for fault in ('none', 'short_before', 'short_after', 'gap', 'corner', 'stop'):
+        angles = np.radians([-30., -20., -10., 0., 10.])
+        if fault == 'corner':
+            angles[3:] = np.radians(30.)
+        edges = 1.2*np.column_stack((np.cos(angles), np.sin(angles), 0*angles))
+        if fault == 'short_before':
+            edges[1:3] *= .75
+        if fault == 'short_after':
+            edges[3:] *= .75
+        if fault == 'stop':
+            edges[3] = 0.
+            edges[4] *= 2
+        xyz = np.vstack((np.zeros(3), np.cumsum(edges, axis=0)))
+        past = np.array([(i, *p, *up, 0., 4. if fault == 'gap' and i >= 4 else 0.)
+                         for i, p in enumerate(xyz)])
+        result = ReturnHeight._bend_direction(past, 3, 3)
+        assert (result is not None) == (fault == 'none'), fault
+        if result is not None:
+            direction, steps = result
+            assert np.allclose(steps, edges[3:])
+            assert np.allclose(direction, steps.sum(axis=0)/np.linalg.norm(steps.sum(axis=0)))
+        # Never shorten a slow pass that needed four intervals.
+        assert ReturnHeight._bend_direction(past, 3, 4) is None
+
+
+def test_single_height_spike_requires_five_agreements_and_two_fresh_votes():
+    up = (0., 0., 1.)
+    for sign in (-1., 1.):
+        for source in ('outbound', 'return'):
+            h = ReturnHeight()
+            for i in range(601):
+                noise = .95*sign if source == 'outbound' and i == 500 else 0.
+                h.add(i/10, (i/10, 0., 0.), up, noise)
+            for i in range(141):
+                noise = .95*sign if source == 'return' and i == 100 else 0.
+                h.add(100+i/10, (60-i/10, 2., .3), up, .3-sign*.8+noise)
+                if i == 90:
+                    assert sign*h.rate > 0
+                if 100 <= i < 120:
+                    assert not h.link and h.rate == 0.
+                if i == 120:
+                    assert sign*h.rate > 0 and h.link[0] == 48.
+                    assert [hit[1] for hit in h.matches] == [53., 52., 51., 49., 48.]
+
+
+def test_bursts_or_a_level_change_are_not_isolated_height_spikes():
+    up = (0., 0., 1.)
+    for bad in ((50, 49), (50, 48), tuple(range(40, 51))):
+        h = ReturnHeight()
+        for i in range(601):
+            h.add(i/10, (i/10, 0., 0.), up, .95 if i/10 in bad else 0.)
+        for i in range(151):
+            h.add(100+i/10, (60-i/10, 2., .3), up, -.5)
+            if 100 <= i < 150:
+                assert not h.link and h.rate == 0., (bad, i)
+
+
+def test_fast_outbound_slow_return_waits_for_independent_height_votes():
+    up = (0., 0., 1.)
+    for speed, back in ((1.8, .6), (2., .5), (2.5, .5)):
+        for drift in (-.8, 0., .8):
+            h = ReturnHeight()
+            for i in range(601):
+                # Two wrong reference heights cannot win by being repeated.
+                bias = .35 if not drift and i in (520, 530) else 0.
+                h.add(i/10, (speed*i/10, 0., 0.), up, bias)
+            total = 0.
+            refs = []
+            for i in range(601):
+                t = 100+i/10
+                dz = h.add(t, (60*speed-back*i/10, 2., .3), up, .3+drift+total)
+                assert abs(dz) <= .00401
+                if not drift:
+                    assert dz == 0.
+                total += dz
+                if h.link is not None:
+                    assert len({hit[1] for hit in h.matches}) >= 5
+                    assert abs(h.link[1]-.3) < 1e-9
+                    refs.append(h.link[0])
+                elif h.keyframe and h.matches and t-h.matches[-1][0] > 1.5:
+                    assert h.rate == 0.  # second repeat retains evidence only
+            if speed == 2.5:  # five seconds apart: beyond the absolute cap
+                assert not refs and total == 0.
+            else:
+                assert len(set(refs)) == len(refs) >= 10
+                assert abs(total+drift) < .1
+
+
+def test_four_interval_deadline_uses_a_real_sample_without_bridging_a_gap():
+    for gap in (False, True):
+        h = ReturnHeight()
+        keys = []
+        for t in (0., .3, .6, .9, 1.2, 1.5, 1.8, 2.1, 2.4, 2.7, 3., 3.3,
+                  3.45, 3.75, 4.05, 4.25, 4.4):
+            if gap and t == 1.8:
+                continue
+            h.add(t, (.5*t, 0., 0.), (0., 0., 1.), 0.)
+            if h.keyframe:
+                keys.append(t)
+        assert keys[:4] == [0., 1.2, 2.4, 3.45]
+        assert (4.4 in keys) == (not gap)
+        assert np.all(np.diff(keys) >= .9)
+
+
+def test_jittery_five_hz_slow_return_keeps_distinct_votes():
+    up = (0., 0., 1.)
+    for seed in range(4):
+        times = np.arange(301)/5
+        times[1:] += np.random.default_rng(seed).uniform(-.015, .015, len(times)-1)
+        for out, back in ((.5, .5), (1., .5), (2., .55), (2., .5)):
+            h = ReturnHeight()
+            for t in times:
+                h.add(t, (out*t, 0., 0.), up, 0.)
+            total, last = 0., 100.
+            refs = []
+            for t in times:
+                dz = h.add(100+t, (60*out-back*t, 2., .3), up, -.5+total)
+                assert 0 <= dz <= .04*(100+t-last)+1e-9
+                last = 100+t
+                total += dz
+                if h.link:
+                    refs.append(h.link[0])
+                    assert len({v[1] for v in h.matches}) >= 5
+            assert total > 0 and len(refs) == len(set(refs)), (seed, out, back)
+
+
+def test_long_wait_for_a_new_vote_requires_every_intervening_match():
+    up = (0., 0., 1.)
+    for fault in ('stop', 'distance', 'bias', 'gap'):
+        h = ReturnHeight()
+        for i in range(601):
+            h.add(i/10, (1.8*i/10, 0., 0.), up, 0.)
+        resumed = False
+        for i in range(301):
+            # At 111 s there are four votes. Both 112 and 113 s should
+            # match the same reference; corrupt just the first repeat.
+            if fault == 'gap' and 114 <= i < 120:
+                continue
+            x = 108-.6*i/10
+            if fault == 'stop' and i == 120:
+                x += .6
+            y = 8. if fault == 'distance' and i == 120 else 2.
+            z = 0. if fault == 'bias' and i == 120 else -.8
+            h.add(100+i/10, (x, y, 0.), up, z)
+            if i == 110:
+                assert len(h.matches) == 4
+            if i < 260:
+                assert h.link is None and h.rate == 0.
+            if i == 170:
+                # A stop can invalidate the direction itself at 114 s.
+                # Check the votes once both passes have a baseline again.
+                assert 1 <= len(h.matches) <= 2
+                assert all(hit[0] >= 114 for hit in h.matches)
+            if h.link is not None and h.rate > 0.:
+                resumed = True
+        assert resumed
+
+
+def test_slow_return_can_build_a_two_metre_baseline_without_duplicate_votes():
+    up = (0., 0., 1.)
+    for speed in (.49, .5, .55, .6, .65):
+        h = ReturnHeight()
+        for i in range(601):
+            h.add(i/10, (i/10, 0., 0.), up, 0.)
+        total = 0.
+        refs = []
+        for i in range(601):
+            # Return 30 cm higher, with an 80 cm levelling error.
+            dz = h.add(100+i/10, (60-speed*i/10, 2., .3), up, .3-.8+total)
+            assert 0 <= dz <= .00401
+            total += dz
+            if h.link is not None:
+                assert len(set(v[1] for v in h.matches)) >= 5
+                refs.append(h.link[0])
+        if speed < .5:
+            assert total == 0. and not refs
+        else:
+            assert len(set(refs)) == len(refs) >= 20
+            assert abs(total-.8) < .1
+
+
+def test_slow_outbound_and_two_slow_passes_keep_the_sidewalk_step():
+    up = (0., 0., 1.)
+    for speed in (.49, .5, .6, .65):
+        for back in (.6, 1.):
+            h = ReturnHeight()
+            for i in range(1201):
+                h.add(i/10, (speed*i/10, 0., 0.), up, 0.)
+            total = 0.
+            refs = []
+            for i in range(501):
+                dz = h.add(160+i/10, (120*speed-back*i/10, 2., .3), up, .3-.8+total)
+                assert 0 <= dz <= .00401
+                total += dz
+                if h.link is not None:
+                    ref, rise = h.link
+                    assert abs(rise-.3) < 1e-9
+                    assert len({hit[1] for hit in h.matches}) >= 5
+                    refs.append(ref)
+            if speed < .5:
+                assert not refs and total == 0.
+            else:
+                assert len(set(refs)) == len(refs) > 20
+                assert abs(total-.8) < .1
+
+
+def test_three_complete_intervals_can_seed_but_not_confirm_a_return():
+    up = (0., 0., 1.)
+    for case in ('clean', 'brief_gap', 'stop', 'turn', 'too_short', 'dropout'):
+        h = ReturnHeight()
+        for i in range(601):
+            h.add(i/10, (i/10, 0., 0.), up, 0.)
+        start = 80. if case == 'brief_gap' else 100.
+        for i in range(71):
+            if case == 'dropout' and 11 <= i <= 16:
+                continue
+            x = 40.-i/10
+            if case == 'too_short':
+                x = 40.-.6*i/10
+            if i == 20 and case in ('stop', 'turn'):
+                x = 39. if case == 'stop' else 39.2
+            dz = h.add(start+i/10, (x, 2., .3), up, -.5)
+            if i == 30:
+                assert len(h.matches) == int(case == 'clean'), case
+                assert h.check.observation is None
+            if i < 70 or case != 'clean':
+                assert h.link is None and dz == 0., (case, i)
+            else:
+                assert dz > 0 and h.link[0] == 33.
+                assert [v[1] for v in h.matches] == [37., 36., 35., 34., 33.]
+
+
+def test_short_return_uses_the_departure_without_extrapolating_past_it():
+    up = (0., 0., 1.)
+    for speed, seconds in ((2., 7), (.6, 13)):
+        for bias in (-.8, 0., .8):
+            h = ReturnHeight()
+            for i in range(10*seconds+1):
+                h.add(i/10, (17.-speed*i/10, 0., 0.), up, 0.)
+            refs = []
+            total = 0.
+            for i in range(271):
+                remaining = speed*seconds-.6*i/10
+                dz = h.add(60+i/10, (17.-remaining, 2., .3), up, .3+bias+total)
+                if remaining < -1e-6 or not bias:
+                    assert dz == 0.
+                total += dz
+                if h.link is not None:
+                    assert remaining >= -1e-6
+                    assert len({hit[1] for hit in h.matches}) >= 5
+                    assert abs(h.link[1]-.3) < 1e-9
+                    refs.append(h.link[0])
+            assert refs[-3:] == [2., 1., 0.]
+            if speed == .6:
+                assert 3. in refs  # the slow departure needs all four steps
+            if bias:
+                assert abs(total+bias) < abs(bias)
+
+
+def test_sloped_start_boundary_is_vertical_in_the_local_frame():
+    angle = math.radians(17.)
+    c, s = math.cos(angle), math.sin(angle)
+    rot = np.array([[c, 0., s], [0., 1., 0.], [-s, 0., c]])
+    up = rot[:, 2]
+    origin = np.array([20., -30., 8.])
+    for grade in (-.03, .03):
+        for step in (-.3, .3):
+            h = ReturnHeight()
+            for i in range(201):
+                x = i/10
+                h.add(x, origin + rot @ [x, 0., grade*x], up, grade*x)
+            for i in range(201):
+                x = 20-i/10
+                z = grade*x+step
+                h.add(60+i/10, origin + rot @ [x, 2., z], up, z-.8)
+            # Both sidewalks reach the boundary at the same horizontal x.
+            assert h.link is not None and h.link[0] == 0. and h.rate > 0.
+            assert abs(h.link[1]-step) < 1e-9
+            z = step-.005*grade
+            assert h.add(80.1, origin + rot @ [-.005, 2., z], up, z-.8) == 0.
+            assert h.rate == 0.
+
+
+def test_departure_cannot_borrow_a_stop_turn_or_interrupted_history():
+    up = (0., 0., 1.)
+    for fault in ('stop', 'turn', 'gap', 'short'):
+        h = ReturnHeight()
+        for i in range(201):
+            if fault == 'gap' and 11 <= i <= 16:
+                continue
+            x = i/10
+            if i < 10 and fault in ('stop', 'turn'):
+                x = 1. if fault == 'stop' else 1.5-.5*x
+            if fault == 'short' and i <= 40:
+                x *= .49
+            h.add(i/10, (x, 0., 0.), up, 0.)
+        refs = []
+        for i in range(221):
+            h.add(60+i/10, (20-i/10, 2., .3), up, -.5)
+            if h.link is not None:
+                refs.append(h.link[0])
+        assert refs and min(refs) >= 3
+
+
+def test_historical_gap_between_keyframes_breaks_the_reverse_baseline():
+    up = (0., 0., 1.)
+    for speed, intervals in ((.6, 4), (1., 3)):
+        h = ReturnHeight()
+        for i in range(801):
+            # Both 40 s and 41 s keyframes exist, but the intervening
+            # pose stream was lost for 0.7 s.
+            if not 401 <= i <= 406:
+                h.add(i/10, (speed*i/10, 0., 0.), up, 0.)
+        assert [r[0] for r in h.track][40:42] == [40., 41.]
+        refs = []
+        for i in range(601):
+            h.add(120+i/10, (speed*(80-i/10), 2., .3), up, -.5)
+            if h.link is not None:
+                refs.append(h.link[0])
+        assert 41+intervals in refs and 36 in refs
+        # No baseline crosses the gap. Rebuild five independent votes
+        # before using the earlier section of the outbound walk.
+        assert not any(36 < t < 41+intervals for t in refs)
+
+
+def test_extra_outbound_interval_cannot_bridge_a_stop_or_turn():
+    up = (0., 0., 1.)
+    for short_step in (0., -.15, .1):
+        h = ReturnHeight()
+        # Each four-second window covers 2 m, but one interval stalls
+        # or reverses. The occasional valid three-second walk is isolated.
+        x = 0.
+        h.add(0., (x, 0., 0.), up, 0.)
+        for i in range(800):
+            x += (short_step if i//10 % 4 == 3 else .75)/10
+            h.add((i+1)/10, (x, 0., 0.), up, 0.)
+        for i in range(401):
+            assert h.add(120+i/10, (x-i/10, 2., 0.), up, -.8) == 0.
+            assert h.link is None
+
+
+def test_extra_return_interval_cannot_bridge_a_stop_or_turn():
+    up = (0., 0., 1.)
+    for last_step in (0., -.15, .1):
+        h = ReturnHeight()
+        for i in range(601):
+            h.add(i/10, (i/10, 0., 0.), up, 0.)
+        # First confirm a correction. Over the last four intervals the
+        # net displacement still exceeds 2 m, but the last step stalls.
+        for i in range(201):
+            h.add(100+i/10, (60-.8*i/10, 2., 0.), up, -.8)
+        assert h.rate > 0.
+        for i in range(1, 11):
+            h.add(120+i/10, (44-last_step*i/10, 2., 0.), up, -.8)
+        assert h.keyframe and not h.link and h.rate == 0.
+
+
+def test_repeated_height_reference_cannot_restart_or_reverse_a_correction():
+    up = (0., 0., 1.)
+    for step, height in ((1., -.8), (0., -.8), (1., .1)):
+        h = ReturnHeight()
+        for i in range(601):
+            h.add(i/10, (1.8*i/10, 0., 0.), up, 0.)
+        for i in range(231):
+            h.add(70+i/10, (108-i/10, 2., 0.), up, -.8)
+        assert h.link is not None and h.rate > 0
+        votes, rate = list(h.matches), h.rate
+        for i in range(1, 11):
+            h.add(93+i/10, (85-step*i/10, 2., 0.), up, height)
+        assert h.keyframe and h.link is None and list(h.matches) == votes
+        if step and height < 0:
+            assert 0 < h.rate <= rate
+        else:
+            assert h.rate == 0.
 
 
 def test_do_not_match_different_levels_or_unrelated_tracks():
@@ -179,6 +898,70 @@ def test_same_direction_height_conflict_is_only_a_warning():
             assert h.check.conflict == (80 <= i < 140), (i, h.check.votes)
 
 
+def test_slow_height_warning_and_recovery_do_not_steer_the_map():
+    up = (0., 0., 1.)
+    for out in (.6, 1., 1.8):
+        for back in (.49, .5, .6, .75, .9, 1.):
+            h = ReturnHeight()
+            for i in range(601):
+                h.add(i/10, (out*i/10, 0., 0.), up, 0.)
+            for i in range(361):
+                bias = -.8 if 50 <= i < 210 else 0.
+                assert h.add(80+i/10, (back*i/10, 1., .3), up, .3+bias) == 0.
+                assert h.link is None
+                if back < .5 or i < 70 or i >= 320:
+                    assert not h.check.conflict, (out, back, i)
+                elif 150 <= i <= 210:
+                    assert h.check.conflict, (out, back, i)
+
+
+def test_slow_height_warning_rejects_stops_repeats_and_ambiguous_evidence():
+    up = (0., 0., 1.)
+    for fault in ('stop', 'turn', 'repeat', 'mixed', 'uncertain'):
+        h = ReturnHeight()
+        out = 2. if fault == 'repeat' else 1.
+        for i in range(401):
+            h.add(i/10, (out*i/10, 0., 0.), up, 0.)
+        x = 0.
+        for i in range(401):
+            if fault in ('stop', 'turn'):
+                # Four intervals can span 2 m, but every such window
+                # contains a stall; no uninterrupted stretch reaches 2 m.
+                short = 0. if fault == 'stop' else -.1
+                x += (short if i//10 % 3 == 2 else .75)/10
+            else:
+                x = .5*i/10
+            bias = .8
+            if i//10 % 4 == 3:
+                bias = {'mixed': -.8, 'uncertain': .4}.get(fault, bias)
+            h.add(60+i/10, (x, 1., 0.), up, bias)
+            assert not h.check.conflict, (fault, i)
+
+
+def test_height_warning_needs_fresh_evidence_on_both_sides_of_a_break():
+    up = (0., 0., 1.)
+    for fault in ('past_gap', 'current_gap', 'height', 'tilt', 'radius', 'far'):
+        for initial in (False, True):
+            h = ReturnHeight()
+            for i in range(401):
+                if fault == 'past_gap' and 101 <= i <= 106:
+                    continue
+                h.add(i/10, (i/10, 0., 0.), up, 0.)
+            for i in range(181):
+                if fault == 'current_gap' and 101 <= i <= 106:
+                    continue
+                # Change the evidence at 9 s, interrupt it at 11 s.
+                # Neither raising nor clearing may use pre-break votes.
+                bias = .8 if (i < 90) == initial else 0.
+                y = {'radius': 4., 'far': 8.}.get(fault, 1.) if i == 110 else 1.
+                z = .5 if fault == 'height' and i == 110 else 0.
+                axis = (.1, 0., math.sqrt(.99)) if fault == 'tilt' and i == 110 else up
+                assert h.add(60+i/10, (i/10, y, z), axis, z+bias) == 0.
+                if i in (80, 120):
+                    assert h.check.conflict == initial, (fault, initial, i)
+            assert h.check.conflict != initial, (fault, initial)
+
+
 def test_height_warning_rejects_stationary_stacked_and_unstable_matches():
     up = (0, 0, 1)
     for kind in ("stationary", "stacked", "parallel", "noise", "tilt", "single"):
@@ -192,6 +975,66 @@ def test_height_warning_rejects_stationary_stacked_and_unstable_matches():
             normal = (0.1, 0, math.sqrt(0.99)) if kind == "tilt" else up
             h.add(60+i/10, (x, y, z), normal, z+bias)
             assert not h.check.conflict, kind
+
+
+def test_invalid_height_sample_cannot_poison_history_or_continue_correction():
+    up = (0., 0., 1.)
+    for bad in (200, 201):  # keyframe and intermediate sample
+        for index, value in ((0, math.nan), (0, math.inf), (1, (0., math.nan, 0.)),
+                             (1, (0., 0., -math.inf)), (2, (0., math.nan, 1.)),
+                             (2, (0., 0., 0.)), (2, (0., 0., 2.)),
+                             (3, math.nan), (3, math.inf)):
+            h = ReturnHeight()
+            for i in range(601):
+                h.add(i/10, (i/10, 0., 0.), up, 0.)
+            for i in range(bad):
+                h.add(100+i/10, (60-i/10, 2., .3), up, -.5)
+            assert h.rate > 0 and h.check.conflict
+            n, last = len(h.track), h.last
+            args = [100+bad/10, (60-bad/10, 2., .3), up, -.5]
+            args[index] = value
+            assert h.add(*args) == 0.
+            assert not h.keyframe and not h.link and h.check.observation is None
+            assert not h.matches and not h.check.votes and h.check.conflict
+            assert h.rate == 0 and h.last == last and len(h.track) == n
+            for i in range(bad+1, bad+111):
+                dz = h.add(100+i/10, (60-i/10, 2., .3), up, -.5)
+                if i < bad+80:
+                    assert dz == 0. and not h.link
+            assert h.rate > 0 and np.isfinite(h.track.rows).all()
+            assert np.all(np.diff(h.track.rows[:, 0]) > 0)
+
+
+def test_invalid_timestamp_does_not_hide_an_outage_or_clock_reset():
+    for resumed in (0., 200.):
+        h = ReturnHeight()
+        up = (0., 0., 1.)
+        for i in range(101):
+            h.add(i/10, (i/10, 0., 0.), up, 0.)
+        h.add(math.nan, (10., 0., 0.), up, 0.)
+        h.add(resumed, (10., 0., 0.), up, 0.)
+        assert len(h.track) == 1 and h.track[0][0] == resumed
+
+
+def test_height_history_wrap_keeps_time_order_and_exact_age_boundaries():
+    h = ReturnHeight()
+    up = np.array([0., 0., 1.])
+    for i in range(3605):
+        h.track.append((i, i, 0., 0., *up, 0., 0.))
+    assert len(h.track) == 1800
+    assert np.array_equal(h.track.rows[:, 0], np.arange(1805, 3605))
+    assert h.track[0][1] == 1805 and h.track[-1][1] == 3604
+    h.since = 0.
+    # The search includes exactly 1800 s but excludes exactly 30 s.
+    for t, x, expected in ((3605., 1805, 1805), (3605.1, 1805, 1806),
+                           (3605., 3575, 3574), (3605.1, 3575, 3575)):
+        h.check.observation = None
+        h._rate(t, np.array([x, 1., 0.]), up, 0.)
+        assert h.check.observation[0] == t-expected
+    h.last = 3604.
+    assert h.add(1., (0., 0., 0.), up, 0.) == 0.
+    assert len(h.track) == 1 and h.track[0][0] == 1.
+    assert not h.check.votes and h.check.observation is None
 
 
 def test_no_height_correction_while_stationary_or_across_a_time_reset():
@@ -231,6 +1074,24 @@ def test_weak_wall_peaks_can_only_bridge_a_confirmed_stop():
     assert stopped
     assert not trial.vote(7.5, 1.5, 0.1, strong, strong, 0.3)
     assert trial.confirmed is None
+
+
+def test_texture_bins_keep_point_weights_and_exclude_unused_returns():
+    axis = np.array([1., 0., 0.])
+    # Interleave an isolated mark, unused intensities, out-of-range
+    # points and ordinary returns sharing one of two neighbouring cells.
+    xyz = np.array([[3.05, 4., 0.], [5.05, 4., 0.], [3.05, 1.5, 0.],
+                    [3.15, 4., 0.], [3.05, 4., 0.], [3.05, 12., 0.],
+                    [3.05, 4., 0.], [24., 4., 0.], [3.05, 4., 0.]])
+    r = np.array([50, 166, 100, 120, 131, 255, 70, 255, 165], dtype=np.uint8)
+    marks, distant, full = _profiles(xyz, r, axis)
+    expected = np.zeros((16, 280))
+    expected[8, 170:172] = [-20., 20.]
+    np.testing.assert_array_equal(full, expected)
+    np.testing.assert_array_equal(distant, expected)
+    assert marks.sum() == 4 and marks[4, 290] == 2
+    for grid in _profiles(xyz[:0], r[:0], axis):
+        assert not grid.any()
 
 
 def test_trial_does_not_change_the_motion_measurement():
@@ -279,6 +1140,33 @@ def test_missing_or_repeating_texture_does_not_mean_still():
     assert _shift(repeats, repeats, 0.25, 0.12) is None
 
 
+def test_expired_wall_votes_cannot_resume_a_stop_after_texture_loss():
+    rng = np.random.default_rng(75)
+    walls = tunnel(rng)
+    normals = faces(walls)
+    texture = rng.integers(5, 100, len(walls), dtype=np.uint8)
+    marks = np.repeat([[5., 4.5, 1.], [-6., -4.5, 1.5], [9., -4.5, 2.]], 12, axis=0)
+    for reflectors in (False, True):
+        points = np.vstack((walls, marks)) if reflectors else walls
+        levels = np.r_[texture, np.full(len(points)-len(walls), 255, np.uint8)]
+        blank = levels.copy()
+        blank[:len(walls)] = 33
+        for missed in (1, 2):
+            m = Motion()
+            for i in range(17):
+                lost = 8 <= i < 8+missed
+                still, speed = m.add(i/2, points, blank if lost else levels, normals)
+                # Each untextured scan spoils two pairs, two seconds apart.
+                if i in (8, 12):
+                    assert speed == (0. if reflectors else None)
+                if missed == 1:
+                    assert still == (i >= 6)
+                else:
+                    assert still == (6 <= i <= 8 or i >= 16), (reflectors, i)
+                    if i in (9, 13):
+                        assert not m.stationary
+
+
 def test_reflectors_can_measure_motion_but_not_prove_a_stop_alone():
     rng = np.random.default_rng(13)
     points = tunnel(rng)
@@ -294,6 +1182,77 @@ def test_reflectors_can_measure_motion_but_not_prove_a_stop_alone():
     for i in range(1, 5):
         still, speed = motion.add(4.5 + i * 0.5, points - (0.5*i, 0., 0.), r, normals)
     assert not still and abs(speed - 1.0) < 0.1
+
+
+def test_reflector_and_texture_must_agree_before_speed_is_used():
+    rng = np.random.default_rng(21)
+    walls = tunnel(rng)
+    normals = faces(walls)
+    marks = np.repeat([[5., 4.5, 1.], [-6., -4.5, 1.5], [9., -4.5, 2.]], 12, axis=0)
+    levels = np.r_[rng.integers(5, 100, len(walls), dtype=np.uint8), np.full(len(marks), 255, np.uint8)]
+    base = np.vstack((walls, marks))
+    for sign in (-1, 1):
+        for wall, mark, expected in ((2., 2., 1.), (2., -2., None), (.3, 0., None),
+                                     (0., .3, None), (.3, .3, .15)):
+            m = Motion()
+            for i in range(8):
+                still, _ = m.add(i/2, base, levels, normals, record=True)
+            assert still and m.trial_still
+            moved = np.vstack((walls - (sign*wall, 0., 0.), marks - (sign*mark, 0., 0.)))
+            still, speed = m.add(4., moved, levels, normals, record=True)
+            assert not still and not m.trial_still and not m.stationary
+            if expected is None:
+                assert speed is None, (sign, wall, mark, speed)
+            else:
+                assert abs(speed - expected) < 1e-6, (sign, wall, mark, speed)
+
+
+def test_near_wall_motion_can_veto_a_reflector_but_never_supply_speed():
+    # All ordinary returns are in the +/-2 m strip excluded from the
+    # off-centre profile, even after either of the imposed displacements.
+    rng = np.random.default_rng(205)
+    walls = wall(rng, (-.65, 4.), (.65, 4.), -1., 2., 1200)
+    marks = np.repeat([[5.05, 4., 1.], [-6.05, -4., 1.5], [9.05, -4., 2.]], 12, axis=0)
+    normals = np.repeat([[0., 0., 1.], [0., 1., 0.]], 12, axis=0)
+    levels = rng.integers(5, 100, len(walls), dtype=np.uint8)
+    for record in (False, True):
+        for sign in (-1, 1):
+            for travel, marker, expected in ((1.2, -1.2, None), (.3, 0., None), (1.2, None, None),
+                                             (1.2, 1.2, .6), (0., 1.2, .6), (0., 0., 0.)):
+                before = walls
+                after = walls - (sign*travel, 0., 0.)
+                r = levels
+                if marker is not None:
+                    before = np.vstack((before, marks))
+                    after = np.vstack((after, marks - (sign*marker, 0., 0.)))
+                    r = np.r_[levels, np.full(len(marks), 255, np.uint8)]
+                motion = Motion()
+                for i in range(7):
+                    still, _ = motion.add(i/2, before, r, normals, record=record)
+                    assert not still  # a spot abreast cannot prove a stop
+                still, speed = motion.add(3.5, after, r, normals, record=record)
+                assert not still and not motion.trial_still
+                if expected is None:
+                    assert speed is None, (record, sign, travel, marker, speed)
+                else:
+                    assert abs(speed - expected) < 1e-6, (record, sign, travel, marker, speed)
+
+
+def test_slow_texture_motion_releases_stop_without_reflectors():
+    rng = np.random.default_rng(43)
+    walls = tunnel(rng)
+    normals = faces(walls)
+    r = rng.integers(5, 100, len(walls), dtype=np.uint8)
+    for sign in (-1, 1):
+        m = Motion()
+        for i in range(8):
+            still, _ = m.add(i/2, walls, r, normals)
+        assert still
+        still, speed = m.add(4., walls - (sign*.3, 0., 0.), r, normals)
+        assert not still and not m.stationary and abs(speed - .15) < 1e-6
+        # Two more stationary votes cannot immediately revive the old stop.
+        for t in (4.5, 5.):
+            assert m.add(t, walls, r, normals) == (False, 0.)
 
 
 def test_scan_gaps_and_lost_geometry_clear_the_motion_history():

@@ -44,25 +44,58 @@ WALLS = 4.0       # cells' worth of surface facing the best-held way: under this
 NEAR_M = 0.5      # nearer than this is the wearer
 
 
+def _cell_groups(xyz, cell):
+    """Point-to-cell indices and counts, in the same x/y/z order as sorted keys."""
+    axes = xyz.T if cell == 1.0 else xyz.T / cell
+    i, j, k = np.floor(axes).astype(np.int64, order="C")
+    x0, y0, z0 = int(i.min()), int(j.min()), int(k.min())
+    # Use Python ints for the volume check: a single distant return must
+    # not overflow the product or turn a sparse scan into a huge array.
+    nx = int(i.max()) - x0 + 1
+    ny = int(j.max()) - y0 + 1
+    nz = int(k.max()) - z0 + 1
+    volume = nx * ny * nz
+    if volume > np.iinfo(np.int64).max:
+        # Even a linear index would wrap. Sort the triples themselves.
+        _, inv, cnt = np.unique(np.column_stack((i, j, k)), axis=0,
+                                return_inverse=True, return_counts=True)
+        return inv, cnt
+
+    key = ((i - x0) * ny + (j - y0)) * nz + (k - z0)
+    if volume <= min(65536, 4 * len(xyz)):
+        counts = np.bincount(key)
+        occupied = np.flatnonzero(counts)
+        # Compact the holes once; the nine moment sums below still need
+        # only one entry per occupied cell.
+        index = np.empty(len(counts), dtype=np.intp)
+        index[occupied] = np.arange(len(occupied))
+        return index[key], counts[occupied]
+
+    # Wide outdoor scans: keep memory proportional to the point count.
+    _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    return inv, cnt
+
+
 def faces(xyz, cell=CELL, least=LEAST):
     """Which way the surfaces in a scan face: (n, 3) unit normals, one for
     each cell of `cell` m whose points, `least` or more, lie flat."""
     if not len(xyz):
         return np.zeros((0, 3))
-    ijk = np.floor(xyz / cell).astype(np.int64) + (1 << 20)
-    key = (ijk[:, 0] << 42) | (ijk[:, 1] << 21) | ijk[:, 2]
-    _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    inv, cnt = _cell_groups(xyz, cell)
     ok = cnt >= least
     if not ok.any():
         return np.zeros((0, 3))
     m = len(cnt)
-    x = xyz.astype(np.float64)
-    mean = np.stack([np.bincount(inv, x[:, c], m) for c in range(3)], 1) / cnt[:, None]
-    d = x - mean[inv]
+    # Keep each coordinate contiguous for bincount. Centre each axis
+    # separately, preserving the order of the original measurements.
+    d = []
+    for x in np.ascontiguousarray(xyz.T, dtype=np.float64):
+        mean = np.bincount(inv, x, m) / cnt
+        d.append(x - mean[inv])
     cov = np.empty((m, 3, 3))
     for a in range(3):
         for b in range(a, 3):
-            cov[:, a, b] = cov[:, b, a] = np.bincount(inv, d[:, a] * d[:, b], m) / cnt
+            cov[:, a, b] = cov[:, b, a] = np.bincount(inv, d[a] * d[b], m) / cnt
     w, v = np.linalg.eigh(cov[ok])
     flat = (w[:, 0] < FLAT_M ** 2) & (w[:, 1] > 4 * w[:, 0]) & (w[:, 1] > (WIDE_M * cell) ** 2)
     return v[flat, :, 0]
@@ -121,6 +154,17 @@ class Tunnel:
         return self.inside
 
 
+def _vertical_pair(delta, old_up, up, limit):
+    """Compare the same separation along both visits' local verticals."""
+    before, here = float(delta @ old_up), float(delta @ up)
+    if (abs(before) <= limit and abs(here) <= limit
+            and up @ old_up >= math.cos(math.radians(2.0))):
+        return before, here
+
+
+_HeightVote = collections.namedtuple("_HeightVote", "time ref xyz old state run")
+
+
 class HeightCheck:
     """Report a local height inconsistency, never a translation or a floor.
 
@@ -130,7 +174,7 @@ class HeightCheck:
     """
 
     def __init__(self):
-        self.votes = collections.deque(maxlen=3)
+        self.votes = collections.deque(maxlen=5)
         self.conflict = False
         self.observation = None
 
@@ -139,31 +183,84 @@ class HeightCheck:
         # Opposite sidewalks can be further apart, but only allow that
         # with an already validated sequence of reverse matches.
         radius, vertical = (6, 0.7) if confirmed else (3, 0.4)
-        dz = float(delta @ ref[4:7])
-        here = float(delta @ up)
-        if not (np.linalg.norm(delta) <= radius and abs(dz) <= vertical and abs(here) <= vertical
-                and up @ ref[4:7] >= math.cos(math.radians(2))):
+        pair = _vertical_pair(delta, ref[4:7], up, vertical)
+        if pair is None or np.linalg.norm(delta) > radius:
             return
+        dz, here = pair
         error = float(height - ref[7] - (dz + here)/2)
         self.observation = (float(t-ref[0]), dz, here, error)
         votes = self.votes
-        if votes and (not 0 < t-votes[-1][0] <= 2.5 or abs(ref[0]-votes[-1][1]) > 5):
+        if abs(error) <= 0.25:
+            state = 0
+        elif abs(error) >= 0.6:
+            state = 1 if error > 0 else -1
+        else:
+            votes.clear()
+            return
+        if votes and (state != votes[-1].state or ref[8] != votes[-1].run
+                      or not 0 < t-votes[-1].time <= 2.5 or abs(ref[0]-votes[-1].ref) > 5):
             votes.clear()
         # Copy only the few coordinates needed, not a view of all history.
-        votes.append((t, ref[0], tuple(xyz), tuple(ref[1:4]), error))
-        if len(votes) < 3:
+        votes.append(_HeightVote(t, ref[0], tuple(xyz), tuple(ref[1:4]), state, ref[8]))
+        if len(votes) < 3 or bool(state) == self.conflict:
             return
-        a, b, c = votes
-        d, old = np.subtract(c[2], a[2]), np.subtract(c[3], a[3])
+        # A slow walk needs more than two intervals to span 2 m. Every
+        # observation must agree, but repeated references count only once.
+        for n in range(3, len(votes)+1):
+            window = list(votes)[-n:]
+            if t-window[0].time > 4.5:
+                break
+            if self._consistent_path(window):
+                self.conflict = bool(state)
+                break
+
+    @staticmethod
+    def _consistent_path(window):
+        times = [v.ref for v in window]
+        if len(set(times)) < 3:
+            return False
+        if times != sorted(times, reverse=times[-1] < times[0]):
+            return False
+        a, c = window[0], window[-1]
+        d, old = np.subtract(c.xyz, a.xyz), np.subtract(c.old, a.old)
         length, prior = np.linalg.norm(d), np.linalg.norm(old)
-        if ((c[1]-b[1])*(b[1]-a[1]) <= 0 or min(length, prior) < 2
-                or d @ old < 0.85*length*prior):
-            return   # stationary, repeated reference or crossing passages
-        errors = [v[4] for v in votes]
-        if min(errors) >= 0.6 or max(errors) <= -0.6:
-            self.conflict = True
-        elif max(map(abs, errors)) <= 0.25:
-            self.conflict = False
+        if min(length, prior) < 2 or d @ old < 0.85*length*prior:
+            return False
+        if len(window) > 3:
+            steps = np.diff([v.xyz for v in window], axis=0)
+            if np.any(steps @ old < 0.25*prior):
+                return False
+        return True
+
+
+class _HeightTrack:
+    """Mirrored ring: the last 30 minutes are always one time-ordered view."""
+
+    maxlen = 1800  # 1 Hz
+
+    def __init__(self):
+        # t, xyz, local up, published height, continuous-run start
+        self._data = np.empty((2*self.maxlen, 9), dtype=np.float64)
+        self._count = 0
+
+    def __len__(self):
+        return min(self._count, self.maxlen)
+
+    def __getitem__(self, index):
+        return self.rows[index]
+
+    @property
+    def rows(self):
+        start = (self._count-len(self)) % self.maxlen
+        return self._data[start:start+len(self)]
+
+    def append(self, row):
+        i = self._count % self.maxlen
+        self._data[i] = self._data[i+self.maxlen] = row
+        self._count += 1
+
+    def clear(self):
+        self._count = 0
 
 
 class ReturnHeight:
@@ -175,95 +272,366 @@ class ReturnHeight:
     or assuming the two sides of the tunnel are at the same height.
     """
     def __init__(self):
-        self.track = collections.deque(maxlen=1800)  # ~30 min at 1 Hz
+        self.track = _HeightTrack()
         self.matches = collections.deque(maxlen=6)
+        self.last_progress = None
         self.since = None
         self.last = None
         self.rate = 0.0
+        self._key_error = 0.0
+        self._start_plane = None
+        self._guard = None
         # One-shot evidence for the offline graph. Never fed back to LIO.
         self.keyframe = False
         self.link = None
         self.check = HeightCheck()
+
+    def _break_matches(self):
+        self.matches.clear()
+        self.last_progress = None
+        self._guard = None
 
     def add(self, t, point, up, height):
         """Return a small vertical translation for the entire map transform."""
         self.keyframe = False
         self.link = None
         self.check.observation = None
-        dt = t-self.last if self.last is not None else 0.0
-        self.last = t
-        if not 0 < dt < 0.5:
-            self.matches.clear()
+        valid = (math.isfinite(t) and math.isfinite(height)
+                 and len(point) == 3 and all(map(math.isfinite, point))
+                 and len(up) == 3 and math.isclose(math.hypot(*up), 1., abs_tol=1e-5))
+        dt = t-self.last if valid and self.last is not None else 0.0
+        if self.since is None or not 0 < dt < 0.5:
+            self._break_matches()
             self.check.votes.clear()
+            self.rate = 0.0
+            if not valid:
+                # Break continuity even for an invalid non-keyframe. Keep
+                # the last valid timestamp for clock reset and gap checks.
+                self.since = None
+                return 0.0
             if dt <= 0 or dt > 10:
                 self.check = HeightCheck()
-            self.rate = 0.0
             self.since = t
             # The far end can widen briefly, interrupting tunnel mode.
             # Beyond a minute only keep a turn near where we lost it.
             if dt <= 0 or dt > 90 or (dt > 60 and math.dist(point, self.track[-1][1:4]) > 15):
                 self.track.clear()
-        if not self.track or t-self.track[-1][0] >= 1.0:
+        self.last = t
+        if self._keyframe_due(t, dt):
             self.keyframe = True
+            self._start_plane = None
+            self._guard = None
             xyz = np.asarray(point)
             self.rate = self._rate(t, xyz, np.asarray(up), height)
-            self.track.append((t, *point, *up, height))
+            if self.check.observation is None:
+                # A rejected keyframe breaks the sequence, but is not
+                # evidence that an existing height conflict has cleared.
+                self.check.votes.clear()
+            # A short sensor gap can be invisible in the 1 Hz keyframes.
+            # Remember the continuous run to which each observation belongs.
+            self.track.append((t, *point, *up, height, self.since))
+        elif self._guard is not None and not self._still_compatible(t, point, up, height):
+            self._break_matches()
+            self.check.votes.clear()
+            self.rate = 0.0
+        elif self.rate:
+            if self._start_plane is not None:
+                axis, limit = self._start_plane
+                if point @ axis < limit:
+                    self.rate = 0.0
+                    return 0.0
+            # A pose between keyframes can brake, never start a correction.
+            # Subtract actual vertical travel (grade, steps, gait) before
+            # deciding how much of the matched error is still present.
+            key = self.track[-1]
+            rise = (point-key[1:4]) @ ((key[4:7]+up)*0.5)
+            remaining = self._key_error + rise - (height-key[7])
+            if remaining*self.rate <= 0 or key[4:7] @ up < math.cos(math.radians(2.0)):
+                self.rate = 0.0
+            elif abs(remaining) < abs(self.rate*dt):
+                self.rate = 0.0
+                return remaining
         return self.rate * dt if 0 < dt < 0.5 else 0.0
 
+    def _still_compatible(self, t, point, up, height):
+        """Intermediate poses may veto an association, never create one."""
+        ref, axis = self._guard
+        if (point-self.track[-1][1:4]) @ axis >= 0.25:
+            return False
+        delta = point-ref[1:4]
+        if (t-ref[0] <= 1800 and delta @ delta <= 6**2
+                and self._height_pair(ref, delta, up, height) is not None):
+            return True
+        # A valid walk along a grade or near the radius limit can leave
+        # the last reference. Only then pay for another nearest search.
+        past = self._past(t, self.track.rows)
+        if not len(past):
+            return False
+        offsets = point-past[:, 1:4]
+        j = int(np.einsum('ij,ij->i', offsets, offsets).argmin())
+        delta = offsets[j]
+        return (past[j, 8] == ref[8] and delta @ delta <= 6**2
+                and self._height_pair(past[j], delta, up, height) is not None)
+
+    @staticmethod
+    def _height_pair(ref, delta, up, height):
+        pair = _vertical_pair(delta, ref[4:7], np.asarray(up), 0.7)
+        if pair is None:
+            return None
+        dz = (pair[0] + pair[1]) / 2
+        error = ref[7] + dz - height
+        if abs(error) <= 3.5:
+            return dz, error
+
+    def _keyframe_due(self, t, dt):
+        if not self.track:
+            return True
+        elapsed = t-self.track[-1][0]
+        if elapsed >= 1.0:
+            return True
+        # At low pose rates, rounding four successive intervals up to
+        # whole samples can exceed the 4.5 s motion window. Take this
+        # real sample slightly early only if the next would be too late.
+        if elapsed < 0.9 or len(self.track) < 4:
+            return False
+        start = self.track[-4][0]
+        return start >= self.since and 4.5-dt < t-start <= 4.5
+
+    @staticmethod
+    def _past(t, history):
+        # A clock reset clears the ring, so timestamps are strictly ordered.
+        lo, hi = history[:, 0].searchsorted((t-1800, t-30))
+        return history[lo:hi]
+
     def _rate(self, t, xyz, up, height):
-        if not self.track or t-self.since < 4 or t-self.track[0][0] < 35:
+        if not self.track or t-self.since < 3 or t-self.track[0][0] < 35:
             return 0.0
-        history = np.asarray(self.track)
-        past = history[(history[:, 0] < t-30) & (history[:, 0] >= t-1800)]
+        history = self.track.rows
+        early = t-self.since < 4
+        if early:
+            # Only seed a new pass from three complete, uninterrupted
+            # intervals. A short dropout must still wait the full four seconds.
+            if len(history) < 4 or history[-3, 0] != self.since or history[-4, 0] >= t-30:
+                return 0.0
+        past = self._past(t, history)
         if len(past) < 5:
             return 0.0
         delta = xyz-past[:, 1:4]
         dist2 = np.einsum('ij,ij->i', delta, delta)
         j = int(dist2.argmin())
         if dist2[j] > 6**2:
+            self._break_matches()
             return 0.0
-        rate = self._reverse(t, xyz, up, height, past[j-3:j+1], delta[j]) if j >= 3 else 0.0
-        self.check.observe(t, xyz, up, height, past[j], delta[j], self.link is not None)
+        rate = self._reverse(t, xyz, up, height, past, j, history, delta[j])
+        if not early:  # preserve the independent height warning's observation window
+            self.check.observe(t, xyz, up, height, past[j], delta[j], self.link is not None)
         return rate
 
-    def _reverse(self, t, xyz, up, height, window, delta):
-        ref = window[-1]
-        a, b = ref[1:4]-window[0, 1:4], xyz-self.track[-3][1:4]
-        la, lb = np.linalg.norm(a), np.linalg.norm(b)
-        if (ref[0]-window[0, 0] > 4.5 or t-self.track[-3][0] > 4.5 or
-                min(la, lb) < 2 or a @ b > -0.94*la*lb):
+    @staticmethod
+    def _direction(t, xyz, since, prior):
+        """Unit direction over at least 2 m, plus steps to check on a slow pass."""
+        for n in (3, 4):
+            if len(prior) < n or prior[-n, 0] < since or t-prior[-n, 0] > 4.5:
+                return None
+            v = xyz - prior[-n, 1:4]
+            length = np.linalg.norm(v)
+            if length >= 2:
+                steps = None
+                if n == 4:
+                    steps = np.diff(np.vstack((prior[-n:, 1:4], xyz)), axis=0)
+                return v / length, steps
+        return None
+
+    @staticmethod
+    def _departure(past):
+        """Direction leaving a historical reference within one recorded run."""
+        for n in (3, 4):
+            if len(past) <= n or past[n, 8] != past[0, 8] or past[n, 0]-past[0, 0] > 4.5:
+                return None
+            v = past[n, 1:4] - past[0, 1:4]
+            length = np.linalg.norm(v)
+            if length >= 2:
+                # Even a three-step departure must progress on every step.
+                return v / length, np.diff(past[:n+1, 1:4], axis=0)
+        return None
+
+    @staticmethod
+    def _smooth_bend(past, j, intervals, steps):
+        # Check the join too: a straight departure after a sharp turn
+        # must not be mistaken for a gradual change of direction.
+        approach = np.diff(past[j-intervals:j+1, 1:4], axis=0)
+        edges = np.vstack((approach, steps))
+        lengths = np.linalg.norm(edges, axis=1)
+        if np.any(lengths < 0.25):
+            return False
+        unit = edges / lengths[:, None]
+        return np.all(np.einsum('ij,ij->i', unit[:-1], unit[1:]) >= 0.94)
+
+    @classmethod
+    def _bend_direction(cls, past, j, intervals):
+        departure = cls._departure(past[j:])
+        if departure is not None and cls._smooth_bend(past, j, intervals, departure[1]):
+            return departure
+        # A fast outbound pass can cover a second bend in three seconds.
+        # Only shorten the comparison if BOTH sides of this reference
+        # provide a continuous, smooth 2 m baseline in two intervals.
+        if intervals != 3 or j+2 >= len(past) or past[j+2, 8] != past[j, 8]:
+            return None
+        before = past[j, 1:4] - past[j-2, 1:4]
+        after = past[j+2, 1:4] - past[j, 1:4]
+        length = np.linalg.norm(after)
+        if length < 2 or np.linalg.norm(before) < 2:
+            return None
+        steps = np.diff(past[j:j+3, 1:4], axis=0)
+        if not cls._smooth_bend(past, j, 2, steps):
+            return None
+        return after / length, steps
+
+    def _reverse(self, t, xyz, up, height, past, j, history, delta):
+        ref = past[j]
+        # Hard contradictions invalidate old votes even when the direction
+        # cannot be estimated (e.g. stepping onto another level at a turn).
+        pair = self._height_pair(ref, delta, up, height)
+        if pair is None:
+            self._break_matches()
             return 0.0
-        # Reject stacked passages, different local verticals and approaches
-        # to a dead end (closest point is along rather than across the way).
-        dz = delta @ ref[4:7]
-        error = ref[7] + dz - height
-        if (abs(dz) > 0.7 or abs(error) > 3.5 or abs(delta @ a) > 1.5*la
-                or up @ ref[4:7] < math.cos(math.radians(2.0))):
-            return 0.0
+        dz, error = pair
         hits = self.matches
-        if hits and (t-hits[-1][0] > 2.5 or not -5 <= ref[0]-hits[-1][1] <= 0.1):
-            hits.clear()
-        hits.append((t, ref[0], error))
+        if hits and ref[8] != hits[-1][3]:
+            self._break_matches()
+        outbound = self._direction(ref[0], ref[1:4], ref[8], past[:j])
+        at_start = outbound is None and j <= 3
+        if at_start:
+            # Complete an existing reverse sequence only. Never infer a
+            # return just because the wearer came close to the origin.
+            if len(self.matches) < 2 or past[0, 8] != past[0, 0]:
+                return 0.0
+            outbound = self._departure(past)
+        if outbound is None:
+            return 0.0
+        a, out_steps = outbound
+        step = history[-1, 1:4] - xyz
+        if hits and step @ a <= -0.25:
+            # A definite move back towards the far end, not just a pause.
+            self._break_matches()
+            return 0.0
+        inbound = self._direction(t, xyz, self.since, history)
+        if inbound is None:
+            return 0.0
+        b, in_steps = inbound
+        bend = not at_start and -0.94 < a @ b <= -0.7
+        if bend:
+            # On a bend, the two trailing chords lie on opposite sides
+            # of the reference. Compare the same stretch on both passes.
+            departure = self._bend_direction(past, j, 3 if out_steps is None else 4)
+            if departure is None:
+                return 0.0
+            a, out_steps = departure
+        if in_steps is None and (bend or t-self.since < 4):
+            in_steps = np.diff(np.vstack((history[-3:, 1:4], xyz)), axis=0)
+        if at_start:
+            # The boundary is vertical in the departure's local frame.
+            # Projecting along the 3-D grade shifts it between sidewalks.
+            vertical = past[0, 4:7]
+            axis = a - vertical * ((a @ vertical) / (vertical @ vertical))
+            length = np.linalg.norm(axis)
+            if length < 1e-6:
+                return 0.0
+            axis /= length
+            limit = past[0, 1:4] @ axis - 1e-9  # roundoff at the boundary
+            if xyz @ axis < limit or step @ a < 0.25:
+                return 0.0
+            self._start_plane = (axis, limit)
+        # Either visit can be the slow one. An extended baseline must
+        # advance against the other pass on every keyframe interval.
+        if (a @ b > -0.94
+                or (out_steps is not None and np.any(out_steps @ b > -0.25))
+                or (in_steps is not None and np.any(in_steps @ a > -0.25))):
+            return 0.0
+        # The nearest point must be across the way, not along a dead end.
+        if abs(delta @ a) > 1.5:
+            return 0.0
+        repeat = False
+        if hits:
+            last, previous, bias, _ = hits[-1]
+            age, gap = t-last, previous-ref[0]
+            repeat = gap == 0
+            # Fast outbound / slow return can leave 3–4 s between votes.
+            # Bridge only to the adjacent reference, with a valid moving
+            # match at every intervening keyframe. Never renew the vote.
+            progress = step @ a
+            moving = (self.last_progress == history[-1, 0] and progress >= 0.25
+                      and abs(error-bias) <= 0.55)
+            timeout = 4.5 if moving and gap <= 1.5 else 2.5
+            if not -0.1 <= gap <= 5 or age > timeout:
+                self._break_matches()
+                if repeat:
+                    return 0.0
+        # Copy before the next ring append can overwrite the oldest row.
+        self._guard = (ref.copy(), a)
+        if repeat:
+            if moving:
+                self.last_progress = t
+            # Waiting for a new vote does not extend the correction.
+            if self.rate * error <= 0 or age > 1.5 or progress < 0.5:
+                return 0.0
+        else:
+            hits.append((t, ref[0], error, ref[8]))
+            self.last_progress = t
         if len(hits) < 5 or hits[0][1]-ref[0] < 3:
             return 0.0
         errors = [h[2] for h in hits]
+        if repeat:
+            errors[-1] = error
         if max(errors)-min(errors) > 0.55:
-            return 0.0
+            # One bad height need not block all six votes. Only remove
+            # an interior spike after independent matches on both sides.
+            # A repeat, a new level or a burst must still wait.
+            if repeat or len(errors) != 6:
+                return 0.0
+            for i in (3, 2):
+                clean = errors[:i] + errors[i+1:]
+                if (max(clean)-min(clean) <= 0.25
+                        and all(abs(errors[i]-v) > 0.55 for v in clean)):
+                    del hits[i]
+                    errors = clean
+                    break
+            else:
+                return 0.0
+        self._key_error = error
+        rate = self._correction(errors, self.rate)
+        if repeat:
+            # No second graph link, acceleration or reversal on a repeat.
+            return math.copysign(min(abs(rate), abs(self.rate)), rate) if rate * self.rate > 0 else 0.0
         # Keep even a small residual: discarding agreements would bias
         # the graph towards the largest corrections. dz is NOT zero when
         # the return sidewalk or the longitudinal grade is different.
         self.link = (ref[0], float(dz))
-        return self._correction(errors)
+        return rate
 
     @staticmethod
-    def _correction(errors):
+    def _correction(errors, active=0.0):
         """Follow repeatable bias, not the wearer's vertical oscillation.
         Ignore a small offset when its sign is lost in local scatter."""
         residual = median(errors)
         scatter = median([abs(e-residual) for e in errors])
-        if abs(residual) < max(0.10, 2*scatter):
+        if abs(residual) < max(0.05, 2*scatter):
             return 0.0
-        return max(-0.04, min(0.04, residual/10))
+        # The median can lag an abrupt recovery by several keyframes.
+        # The latest match may veto or limit a correction, never initiate
+        # one. Allow for 1 s between keyframes plus up to 0.5 s of input dt.
+        latest = errors[-1]
+        if residual * latest <= 0:
+            return 0.0
+        speed = min(0.04, abs(residual)/10, abs(latest)/1.5)
+        if abs(residual) < 0.10:
+            # Keep the 10 cm start threshold. Only an ongoing correction
+            # with six consistent, diminishing residuals may taper to 5 cm.
+            if (len(errors) != 6 or not all(active*e > 0 for e in errors)
+                    or not abs(latest) < abs(residual) < abs(errors[0])):
+                return 0.0
+            speed = min(speed, abs(active))
+        return math.copysign(speed, residual)
 
 
 # Along an otherwise featureless tube, paint, joints and reflectors can
@@ -272,6 +640,7 @@ class ReturnHeight:
 BIN_M = 0.10
 SEARCH = 40                    # ±4 m in two seconds
 LAG_S = 2.0
+STILL_M = 0.20                 # maximum displacement for a stop vote
 
 
 def _profiles(xyz, r, axis):
@@ -286,20 +655,26 @@ def _profiles(xyz, r, axis):
     along, y, z = (xyz @ np.stack((axis, across, np.cross(axis, across))).T).T
     radius2 = y*y + z*z
     wall = (radius2 > 1.5**2) & (radius2 < 12**2)
-    angle = (np.arctan2(z, y) + np.pi) / (2 * np.pi)
+    distance = np.abs(along)
 
-    def cells(mask, strips, half, weights=None):
-        i = (angle[mask] * strips).astype(int) % strips
-        j = np.floor(along[mask] / BIN_M).astype(int) + half
-        return np.bincount(i * (2 * half) + j, weights, minlength=strips * 2 * half).reshape(strips, -1)
+    def cells(points, strips, half):
+        # The two reflectivity bands are disjoint. Only project returns
+        # that contribute to a profile, in their original scan order.
+        angle = (np.arctan2(z[points], y[points]) + np.pi) / (2 * np.pi)
+        i = (angle * strips).astype(int) % strips
+        j = np.floor(along[points] / BIN_M).astype(int) + half
+        return i * (2 * half) + j
 
-    bright = cells(wall & (np.abs(along) < 24) & (r > 165), 8, 240).clip(0, 5)
+    bright_points = np.flatnonzero(wall & (distance < 24) & (r > 165))
+    ids = cells(bright_points, 8, 240)
+    bright = np.bincount(ids, minlength=8*480).reshape(8, 480).clip(0, 5)
     marks = 2 * bright + np.roll(bright, 1, 1) + np.roll(bright, -1, 1)
     # Do not let the same bright marks also count as independent wall
     # evidence. Even one reflector otherwise suffices on a uniform wall.
-    use = wall & (np.abs(along) < 14) & (r <= 130)
-    count = cells(use, 16, 140)
-    total = cells(use, 16, 140, r[use])
+    use = np.flatnonzero(wall & (distance < 14) & (r <= 130))
+    ids = cells(use, 16, 140)
+    count = np.bincount(ids, minlength=16*280).reshape(16, 280)
+    total = np.bincount(ids, r[use], minlength=16*280).reshape(16, 280)
 
     def local(a):
         sums = np.pad(a, ((0, 0), (7, 6))).cumsum(axis=1)
@@ -313,7 +688,7 @@ def _profiles(xyz, r, axis):
 
 
 def _peak(old, new):
-    """Shift magnitude, peak strength and margin over the next plausible shift."""
+    """Signed shift along the scan pair's axis, peak strength and margin."""
     x = old[:, SEARCH:-SEARCH]
     energy = (x*x).sum()
     if energy < 1:
@@ -326,7 +701,7 @@ def _peak(old, new):
     other = scores[np.abs(np.arange(len(scores)) - peak) > 4]
     if peak in (0, len(scores)-1):
         return None
-    return abs(peak - SEARCH) * BIN_M, scores[peak], scores[peak] - other.max()
+    return (peak - SEARCH) * BIN_M, scores[peak], scores[peak] - other.max()
 
 
 def _shift(old, new, threshold, gap):
@@ -376,26 +751,41 @@ class Motion:
         marks = _shift(a, b, 0.60, 0.25) if min(a.sum(), b.sum()) >= 20 else None
         off = _peak(x, y)
         texture = off[0] if off and off[1] >= 0.25 and off[2] >= 0.12 else None
-        if record or (texture is None and (marks is None or marks <= 0.2)):
+        can_stop = marks is None or abs(marks) <= STILL_M
+        if record or texture is None:
             xf, yf = x[:, SEARCH:-SEARCH], y[:, SEARCH:-SEARCH]
             agreement = (xf * yf).sum() / math.sqrt((xf*xf).sum() * (yf*yf).sum() + 1e-6)
-            wall = _peak(full_x, full_y) if record or agreement > 0.08 else None
-            if (texture is None and (marks is None or marks <= 0.2) and agreement > 0.08
-                    and wall and wall[0] <= 0.2 and wall[1] >= 0.32 and wall[2] >= 0.15):
-                texture = wall[0]
+            wall = _peak(full_x, full_y) if record or marks is not None or agreement > 0.08 else None
+            if texture is None and wall and wall[1] >= 0.32 and wall[2] >= 0.15:
+                if abs(wall[0]) <= STILL_M:
+                    # A specular spot can follow the scanner.
+                    if can_stop and agreement > 0.08:
+                        texture = wall[0]
+                elif marks is not None:
+                    # A moving peak here can only cross-check a reflector.
+                    # The reflector still supplies the speed if they agree.
+                    texture = wall[0]
             if record:
                 self.trial_still = self.trial.vote(t, marks, texture, off, wall, agreement)
-        if marks is not None and texture is not None and abs(marks - texture) > 0.4:
+        # The axis can flip between pairs, but both profiles use the same
+        # axis within a pair. Opposite shifts must not agree by magnitude.
+        # Nor should a stationary reflector overrule a moving wall.
+        if (marks is not None and texture is not None
+                and (abs(marks - texture) > 0.4 + 1e-9 or can_stop != (abs(texture) <= STILL_M))):
             self.stationary.clear()
             return False, None
         # Only the established detector drives the velocity filter.
         dist = marks if marks is not None else texture
-        if dist is not None and dist > 0.4:
+        if dist is not None and abs(dist) > STILL_M:
             self.stationary.clear()
-        if texture is not None and texture <= 0.2 and (marks is None or marks <= 0.2):
+        elif texture is not None:
             self.stationary.append(t)
-        still = len(self.stationary) >= 3 and t - self.stationary[-3] <= 2.1 and t - self.stationary[-1] < 0.8
-        return still, dist / dt if dist is not None else None
+        elif self.stationary and t - self.stationary[-1] >= 0.8:
+            # Bridge a brief loss of texture, but once released require
+            # three fresh wall votes. A fixed reflector cannot renew them.
+            self.stationary.clear()
+        still = len(self.stationary) >= 3 and t - self.stationary[-3] <= 2.1
+        return still, abs(dist) / dt if dist is not None else None
 
 
 class StopTrial:
@@ -413,7 +803,7 @@ class StopTrial:
             self.stationary.clear()
             self.confirmed = self.travel = None
         self.last = t
-        if any(v is not None and v > 0.2 for v in (marks, texture)):
+        if any(v is not None and abs(v) > STILL_M for v in (marks, texture)):
             self.stationary.clear()
             self.confirmed = None
             self.travel = t
@@ -421,8 +811,8 @@ class StopTrial:
         # A specular spot follows a moving scanner. A real stop needs
         # distinct off-centre peaks too. Allow one bin of bobbing: a
         # displaced peak may have little correlation at exactly zero.
-        supporting = wall is not None and wall[0] <= 0.2 and wall[1] >= 0.21 and wall[2] >= 0.10
-        both = bool(supporting and off and off[0] <= BIN_M and off[1] >= 0.18 and off[2] >= 0.08)
+        supporting = wall is not None and abs(wall[0]) <= STILL_M and wall[1] >= 0.21 and wall[2] >= 0.10
+        both = bool(supporting and off and abs(off[0]) <= BIN_M and off[1] >= 0.18 and off[2] >= 0.08)
         if texture is not None or both or (supporting and agreement > 0.08):
             self.stationary.append((t, both, texture is not None, both and agreement > 0.08))
             recent = [v for v in self.stationary if t-v[0] <= 2.6]
