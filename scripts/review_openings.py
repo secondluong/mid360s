@@ -104,8 +104,12 @@ def scans(paths, stride):
                 yield sec + nsec * 1e-9, pts["ns"][keep] * 1e-9, xyz[keep]
 
 
-def reconstruct(paths, log, stride):
-    times, at, quat, turns = poses(paths, log)
+def reconstruct(paths, log, stride, corrected=None):
+    if corrected is None:
+        times, at, quat, turns = poses(paths, log)
+    else:
+        times, at, quat = corrected[:, 0], corrected[:, 1:4], corrected[:, 4:]
+        turns = np.zeros(len(times))  # corrected quaternions already include the map rotation
     matrices = np.array([rotation(q, a) for q, a in zip(quat, turns)])
     model = walls.WallMap()
     tracks = {}
@@ -179,8 +183,11 @@ def main():
     args = parser.parse_args()
     if args.stride < 1 or args.out.suffix != ".json":
         parser.error("Use a positive stride and a .json output")
-    paths = walk_bags(args.start)
-    model, tracks, used, skipped = reconstruct(paths, args.log, args.stride)
+    save_review(walk_bags(args.start), args.log, args.stride, args.out)
+
+
+def save_review(paths, log, stride, out, corrected=None):
+    model, tracks, used, skipped = reconstruct(paths, log, stride, corrected)
     tiles = walls.message("", 0, [], model.everything())["tiles"]
     floors = []
     for level in model.floors():
@@ -189,10 +196,10 @@ def main():
                     for kind in ("s", "d", "w")}
         print(level, {k: len(v) for k, v in segments.items()})
         floors.append(dict(**level, **segments, track=tracks[key], bg=background(model.levels[key])))
-    result = dict(bags=[p.name for p in paths], log=args.log.name, stride=args.stride,
+    result = dict(bags=[p.name for p in paths], log=log.name if log else None, stride=stride,
                   used=used, skipped=skipped, floors=floors)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("x", encoding="utf8") as f:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("x", encoding="utf8") as f:
         json.dump(result, f, separators=(",", ":"), allow_nan=False)
 
 

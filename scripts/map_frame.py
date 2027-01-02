@@ -102,6 +102,7 @@ from cloud_fields import cloud_array as cloud_xyz, columns, records
 from elevator import G, RideDetector
 from fusion import HEIGHT_CONFLICT, HEIGHT_DRIFT, Fusion, ImuClock, OpenHeight, age_ms, decide
 from pace import STRIDE_M, GaitProfile, Pace, Shake, Stride
+from revisit import History, Loop, Transition
 from sight import BLIND_M, Paces, Sight, find_wide, range_counts
 from smoke_stairs import StairEvidence
 from tunnel import Motion, OpenRevisit, ReturnHeight, Tunnel, held, scan_faces
@@ -133,6 +134,7 @@ LOOP_GUARD = os.environ.get("MAP_LOOP_GUARD", "watch").lower()
 SHAFT_RETURN = os.environ.get("MAP_SHAFT_RETURN", "true").lower() == "true"
 TRANSIENT_GUARD = os.environ.get("MAP_TRANSIENT_GUARD", "watch").lower()
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
+REVISIT = os.environ.get("MAP_REVISIT", "false").lower() if KEEP_LEVEL else "false"
 LEVEL_TURN_BIAS = KEEP_LEVEL and os.environ.get("MAP_LEVEL_TURN_BIAS", "true").lower() == "true"
 ALONG_WALLS = ACT and os.environ.get("MAP_ALONG_WALLS", "false") == "true"   # off: see _along_walls
 LEVEL_NEW = ACT and os.environ.get("MAP_LEVEL_NEW", "false") == "true"     # off: see _begun
@@ -1875,6 +1877,95 @@ def distant_fit(floor, windows):
     return ("candidate", math.degrees(b), xx-end[0], yy-end[1], (u+v)/2, min(p, q))
 
 
+def match_revisit(reference, first, second):
+    """Fit two independent narrow wall bands and cross-check on the other.
+
+    A return in the same raw instance can have drifted beyond FLOOR_SAME_M.
+    Neither the observed walking height nor XY proximity can authorize a
+    placement: require actual overlapping ceiling measurements as well.
+    """
+    def keys(xy):
+        return wall_cells(np.column_stack((xy, np.ones(len(xy)))), 0.)
+
+    known = keys(np.concatenate([f.walls for f in reference]))
+    if len(known) < 300:
+        return "sparse", None
+    near = np.unique(np.concatenate([known+d for d in (0, 1, -1, 1 << 32, -(1 << 32))]))
+    end = second[-1]
+    estimates = []
+    for part in (first, second):
+        here = part[len(part)//2].pos
+        xy = np.concatenate([f.walls for f in part]).astype(np.float64)
+        check = LoopCheck()
+        yaw, dx, dy, overlap = find_floor(known, xy, here[:2], 3., 2.5, .25, 6.,
+                                         check=check, min_fit=.8)
+        if check.status != "unique":
+            return check.status, None
+        if check.cells < 300 or overlap < .8 or math.hypot(dx, dy) > 2.5 or abs(yaw) > math.radians(4.):
+            return "weak", None
+        move = Loop(reference[-1].t, end.t, here, yaw, (dx, dy, 0.), 0., 0.)
+        estimates.append((move, xy, part))
+
+    a, b = (r[0] for r in estimates)
+    if (math.dist(a.pivot[:2], b.pivot[:2]) < 2. or abs(a.yaw-b.yaw) > math.radians(1.)
+            or math.dist(a.apply(end.pos), b.apply(end.pos)) > .3):
+        return "disagree", None
+    before, after = [], []
+    for move, (_, xy, _) in zip((b, a), estimates):
+        # The transform being scored was fitted only on the opposite half.
+        moved = move.apply(np.column_stack((xy, np.zeros(len(xy)))))[:, :2]
+        for points, scores in ((xy, before), (moved, after)):
+            scores.append(float(np.isin(keys(points), near).mean()))
+        if after[-1] < .8 or after[-1] < before[-1]-.02:
+            return "validation", None
+    delta = (a.apply(end.pos)+b.apply(end.pos))*.5 - end.pos
+    yaw = (a.yaw+b.yaw)*.5
+    if math.hypot(*delta[:2]) > 2.5:
+        return "limit", None
+    height_only = min(v-u for u, v in zip(before, after)) < .05
+    if height_only:
+        if min(before) < .85 or math.hypot(*delta[:2]) > .2 or abs(yaw) > math.radians(.75):
+            return "no_gain", None
+        delta[:2], yaw, after = 0., 0., before
+
+    # Check the ceiling under the actual proposed XY transform. In
+    # particular, a height-only correction must work without sliding it.
+    move = Loop(reference[-1].t, end.t, end.pos, yaw, tuple(delta), min(before), min(after))
+    top, heights = top_cells(np.concatenate([f.top for f in reference]), -math.inf)
+    level = float(np.median([f.pos[2] for f in reference]))
+    rises = []
+    for _, xy, part in estimates:
+        if not height_only:
+            moved = move.apply(np.column_stack((xy, np.zeros(len(xy)))))[:, :2]
+            if np.isin(keys(moved), near).mean() < max(.8, before[len(rises)]+.05):
+                return "validation", None
+        cells, h = top_cells(move.apply(np.concatenate([f.top for f in part])), -math.inf)
+        _, i, j = np.intersect1d(top, cells, assume_unique=True, return_indices=True)
+        if len(i) < TOP_MIN:
+            return "no_ceiling", None
+        lo, dz, hi = np.percentile(heights[i]-h[j], (25, 50, 75))
+        if hi-lo > TOP_SPREAD_M or abs(dz) >= 2.5 or abs(dz+part[2].pos[2]-level) > .5:
+            return "ceiling", None
+        # A whole storey in a short walk is more likely real than drift.
+        # Large corrections also need relief: two matching flat slabs in
+        # identically laid-out rooms do not identify a floor.
+        if abs(dz) >= FLOOR_SAME_M:
+            inliers = np.abs(heights[i]-h[j]-dz) < .12
+            relief = heights[i][inliers]
+            if (abs(dz) > .008*(part[0].t-reference[-1].t) or len(relief) < TOP_MIN
+                    or np.count_nonzero(np.abs(relief-np.median(relief)) > .2) < 60):
+                return "storey", None
+        rises.append(float(dz))
+    if abs(rises[0]-rises[1]) > .15:
+        return "height_disagree", None
+    delta[2] = sum(rises)*.5
+    if height_only and not .2 < abs(delta[2]) < FLOOR_SAME_M:
+        return "no_gain", None
+    if math.hypot(*delta) < .15 and abs(yaw) < math.radians(.75):
+        return "small", None
+    return "candidate", move._replace(delta=tuple(delta))
+
+
 def at_lidar_height(xyz, z):
     """x, y of the points xyz (n, 3) within RUN_BAND_M of height z, the
     lidar's own: walls. Not wall_cells' band: carried on top of a breathing
@@ -2027,6 +2118,7 @@ class RideLog:
 class MapFrame:
     out_m = CAR_OUT_M   # the lidar reaching further than this, the device is not in a lift car (_car_seen)
     in_thread = False   # offline geometry fixtures have neither a ROS lock nor callback threads
+    revisit = revisit_job = revisit_shift = revisit_worker = None
 
     def __init__(self):
         self.in_thread = True
@@ -2139,6 +2231,7 @@ class MapFrame:
 
     def _imu_break(self, t, event):
         """Keep the map and learned stride, not motion across missing samples."""
+        self._forget_revisit()
         previous = self.fusion
         self.fusion = Fusion()
         self.open_height.break_walk()
@@ -2559,6 +2652,7 @@ class MapFrame:
                           reach, self.out_m)
 
     def _ride_started(self, t0):
+        self._forget_revisit()
         if self.last is None or self.bridge:
             return
         self.open_revisit = self.reach_t = None
@@ -2637,6 +2731,7 @@ class MapFrame:
         the height went 0.3–0.7 m out and stayed there. On the same poses and
         gyro read at the pose's own time the tie is 0.4–0.9° off.
         """
+        self._forget_revisit()
         if self.smoke:
             # The instance that came up out of the smoke, before its map was found in the one drawn before.
             return self._smoke_held(now, why, kill)
@@ -2896,6 +2991,7 @@ class MapFrame:
         last poses are of half a view. Not further back than SMOKE_BACK_S.
         From a pose already carried on (_hold), where that has got to.
         """
+        self._forget_revisit()
         if self.lost or self.ride_z0 is not None or (self.bridge and self.bridge["ride"]):
             return
         sm, b = self.smoke, self.bridge
@@ -3209,7 +3305,7 @@ class MapFrame:
             phase = "lift"
         elif self.bridge:
             phase = "bridge"
-        elif self.leaving or self.fresh or self.refit:
+        elif self.leaving or self.fresh or self.refit or self.revisit_shift:
             phase = "align"
         else:
             phase = "normal"
@@ -3542,6 +3638,7 @@ class MapFrame:
 
     def _pin_height(self, z):
         """Shift the map frame so that Point-LIO's current height reads z."""
+        self._forget_revisit()
         if self.last:
             q, (tx, ty, tz) = self.T
             self.T = (q, (tx, ty, tz + z - self.last["z"]))
@@ -3642,6 +3739,8 @@ class MapFrame:
             quiet = now - self.raw_mono
             # By its own stamps: late here may be this node having been busy (a fit takes a second).
             skipped = bool(self.raw_trail) and stamp - self.raw_trail[-1][0] > STALL_MAX_S
+            if restarted or (self.raw_trail and stamp - self.raw_trail[-1][0] >= .6):
+                self._forget_revisit()
             fast = self._ran_away(stamp, p)
             self.raw_seq, self.raw_mono = seq, now
             self.raw_xy = (p.x, p.y)
@@ -3783,13 +3882,16 @@ class MapFrame:
             elif self.fresh:
                 if stamp - self.fresh["t"] >= NEW_LEVEL_S:
                     held_back = self._begun()
-            elif KEEP_LEVEL and not (self.refit and self.refit.get("matching")):
+            elif (KEEP_LEVEL and not (self.refit and self.refit.get("matching"))
+                  and not self.revisit_shift and not (self.revisit_job and REVISIT == "true")):
                 # While scans are held back to be fitted too (self.refit): see _keep_level.
                 # Only defer the tilt during the actual search, not while collecting scans.
                 self._maybe_keep_level(stamp)
             self._tunnel_height(stamp, (p.x, p.y, p.z))
+            if self.revisit_shift:
+                self._advance_revisit(stamp, (p.x, p.y, p.z), time.monotonic())
             x, y, z = move_point(self.T, p.x, p.y, p.z)
-            if self.log and KEEP_LEVEL:
+            if self.log and KEEP_LEVEL and not self.revisit_shift:
                 if fast or skipped or restarted or b:
                     self.open_revisit = self.reach_t = None
                 else:
@@ -3804,7 +3906,8 @@ class MapFrame:
             self.trail.append(self.last)
             if SMOKE and SMOKE_PDR:
                 self.walk_axis.see(stamp, x, y, z, q, self.paces,
-                                   not (fast or restarted or b or self.smoke or self.leaving or self.ride_z0 is not None)
+                                   not (fast or restarted or b or self.smoke or self.leaving or self.revisit_shift
+                                        or self.ride_z0 is not None)
                                    and self.fusion.view_state == "clear"
                                    and (self.sight.far or 0) >= Sight.HIGH and not self._in_tunnel(stamp))
             if self.ride_z0 is None:
@@ -4670,6 +4773,7 @@ class MapFrame:
         # The plane is given at (0, 0); the tilt is made about the device.
         px, py = here[0] + dx, here[1] + dy
         move = shift_frame(IDENTITY, yaw, here, (dx, dy, up[0] + up[1] * px + up[2] * py), up[1:])
+        self._forget_revisit()
         self.distant = None   # don't combine observations across a placement
         self.T = (q_mul(move[0], self.T[0]), move_point(move, *self.T[1]))
         self.q_hist.clear()   # those were in the frame as it was (_orientation_for_ride)
@@ -4685,6 +4789,7 @@ class MapFrame:
         return move
 
     def _new_map(self, why):
+        self._forget_revisit()
         self.gen += 1
         self.fusion = Fusion()
         self.wall_history = WallHistory()
@@ -4734,6 +4839,91 @@ class MapFrame:
             self.z_hist.popleft()
 
     # ── Registered cloud ─────────────────────────────────────────────
+
+    def _forget_revisit(self):
+        # Leave a running worker to finish on its immutable snapshot. A
+        # changed token prevents even a late answer from touching this map.
+        self.revisit = self.revisit_job = self.revisit_shift = None
+
+    def _revisit_safe(self, now):
+        if (not self.last or self.imu_t is None or self.bridge or self.lost or self.smoke
+                or self.ride_z0 is not None or self.late_step or self.leaving or self.fresh
+                or self.refit or self.sight.blind or self.tunnel.inside
+                or self.fusion.view_state != "clear"):
+            return False
+        evidence = self._evidence(now, "clear")
+        return decide(evidence).level != "lost" and evidence.geometry not in ("obstructed", "settling")
+
+    def _observe_revisit(self, stamp, here, xyz):
+        """Called under the callback lock. Only the worker searches walls."""
+        if (not self._revisit_safe(time.monotonic()) or not -.1 <= self.imu_t-stamp < .6
+                or abs(self.last["stamp"].to_sec()-stamp) > .3):
+            if self.revisit:
+                self.revisit.interrupt()
+                self.revisit_job = None
+            return
+        if self.revisit is None:
+            self.revisit = History()
+        history = self.revisit
+        if history.last is not None and stamp-history.last > .6:
+            self.revisit_job = None
+        job = history.add(stamp, here, xyz[::max(1, (len(xyz)+3999)//4000)])
+        if not job or (self.revisit_worker and self.revisit_worker.is_alive()):
+            return
+        frame, inst, fusion, transform = self.frame, self.inst, self.fusion, self.T
+        started = time.monotonic()
+        self.revisit_job = job
+
+        def search():
+            try:
+                status, loop = match_revisit(*job)
+                with self.lock:
+                    now = time.monotonic()
+                    if (self.revisit_job is not job or self.revisit is not history
+                            or frame != self.frame or inst != self.inst or fusion is not self.fusion
+                            or now-started > LIFT_FIT_MAX_S or not self._revisit_safe(now)
+                            or not -.1 <= self.imu_t-stamp <= LIFT_FIT_MAX_S
+                            or (REVISIT == "true" and transform is not self.T)):
+                        return
+                    if loop:
+                        current = tuple(self.last[k] for k in "xyz")
+                        if math.dist(current[:2], here[:2]) > 4. or abs(current[2]-here[2]) > .5:
+                            return
+                        if REVISIT == "true":
+                            history.placed(self.imu_t, loop)
+                            self.revisit_shift = Transition(loop, self.last["stamp"].to_sec())
+                            self.open_revisit = None
+                            self.open_height.break_walk()
+                            self.distant = None
+                            self.walls = []
+                    if self.log:
+                        detail = ((stamp-loop.ref, *loop.pivot, math.degrees(loop.yaw), *loop.delta,
+                                   loop.before, loop.after) if loop else ())
+                        self.log.row("revisit1", stamp, frame, inst, REVISIT, status, now-started, *detail)
+            except Exception as exc:
+                rospy.logwarn("[map-frame] same-instance wall search failed: %r", exc)
+            finally:
+                with self.lock:
+                    if self.revisit_job is job:
+                        self.revisit_job = None
+
+        self.revisit_worker = threading.Thread(target=search, daemon=True, name="revisit-fit")
+        self.revisit_worker.start()
+
+    def _advance_revisit(self, stamp, raw, now):
+        shift = self.revisit_shift
+        step = shift.step(stamp, move_point(self.T, *raw)) if self._revisit_safe(now) else None
+        if step is None:
+            self._forget_revisit()
+            return
+        self.T = shift_frame(self.T, *step)
+        # Moving the map is not the wearer climbing or turning in a lift.
+        self.steps.clear()
+        self.q_hist.clear()
+        self.trail.clear()
+        self.climb.forget()
+        if shift.progress >= 1.:
+            self.revisit_shift = None
 
     def _watch_distant(self, msg, transform, fusion):
         """Sample after exiting, independently of the normal fit and its timeout.
@@ -4785,7 +4975,7 @@ class MapFrame:
                 self.det.add_scan(self.imu_t, reach)
                 if self.log:
                     self.log.row("s", self.imu_t, reach)
-            if ACT and not self.open_height.risk:
+            if ACT and not self.open_height.risk and not self.revisit_shift:
                 t = self.imu_t
                 last = self.last
                 if (last and t is not None and reach is not None and 0 < reach <= REACH_MAX_M
@@ -4823,6 +5013,8 @@ class MapFrame:
                 # A map begun on a wearer: sent as one once its frame has been levelled (_begun).
                 self.fresh["clouds"] = self.fresh["clouds"][1 - JOIN_CLOUDS:] + [thin(cloud_xyz(msg))]
                 return
+            if self.revisit_shift:
+                return  # never draw a streak of intermediate walls while the pose catches up
             T, msg.header.frame_id = self.T, self.frame
             fusion = self.fusion
             z = self.last["z"] if self.last else None
@@ -4830,6 +5022,7 @@ class MapFrame:
             self.clouds += 1
             remember = ACT and z is not None and self.clouds % 2 == 0
             if ACT and z is not None and not self.refit and self._drawn_before(z):
+                self._forget_revisit()
                 rospy.loginfo("[map-frame] by a floor an earlier Point-LIO drew (%+.2f m from this height) — the scans "
                               "are held until they are fitted to it", self._drawn_before(z)[0].level - z)
                 self.refit = {"clouds": [], "walked": WALKED_TRIES, "seen": []}
@@ -4856,9 +5049,40 @@ class MapFrame:
             if msg is not None:
                 self.pub_cloud.publish(msg)
             return
+        xyz = None
+        delayed = None
+        if REVISIT == "true" or (REVISIT == "watch" and self.log):
+            if remember:
+                xyz = cloud_xyz(msg)
+            stamp = msg.header.stamp.to_sec()
+            with self.lock:
+                if (fusion is not self.fusion or self.revisit_shift or self.bridge or self.smoke
+                        or self.ride_z0 is not None or self.lost or self.refit):
+                    return
+                if remember and T is self.T:
+                    self._observe_revisit(stamp, (*at, z), xyz)
+                if REVISIT == "true" and self.revisit:
+                    if self.revisit.defer(stamp, xyz):
+                        return
+                    if self.revisit.buffer:
+                        delayed = self.revisit, self.revisit.release()
+        if delayed:
+            # Reproject the provisional submap once, never through each
+            # intermediate correction. Deduplicate outside the IMU lock.
+            history, (move, batches) = delayed
+            old = np.concatenate(batches)
+            if move:
+                old = move.apply(old)
+            if xyz is None:
+                xyz = cloud_xyz(msg)
+            msg = xyz_cloud(msg.header, thin(np.concatenate((old, xyz))))
+            with self.lock:
+                if history is not self.revisit or self.revisit_shift or self.lost:
+                    return
         self.pub_cloud.publish(msg)
         if remember:
-            xyz = cloud_xyz(msg)
+            if xyz is None:
+                xyz = cloud_xyz(msg)
             with self.lock:
                 if fusion is not self.fusion or fusion.view_state != "clear":
                     return
