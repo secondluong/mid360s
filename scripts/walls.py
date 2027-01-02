@@ -36,8 +36,10 @@ it for GLASS steps (_ledge), has been there SILL_SEEN scans, and the lidar
 has seen through over it (_through), the cell is a sill (_stand). A stretch
 of those in line with a wall, the sill level along it and wall at both its
 ends, is given out as a window with the heights of its sill and of its head
-(_doorways); with no head hanging it is open to the top. What somebody
-walked through is a doorway whatever was seen in it (_walked). It takes a
+(_doorways); with no head hanging it is open to the top. On an outside
+wall, high or repeated headers can also identify windows (_facade).
+What somebody walked through is a doorway whatever was seen in it
+(_walked). It takes a
 sill seen from some metres off, as the lidar looks little downward, and
 something seen through the window: one with only the sky behind it stays
 a gap, and one with a curtain drawn is wall.
@@ -73,11 +75,14 @@ wall or none: outdoors, and no floor of this map. The walls themselves are
 given out by the ceiling seen by them as before (_roofless), with or without
 floor drawn there.
 
-A wall with no floor by it is not given out (_roofless): it was seen far
+A wall with no floor by it is usually not given out (_roofless): it was seen far
 off, through a door or a window or out in the open, with no ceiling seen
 there, and stands by itself away from everything that is drawn. Floor
-within a square of it along OWN of its length (or half of it) keeps it, and
-so does the device having come within WENT_BY of it (_went_by): a wall
+within a square of it along OWN of its length (or half of it) keeps it.
+Long continuous runs of tall wall cells need neither a roof nor a path.
+In high halls, a walk along a well observed wall with no other wall
+in between also counts (_hall_wall). So does the device having come
+within WENT_BY of it (_went_by): a wall
 somebody walked along outdoors is a wall. Its doorways and windows go with
 it.
 
@@ -125,6 +130,7 @@ RIDGE = 2.0         # times as many cells on a piece's line as in the strip as w
                     # emptier side: a wall is a line of cells with at most something standing against it (or
                     # its other face) on one side, what stands about in a room is a heap of them
 LONG = 3.0          # m: a piece this long is a wall whichever way it runs
+FULL_WALL = 1.5     # m of height and length for a well observed wall off the floor's main axes
 WAYS = 18           # the ways a wall may run, 5° each from 0 to 90°: a wall across another runs the same way
 KNOWN = 4.0         # m of rows of cells one way on a floor for its walls to run that way,
 MOST = 1.5          # and so many times that another way for them to run that way instead
@@ -152,7 +158,10 @@ HANG = 3            # of them one on another, each seen in SEEN scans (one of th
                     # that hangs there (the wall over a door), where the flat of a ceiling is one of them or two
 UNDER = 3           # scans that saw through under it
 DOOR = 0.5          # m of wall with only its head there: a doorway. Less is a chink
+DOOR_MAX = 2.6      # m: a wider lintel alone could be a beam across a hall
+SINGLE = 1.3        # m: wider openings need more wall on each side than a single door
 THICK = 0.25        # m from a wall's line (one face of it) its head may lie: as thick as a wall is
+FRAME_OVERLAP = 0.6  # fraction of the wider frame shared by two estimates of a passage
 LOWER = 1.0         # steps (HEAD_BIN) a doorway's head hangs lower than the ceiling to either side of it
 ASIDE = (0.3, 0.4, 0.5, 0.6, 0.8)   # m from the wall's line the ceiling is looked for at, either side
 
@@ -187,6 +196,8 @@ STUB = 0.3          # m of a wall left by a flight or a car, or less: not given 
 
 WENT_BY = 2.0       # m the device has come to a wall with no floor by it, for that wall to be given out
 OWN = 1.0           # m of a piece with floor by it (or half of it, if that is less): the whole piece is given out
+ALONG = 2.0         # m walked alongside a long, well observed wall in a high hall
+HALL_REACH = 10.0   # m, limit for such a wall even with a good view of it
 
 SILL = 0.5          # m above the floor: from there up to OPEN, what is low in a cell is read, in steps of HEAD_BIN
 LOWS = int(round((OPEN - SILL) / HEAD_BIN))   # (so many of them)
@@ -194,14 +205,17 @@ LEDGE = 1.3         # m above the floor a sill comes up to at most: what is high
 GLASS = 5           # steps (HEAD_BIN) with nothing in them over what is low, and seen through there: a sill, with its window over it
 SILL_SEEN = 20      # scans that had points on it. A sill is there all the while; who stands in a door is not
 LEVEL = 1           # steps a sill's top may be higher or lower than it is along the window: a sill is level
-WINDOW = 0.6        # of the cells of an opening that have a sill, and that one: a window. And as much of it has a head, to be a doorway
+WINDOW = 0.6        # fraction of the opening's length supported by a level sill or lintel
+JAMB = 0.6          # m to the wall at a window's edge: rays may miss the very ends of a wide sill
+ASSUMED_SILL = 0.9  # m above the floor, only for inferred facade windows
+HIGH_HEAD = 2.5     # m: an unusually high head for a door
 
 STEPS = int(round((HIGH - LOW) / BIN))
 ABOVE = 1 << STEPS  # with the steps' bits: points were seen in the cell higher than HIGH
 REACH = True        # with the ceiling seen over it, a wall has to reach up to it (WallMap(reach=...))
 DOORWAYS = True     # doorways are looked for (WallMap(doorways=...)); without, they are gaps
 WINDOWS = True      # windows are told from doorways (WallMap(windows=...)); without, they are doorways or gaps
-FLOORED = True      # a wall has to have floor by it, or the device has to have come by (WallMap(floored=...))
+FLOORED = True      # filter isolated walls without a floor, a visit or continuous tall returns
 WALLED = True       # floor is laid only where two walls are about it (WallMap(walled=...))
 
 
@@ -214,8 +228,17 @@ def _stands(bits):
     if not bits & ABOVE:
         while i >= 0 and not bits >> i & 1:
             i -= 1
-    while i >= 0 and bits >> i & 1:
-        n, i = n + 1, i - 1
+    # One missing interior band can be occlusion. Require two observed
+    # bands on each side, never bridge up to the ceiling or count the hole.
+    skipped = False
+    while i >= 0:
+        if bits >> i & 1:
+            n += 1
+        elif not skipped and n >= 2 and i >= 2 and (bits >> (i - 2)) & 3 == 3:
+            skipped = True
+        else:
+            break
+        i -= 1
     return n
 
 
@@ -259,6 +282,90 @@ def filled(t, lo, hi):
     return float(np.minimum(d, 1.5 * CELL).sum()) / max(hi - lo, 1e-9)
 
 
+def _opening_step(t, values, lo, hi, *, lintel=False):
+    """A level sill or lintel, measured by length along the opening.
+    Two rows on opposite faces of a lintel must not outvote one sill."""
+    valid = values != NONE
+    if valid.sum() < 3:
+        return None
+    step = float(np.median(values[valid]))
+    if lintel and np.ptp(values[valid]) > 2 * LEVEL:
+        # Two faces can return a lower lintel and a higher beam at the
+        # same positions. A median between them is not a real height.
+        # Require the lower band on both sides, not two half-width steps.
+        for level in np.unique(values[valid]):
+            match = valid & (np.abs(values - float(level)) <= LEVEL)
+            band = t[match]
+            quarter = .25 * (hi - lo)
+            if (len(band) >= 4 and band.min() <= lo + quarter and band.max() >= hi - quarter
+                    and filled(band, lo, hi) >= WINDOW):
+                return float(np.median(values[match]))
+    same_height = t[np.abs(values - step) <= LEVEL]
+    if len(same_height) >= 3 and filled(same_height, lo, hi) >= WINDOW:
+        return step
+    return None
+
+
+def _backed(along, across, full, lo, hi):
+    """A line fitted to a projecting lintel can miss the solid face just
+    behind it. Require one continuous row on the same side, not two jambs
+    or a mix of returns from opposite faces."""
+    inside = (full != 0) & (along > lo) & (along < hi) & (np.abs(across) < THICK)
+    if np.count_nonzero(inside) < FEW:
+        return False
+    along, across = along[inside], across[inside]
+    for side in (across > 0, across < 0):
+        row = np.sort(along[side])
+        if len(row) >= FEW:
+            gaps = np.diff(np.r_[lo, row, hi])
+            if gaps.max() <= GAP and np.minimum(gaps, 1.5 * CELL).sum() >= FILL * (hi - lo):
+                return True
+    return False
+
+
+def _walked_specks(t, wall, head, a, d, steps):
+    """A lone return between two halves of a walked lintel is not a jamb.
+    Ignore only that point in the opening fit, never a row of wall cells."""
+    body = np.flatnonzero(wall)
+    gaps = np.diff(t[body])
+    for j in np.flatnonzero((gaps[:-1] > GAP) & (gaps[1:] > GAP)) + 1:
+        left, k, right = body[j-1:j+2]
+        lo, hi = t[left], t[right]
+        if hi - lo > DOOR_MAX or not len(crossings(np.r_[a + d * lo, a + d * hi], steps)):
+            continue
+        sides = head[left+1:k], head[k+1:right]
+        if all(np.count_nonzero(side != NONE) >= 3 for side in sides):
+            values = head[left+1:right]
+            if _opening_step(t[left+1:right], values, lo, hi, lintel=True) is not None:
+                wall[k] = False
+
+
+def _long_wall(s, tall):
+    """Measure a continuous row of full-height cells, not the fitted line
+    (which can include lintels). Count the neighbouring fit margin only
+    beyond a tile edge. Never extend the actual output segment."""
+    length = math.dist(s[:2], s[2:])
+    if length < CELL or len(tall) < FEW:
+        return False
+    edge = (np.abs(s - np.round(s / TILE) * TILE) <= .01).reshape(2, 2).any(axis=1)
+    if length + CELL < LONG and not edge.any():
+        return False
+    d = (s[2:] - s[:2]) / length
+    rel = tall - s[:2]
+    t = np.sort((rel @ d)[np.abs(rel @ [-d[1], d[0]]) < OFF])
+    if not edge[0]:
+        t = t[t >= 0]
+    if not edge[1]:
+        t = t[t <= length]
+    for row in np.split(t, np.flatnonzero(np.diff(t) > GAP) + 1):
+        if len(row) < FEW or row[0] > GAP or row[-1] < length - GAP:
+            continue
+        lo, hi = min(0., row[0]), max(length, row[-1])
+        if hi - lo + CELL >= LONG and filled(row, lo, hi) >= FILL:
+            return True
+    return False
+
+
 def _line(q):
     """The line through points q (n, 2): (a point on it, its direction)."""
     c = q.mean(axis=0)
@@ -273,7 +380,7 @@ def way(seg):
     return int(math.degrees(math.atan2(seg[3] - seg[1], seg[2] - seg[0])) % 90.0 / (90.0 / WAYS)) % WAYS
 
 
-def segments(xy, gap=GAP, least=LEAST, ways=None, seen=None, solid=None):
+def segments(xy, gap=GAP, least=LEAST, ways=None, seen=None, solid=None, full=None):
     """The straight pieces the points xy (n, 2) lie along: (m, 4) of x1, y1, x2, y2.
 
     The longest line first (a Hough vote), each fitted to its own points and
@@ -281,7 +388,7 @@ def segments(xy, gap=GAP, least=LEAST, ways=None, seen=None, solid=None):
     again, so one wall is one piece however wide its band of points.
 
     ways (WAYS of bool): the ways the walls here are known to run. A piece
-    shorter than LONG is only taken if it runs one of them: the rows there
+    shorter than LONG normally has to run one of them: the rows there
     are through a heap of things run any way, walls run the way the
     building does (or across it).
     seen (WAYS of float) is added to: the metres of row found each way,
@@ -289,6 +396,8 @@ def segments(xy, gap=GAP, least=LEAST, ways=None, seen=None, solid=None):
     solid (n of bool): which of the points are wall from the floor up; the
     others are a wall's head over a doorway, and go on the wall's line
     with it. A row of those alone is not a wall.
+    full: repeated, tall columns with body-height returns. A short wall
+    in a differently oriented wing needs that support along its length.
     """
     xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
     out = []
@@ -345,7 +454,8 @@ def segments(xy, gap=GAP, least=LEAST, ways=None, seen=None, solid=None):
                 lo, hi = min(t.min(), ends.min(initial=np.inf)), max(t.max(), ends.max(initial=-np.inf))
                 took |= alive & (np.abs(x2) < CLEAR) & (a2 > lo - CLEAR) & (a2 < hi + CLEAR)
                 if length < LONG and ways is not None and not ways[way(np.r_[0.0, 0.0, d2])]:
-                    continue                             # short, and not the way the walls run here: found, and left out
+                    if full is None or length < FULL_WALL or filled(t[full[run]], t.min(), t.max()) < FILL:
+                        continue
                 out.append(np.r_[c2 + lo * d2 + mid, c2 + hi * d2 + mid])
         if took.any():
             missed = 0
@@ -503,9 +613,9 @@ def clip(seg, x0, y0, x1, y1):
     return (ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy)
 
 
-def crossings(seg, steps):
+def crossings(seg, steps, *, indexed=False):
     """Where the steps (k, 4: from x, y to x, y) of a path go through the
-    piece seg: metres along it, one for each step that does."""
+    piece seg: metres along it, optionally paired with the step indices."""
     a = np.asarray(seg[:2], dtype=np.float64)
     r = np.asarray(seg[2:4], dtype=np.float64) - a
     steps = np.asarray(steps, dtype=np.float64).reshape(-1, 4)
@@ -517,7 +627,68 @@ def crossings(seg, steps):
     on_step = (w[:, 0] * r[1] - w[:, 1] * r[0]) / den        # 0 to 1 along the step
     on_seg = (w[:, 0] * q[:, 1] - w[:, 1] * q[:, 0]) / den   # 0 to 1 along the piece
     hit = ok & (on_step >= 0.0) & (on_step <= 1.0) & (on_seg >= 0.0) & (on_seg <= 1.0)
-    return on_seg[hit] * float(np.hypot(*r))
+    distances = on_seg[hit] * float(np.hypot(*r))
+    return (np.flatnonzero(hit), distances) if indexed else distances
+
+
+def _frame_projection(frame, other, overlap):
+    """Project a nearby parallel frame onto the first, in metres. Allow
+    one wall thickness plus the fitting tolerance, not a second wall."""
+    a = frame[:2]
+    r = frame[2:4] - a
+    length = math.hypot(*r)
+    width = math.dist(other[:2], other[2:4])
+    if min(length, width) < DOOR:
+        return None
+    d = r / length
+    delta = other[:4].reshape(2, 2) - a
+    u = delta @ d
+    if (abs(u[1] - u[0]) < math.cos(math.radians(TURN)) * width
+            or np.max(np.abs(delta @ [-d[1], d[0]])) > THICK + OFF
+            or min(length, max(u)) - max(0., min(u)) < overlap * max(length, width)):
+        return None
+    return u
+
+
+def _single_passages(doors, steps, assumed_head):
+    """Both faces of a thick partition can vote for the same walked
+    opening, even when the two wall pieces stop on opposite sides of it.
+    Keep the wider frame, without extending it or joining adjacent doors."""
+    if len(doors) < 2 or steps is None or not len(steps):
+        return doors
+    # Only compare frames at the assumed height. Keep different measured
+    # heights and short pieces clipped at a tile boundary.
+    lengths = np.hypot(doors[:, 2] - doors[:, 0], doors[:, 3] - doors[:, 1])
+    candidates = np.flatnonzero((lengths >= DOOR) & (np.abs(doors[:, 4] - assumed_head) < 0.01))
+    if len(candidates) < 2:
+        return doors
+    keep = np.ones(len(doors), dtype=bool)
+    steps = np.asarray(steps)
+    walked = {i: crossings(doors[i], steps, indexed=True) for i in candidates}
+    order = sorted((i for i in candidates if len(walked[i][0])), key=lambda i: -lengths[i])
+    if len(order) < 2:
+        return doors
+    # The path in a tile can stop and resume on a later visit.
+    breaks = np.r_[0, np.cumsum(np.any(steps[1:, :2] != steps[:-1, 2:], axis=1))]
+    max_steps = math.ceil(math.hypot(THICK + OFF, THICK) / STRIDE) + 1
+    for at, i in enumerate(order):
+        if not keep[i]:
+            continue
+        for j in order[at + 1:]:
+            if not keep[j]:
+                continue
+            u = _frame_projection(doors[i], doors[j], FRAME_OVERLAP)
+            if u is None:
+                continue
+            # Every crossing of the shorter frame must also be accounted
+            # for by the wider frame, on the same pass through the wall.
+            ii, x = walked[i]
+            jj, y = walked[j]
+            hits = u[0] + y * (u[1] - u[0]) / lengths[j]
+            if all(np.any((np.abs(ii - k) <= max_steps) & (breaks[ii] == breaks[k])
+                          & (np.abs(x - hit) <= THICK)) for k, hit in zip(jj, hits)):
+                keep[j] = False
+    return doors[keep]
 
 
 def strips(cells, x0, y0):
@@ -627,7 +798,7 @@ class Ground:
 
 class Tile:
     __slots__ = ("seen", "bits", "sx", "sy", "n", "scans", "mark", "gone", "dead", "wall", "segs", "metres", "hits", "again",
-                 "up1", "up2", "up", "hang", "hangs", "under", "head", "walls", "doors", "low", "bare",
+                 "up1", "up2", "up", "hang", "hangs", "under", "head", "walls", "doors", "low", "bare", "hall",
                  "lo1", "lo2", "lo", "lows", "ledge", "ledges", "over", "sill", "wins")
 
     def __init__(self):
@@ -663,6 +834,7 @@ class Tile:
         self.doors = np.zeros((0, 5))              # the doorways in them (x1, y1, x2, y2, the height of the head),
         self.wins = np.zeros((0, 6))               # and the windows (x1, y1, x2, y2, the heights of the sill and of the head)
         self.bare = False                          # some of what was found is not given out: no floor by it (_roofless)
+        self.hall = False                          # long roofless wall: check for intervening walls when nearby lines change
         self.metres = np.zeros(WAYS)               # the rows of cells found at the last fit, by the way they run
         self.hits = 0                              # scans' worth of points on its wall cells
         self.again = AGAIN                         # at how many it is fitted again, the cells by then better known
@@ -677,7 +849,9 @@ class Level:
         self.came = None         # where the device came onto it, (x, y), while that is not known
         self.void = {}           # (tx, ty) → (PLATES, PLATES) of bool: the squares that are stairs, or a lift's car
         self.z = z               # the device's height in the map while on it, m
-        self.z_first = z         # ... as it was first: what hangs is told by where it is, not by where the device is
+        self.z_first = z
+        self.sample_z = z        # local, steady reference for measuring sills and heads
+        self.draw_z = z          # common reference for all openings drawn on the floor
         self.tiles = {}          # (tx, ty) → Tile
         self.ground = {}         # (tx, ty) → Ground: the floor there (under a ceiling), walls or none
         self.laid = set()        # tiles with more floor than was given out
@@ -685,6 +859,7 @@ class Level:
         self.stale = set()       # tiles to fit again
         self.dress = set()       # tiles whose lines are as they were, but what is given out of them may not be (_dress)
         self.been = {}           # (tx, ty) → (PLATES, PLATES) of bool: the squares the device has come within WENT_BY of
+        self.anchors = {}        # walls independently visible before joining across a roofless tile
         self.faced = {}          # (tx, ty) → (PLATES, PLATES) of bool: the squares with two walls about them (_faced),
         self.reface = set()      # and the tiles where that is to be worked out again: a wall within reach is another
         self.known = set()       # tiles in which more is known of what hangs: which cells stand is worked out again
@@ -780,6 +955,11 @@ class WallMap:
             if steady and len(h) > 1:
                 # A floor is not flat to the centimetre, and the map bends a little.
                 on.z += (z - on.z) * min(1.0, (h[-1][0] - h[-2][0]) / 20.0)
+                # Keep small hand movements out of the height bins. Once the
+                # level has drifted, measure locally, not against the entrance.
+                local = sum(zs) / len(zs)
+                if on.sample_z != on.z_first or abs(local - on.z_first) > STEADY_M:
+                    on.sample_z = local
             return on
         self.on = None
         if not steady:
@@ -787,6 +967,8 @@ class WallMap:
         for lv in sorted(self.levels, key=lambda lv: abs(z - lv.z)):
             if abs(z - lv.z) < LEAVE:
                 self.on = lv
+                if abs(z - lv.sample_z) > STEADY_M:
+                    lv.sample_z = z
                 break
         else:
             self.on = Level(len(self.levels), z, real=not self.levels)   # where it starts, the device is on a floor
@@ -832,6 +1014,15 @@ class WallMap:
                 lv.stale.add(key)
             elif tile is not None and any(len(crossings(w[:4], [step])) for w in tile.wins):
                 lv.dress.add(key)
+            elif tile is not None and self.doorways:
+                # A path can cross just beyond a fitted end, in a gap with
+                # no lintel returns at all.
+                for s in tile.segs:
+                    r = s[2:] - s[:2]
+                    extent = r * (DOOR_MAX / max(CELL, math.hypot(*r)))
+                    if len(crossings(np.r_[s[:2] - extent, s[2:] + extent], [step])):
+                        lv.dress.add(key)
+                        break
 
     def _passed(self, lv, key, stand, doors):
         """The walls of a tile (stand, doors: as _doorways gives them) with a
@@ -842,7 +1033,7 @@ class WallMap:
         if not steps or not len(stand):
             return stand, doors
         steps = np.array(steps)
-        head = lv.z_first - self.carried + HEAD
+        head = lv.draw_z - self.carried + HEAD
         out, more = [], []
         for s in stand:
             a, r = s[:2], s[2:] - s[:2]
@@ -886,7 +1077,7 @@ class WallMap:
         through = np.array([len(crossings(w[:4], steps)) > 0 for w in wins], dtype=bool)
         if not through.any():
             return doors, wins
-        more = np.c_[wins[through, :4], np.full(int(through.sum()), lv.z_first - self.carried + HEAD)]
+        more = np.c_[wins[through, :4], np.full(int(through.sum()), lv.draw_z - self.carried + HEAD)]
         return np.round(np.vstack([np.asarray(doors).reshape(-1, 5), more]), 2), wins[~through]
 
     # — stairs and lifts —
@@ -1046,6 +1237,14 @@ class WallMap:
         if self.went is not None and self.went[0] is lv and math.hypot(x - self.went[1], y - self.went[2]) < PLATE:
             return
         self.went = (lv, x, y)
+        # A long wall may become visible after walking along it, even if
+        # neither the wall nor the ceiling has received any new points.
+        reach = HALL_REACH
+        for tx in range(math.floor((x - reach) / TILE), math.floor((x + reach) / TILE) + 1):
+            for ty in range(math.floor((y - reach) / TILE), math.floor((y + reach) / TILE) + 1):
+                tile = lv.tiles.get((tx, ty))
+                if tile is not None and tile.hall and tile.bare:
+                    lv.dress.add((tx, ty))
         tiles = {}
         for i, j in self._about(x, y, WENT_BY):
             tiles.setdefault((i // PLATES, j // PLATES), []).append((i % PLATES, j % PLATES))
@@ -1083,7 +1282,93 @@ class WallMap:
         been = lv.been.get(key)
         return by if been is None else by | been
 
-    def _roofless(self, lv, key, stand, doors, wins):
+    def _hall_wall(self, lv, key, a, d, length):
+        """A distant wall without a visible roof needs both a continuous
+        band of repeated body-height returns and a path along its face.
+        Walking towards it, or standing and looking through a door, is
+        not enough. Only inspect the neighbourhood of this tile."""
+        tile = lv.tiles[key]
+        idx = np.flatnonzero(tile.wall & (tile.bits & self.body != 0) & (tile.scans >= 2 * SEEN))
+        if len(idx) < FEW:
+            return False
+        rel = np.column_stack((tile.sx[idx], tile.sy[idx])) / tile.n[idx, None] + np.array(key) * TILE - a
+        normal = np.array([-d[1], d[0]])
+        along = rel @ d
+        on = (along >= 0) & (along <= length) & (np.abs(rel @ normal) < OFF)
+        if length < LONG:
+            # A grid boundary can split a long wall into short pieces.
+            # A short piece needs the taller columns along the whole run.
+            on &= _COUNT[tile.bits[idx]] >= FULL_WALL / BIN
+        if filled(along[on], 0, length) < FILL:
+            return False
+        radius = math.ceil(HALL_REACH / TILE)
+        tile.hall = True
+        keys = [(x, y) for x in range(key[0] - radius, key[0] + radius + 1)
+                for y in range(key[1] - radius, key[1] + radius + 1)]
+        near = [lv.path[k] for k in keys if k in lv.path]
+        if not near:
+            return False
+        path = np.vstack(near)[:, :2] - a
+        u, v = path @ d, path @ normal
+        facing = (u >= 0) & (u <= length) & (np.abs(v) <= HALL_REACH)
+        if facing.sum() < 2:
+            return False
+        # Project each path sample onto this wall. If a nearer fitted line
+        # lies in between (including its openings), that view does not count.
+        # Use fitted lines, not published ones: no dependency cycle between tiles.
+        u, v = u[facing], v[facing]
+        lines = np.vstack([lv.tiles[k].segs for k in keys if k in lv.tiles])
+        ends = lines.reshape(-1, 2, 2) - a
+        along, depth = ends @ d, ends @ normal
+        visible = np.ones(len(u), dtype=bool)
+        for (u0, u1), (v0, v1) in zip(along, depth):
+            if abs(u1 - u0) < CELL or max(u0, u1) < 0 or min(u0, u1) > length:
+                continue
+            part = (u - u0) / (u1 - u0)
+            offset = v0 + part * (v1 - v0)
+            visible &= ~((part >= 0) & (part <= 1) & (offset * v > 0)
+                         & (np.abs(offset) > BESIDE) & (np.abs(offset) < np.abs(v)))
+        for side in (v > 0, v < 0):
+            passed = np.sort(u[visible & side])
+            if len(passed) and np.minimum(np.diff(passed), 2 * STRIDE).sum() >= ALONG:
+                return True
+        return False
+
+    def _continued(self, lv, key, s):
+        """A fitted piece cut off on both tile borders. Require independent
+        support at *both* ends and tall returns all the way across. Never
+        extrapolate across empty space or use a recovered piece as support."""
+        a, b = s[:2], s[2:]
+        length = math.dist(a, b)
+        if length < LEAST:
+            return False
+        d = (b - a) / length
+        normal = np.array([-d[1], d[0]])
+        for end, out in ((a, -d), (b, d)):
+            other = tuple(np.floor((end + CELL * out) / TILE).astype(int))
+            if other == key:
+                return False
+            for line in lv.anchors.get(other, ()):
+                delta = line.reshape(2, 2) - end
+                along, across = delta @ out, np.abs(delta @ normal)
+                i = int(along.argmax())
+                if (np.linalg.norm(delta[1-i]) <= CLEAR and along[i] >= 0.6
+                        and across[i] <= CLEAR + 0.08 * along[i]):
+                    break
+            else:
+                return False
+        tile = lv.tiles[key]
+        idx = np.flatnonzero(tile.wall & (tile.scans >= 2 * SEEN) & (tile.bits & self.body != 0))
+        rel = np.column_stack((tile.sx[idx], tile.sy[idx])) / tile.n[idx, None] + np.array(key) * TILE - a
+        along = rel @ d
+        on = (along >= 0) & (along <= length) & (np.abs(rel @ normal) < OFF)
+        # Short stretches may not have returns over the full 1.5 m of
+        # height. They must still have continuous body-height evidence.
+        tall = on & (_COUNT[tile.bits[idx]] >= FULL_WALL / BIN)
+        return (filled(along[tall], 0, length) >= FILL
+                and np.diff(np.r_[0, np.sort(along[on]), length]).max() <= GAP)
+
+    def _roofless(self, lv, key, stand, doors, wins, cells):
         """The walls of a tile, its doorways and its windows (as _hollowed
         gives them) without those that have no floor by them: no ceiling
         was seen over what they are the walls of, and the device has not
@@ -1092,25 +1377,51 @@ class WallMap:
         cupboards or of cars. With OWN of floor by it, or along half of it,
         a piece is given out whole."""
         tile = lv.tiles[key]
-        tile.bare = False
-        if not self.floored or not (len(stand) or len(doors) or len(wins)):
+        tile.bare = tile.hall = False
+        if not self.floored:
+            return stand, doors, wins
+        if not (len(stand) or len(doors) or len(wins)) and key not in lv.anchors:
             return stand, doors, wins
         by = self._floor_by(lv, key)
         corner = np.array([key[0] * TILE, key[1] * TILE])
 
-        def stays(s):
+        def stays(s, wall=False):
             a, r = np.asarray(s[:2], dtype=np.float64), np.asarray(s[2:4], dtype=np.float64) - s[:2]
             length = float(np.hypot(*r))
             n = max(1, int(math.ceil(length / CELL)))
             at = np.clip(np.floor((a + ((np.arange(n) + 0.5) / n)[:, None] * r - corner) / PLATE).astype(np.int64), 0, PLATES - 1)
-            return by[at[:, 0], at[:, 1]].sum() * length / n >= min(OWN, 0.5 * length)
+            if by[at[:, 0], at[:, 1]].sum() * length / n >= min(OWN, 0.5 * length):
+                return True
+            if not wall or length < ALONG:
+                return False
+            if length < LONG and not np.any(np.abs(s - np.round(s / TILE) * TILE) <= .01):
+                return False
+            return self._hall_wall(lv, key, a, r / length, length)
 
-        keep = np.array([stays(s) for s in stand], dtype=bool)
+        keep = np.array([stays(s, wall=True) for s in stand], dtype=bool)
+        anchors = stand[keep]
+        old = lv.anchors.get(key)
+        if (old is None and len(anchors)) or (old is not None and not same(old, anchors, SAME)):
+            lv.anchors[key] = anchors
+            # A previously roofless wall may now bound indoor floor even
+            # though its published endpoints haven't moved.
+            self._refaced(lv, key)
+            for x in range(key[0] - 1, key[0] + 2):
+                for y in range(key[1] - 1, key[1] + 2):
+                    neighbour = lv.tiles.get((x, y))
+                    if neighbour is not None and neighbour.bare:
+                        lv.dress.add((x, y))
         open_ = np.array([stays(d) for d in doors], dtype=bool)
         lit = np.array([stays(w) for w in wins], dtype=bool)
         tile.bare = not (keep.all() and open_.all() and lit.all())
         if not tile.bare:
             return stand, doors, wins
+        if not keep.all():
+            # As with _continued, never promote these to anchors for other
+            # tiles. No new ground, door or window follows from these alone.
+            tall = cells[cells[:, 5] != 0, :2] if cells.shape[1] > 5 else np.empty((0, 2))
+            for i in np.flatnonzero(~keep):
+                keep[i] = _long_wall(stand[i], tall) or self._continued(lv, key, stand[i])
         return (np.asarray(stand).reshape(-1, 4)[keep], np.asarray(doors).reshape(-1, 5)[open_],
                 np.asarray(wins).reshape(-1, 6)[lit])
 
@@ -1156,7 +1467,7 @@ class WallMap:
                         if h is not None and h.held and h is not g:
                             self._more(lv, near, h, 1)
                         tile = lv.tiles.get(near)
-                        if tile is not None and tile.bare:
+                        if tile is not None and (tile.bare or (self.windows and (len(tile.doors) or len(tile.wins)))):
                             lv.dress.add(near)
 
     def _more(self, lv, key, g, n):
@@ -1181,7 +1492,9 @@ class WallMap:
             for b in range(-n, n + 1):
                 tile = lv.tiles.get((key[0] + a, key[1] + b))
                 if tile is not None:
-                    segs += [np.asarray(tile.walls, dtype=np.float64).reshape(-1, 4),
+                    # A distant facade alone must not turn an eave into a room.
+                    walls = lv.anchors.get((key[0] + a, key[1] + b), ()) if self.floored else tile.walls
+                    segs += [np.asarray(walls, dtype=np.float64).reshape(-1, 4),
                              np.asarray(tile.doors, dtype=np.float64).reshape(-1, 5)[:, :4],
                              np.asarray(tile.wins, dtype=np.float64).reshape(-1, 6)[:, :4]]
         mid = (np.arange(PLATES) + 0.5) * PLATE
@@ -1304,15 +1617,24 @@ class WallMap:
             elif tile.hits >= tile.again:
                 tile.again = 2 * tile.hits
                 lv.stale.add((tx, ty))
+            # A column already counted as wall may just have qualified
+            # for a short off-axis piece without changing tile.wall.
+            ready = uf[(tile.scans[uf] == 2 * SEEN) & tile.wall[uf]]
+            if len(fs):
+                ready = np.union1d(ready, fs // (STEPS + 1))
+            if len(ready):
+                full = ready[(_COUNT[tile.bits[ready]] >= FULL_WALL / BIN) & (tile.scans[ready] >= 2 * SEEN)]
+                if len(full):
+                    self._stale(lv, tx, ty, full)
         if self.reach and over.any():
             self._above(lv, xyz[over, :2])
         if self.doorways:
-            up = xyz[:, 2] - lv.z_first - self.open
+            up = xyz[:, 2] - lv.sample_z - self.open
             hung = (up >= 0.0) & (up < HEADS * HEAD_BIN) & (r2 >= NEAR ** 2) & (r2 < self.far ** 2)
             if hung.any():
                 self._hung(lv, xyz[hung, :2], up[hung])
         if self.windows:
-            up = xyz[:, 2] - (lv.z_first - self.carried) - SILL
+            up = xyz[:, 2] - (lv.sample_z - self.carried) - SILL
             low = (up >= 0.0) & (up < LOWS * HEAD_BIN) & (r2 >= NEAR ** 2) & (r2 < self.far ** 2)
             if low.any():
                 self._hung(lv, xyz[low, :2], up[low], low=True)
@@ -1361,10 +1683,15 @@ class WallMap:
                 if not low:
                     hang = hanging(got)
                     hang = (hang != 0) & (hang & 1 == 0)      # ... and not from as low as is looked: that stands
+                    changed = (more & (hang | tile.hang[f])).any()
                     tile.hang[f] = hang
                     tile.hangs = tile.hangs or bool(hang.any())
-                    if (more & hang).any():
+                    if changed:
                         lv.known.add(key)
+                        if tile.ledges:
+                            updated = f[more & (tile.sill[f] != NONE)]
+                            if len(updated):
+                                self._stale(lv, *key, updated, lv.dress)
                 if self.windows and (low or tile.ledges):
                     self._ledge(lv, key, tile, f[more])
 
@@ -1453,6 +1780,7 @@ class WallMap:
         n = TILE_CELLS
         tile = lv.tiles[(tx, ty)]
         head = tile.head
+        window = (tile.over >= UNDER) & (tile.lows >= SILL_SEEN) & (tile.ledge != NONE) if tile.ledges else False
         if tile.hangs:
             head = np.full(n * n, NONE, dtype=np.uint8)
             f = np.flatnonzero(tile.hang & (tile.under >= UNDER))
@@ -1461,7 +1789,7 @@ class WallMap:
             head[f[low < self.tallest]] = low[low < self.tallest]
         # What a head has hanging there does not make the cells next to it stand, any more than itself.
         pad = np.zeros((n + 2, n + 2), dtype=np.uint16)
-        pad[1:-1, 1:-1] = np.where(tile.dead | (head != NONE), 0, tile.bits).reshape(n, n)
+        pad[1:-1, 1:-1] = np.where(tile.dead | (head != NONE) | window, 0, tile.bits).reshape(n, n)
         for ax in (-1, 0, 1):
             for ay in (-1, 0, 1):
                 other = lv.tiles.get((tx + ax, ty + ay)) if (ax or ay) else None
@@ -1469,7 +1797,7 @@ class WallMap:
                     continue
                 rows = (slice(1, n + 1), slice(None)) if ax == 0 else ((0, n - 1) if ax < 0 else (n + 1, 0))
                 cols = (slice(1, n + 1), slice(None)) if ay == 0 else ((0, n - 1) if ay < 0 else (n + 1, 0))
-                pad[rows[0], cols[0]] = np.where(other.dead | (other.head != NONE), 0,
+                pad[rows[0], cols[0]] = np.where(other.dead | (other.head != NONE) | (other.sill != NONE), 0,
                                                  other.bits).reshape(n, n)[rows[1], cols[1]]
         around = np.zeros((n, n), dtype=np.uint16)
         for a in range(3):
@@ -1482,11 +1810,11 @@ class WallMap:
             tile.wall, tile.head = wall, head
             self._stale(lv, tx, ty, new)
         if tile.ledges:
-            sill = np.where((tile.over >= UNDER) & (tile.lows >= SILL_SEEN) & ~wall, tile.ledge, NONE).astype(np.uint8)
+            sill = np.where(window, tile.ledge, NONE).astype(np.uint8)
             new = np.flatnonzero(sill != tile.sill)
             if len(new):
                 tile.sill = sill
-                self._stale(lv, tx, ty, new, lv.dress)      # the lines are found without them
+                self._stale(lv, tx, ty, new, lv.dress)
 
     def _through(self, lv, device, xy, dz):
         """What this scan saw through. A ray that went on past where a cell's
@@ -1519,15 +1847,17 @@ class WallMap:
             f = flat[m]
             if tile.hangs:
                 below = m[tile.hang[f]]
-                below = below[high[below] < self.open]    # where a body would go
+                below = below[high[below] < lv.sample_z - device[2] + self.open]
                 if len(below):
                     self._under(lv, tx, ty, flat[below], o, u[ray[below]])
             if tile.ledges:
                 over = m[(tile.ledge[f] != NONE) & (tile.over[f] < UNDER)]
                 if len(over):
-                    # ... over what is low there, and no higher than a window would be clear for.
-                    top = lv.z_first - self.carried + SILL - device[2] + (tile.ledge[flat[over]] + 1.0) * HEAD_BIN
-                    over = over[(high[over] > top + PASS) & (high[over] < top + GLASS * HEAD_BIN)]
+                    # Horizontal rays can pass more than GLASS above a low
+                    # sill. Count those too, but not rays over the jambs.
+                    local = lv.sample_z - device[2]
+                    top = local - self.carried + SILL + (tile.ledge[flat[over]] + 1.0) * HEAD_BIN
+                    over = over[(high[over] > top + PASS) & (high[over] < np.maximum(top + GLASS * HEAD_BIN, local + self.open))]
                     if len(over):
                         self._under(lv, tx, ty, flat[over], o, u[ray[over]], tile.over)
             # ... unless all it has had for a while is higher than the ray went by, where a body would
@@ -1577,8 +1907,8 @@ class WallMap:
 
     def _cells(self, lv, tx, ty):
         """Where the wall cells of a tile are, and of the edge of those around
-        it: (n, 5) of x, y and NONE thrice; and with them the cells that are
-        a doorway's head, with the step it hangs down to, and those that are
+        it: (n, 6) of x, y, three height steps and a full-wall flag. Include
+        doorway heads, with the step they hang down to, and cells that are
         a window's sill: with NONE or that, the step the sill comes up to,
         and the step that what hangs over it comes down to (or NONE)."""
         got = []
@@ -1600,12 +1930,15 @@ class WallMap:
                     # Where its points lie; a head all of which is higher than the walls are looked for has none.
                     n = tile.n[idx]
                     hung = _LOWEST[hanging(tile.up[idx])]
+                    bits = tile.bits[idx]
+                    full = (tile.wall[idx] & (tile.scans[idx] >= 2 * SEEN) & (bits & self.body != 0)
+                            & (_COUNT[bits] >= FULL_WALL / BIN))
                     got.append(np.stack([
                         (tx + ax) * TILE + np.where(n > 0, tile.sx[idx] / np.maximum(n, 1), (idx // TILE_CELLS + 0.5) * CELL),
                         (ty + ay) * TILE + np.where(n > 0, tile.sy[idx] / np.maximum(n, 1), (idx % TILE_CELLS + 0.5) * CELL),
                         tile.head[idx], tile.sill[idx],
-                        np.where(tile.hang[idx] & (hung < self.tallest), hung, NONE)], axis=1))
-        return np.concatenate(got) if got else np.zeros((0, 5))
+                        np.where(tile.hang[idx] & (hung < self.tallest), hung, NONE), full], axis=1))
+        return np.concatenate(got) if got else np.zeros((0, 6))
 
     def _fit(self, lv, tx, ty):
         tile = lv.tiles[(tx, ty)]
@@ -1615,7 +1948,8 @@ class WallMap:
         heads, cells = found[:, 2], found[:, :2]
         tile.metres = np.zeros(WAYS)
         segs = [clip(s, x0, y0, x0 + TILE, y0 + TILE)
-                for s in one_wall(segments(cells, ways=lv.ways, seen=tile.metres, solid=heads == NONE))]
+                for s in one_wall(segments(cells, ways=lv.ways, seen=tile.metres, solid=heads == NONE,
+                                           full=found[:, 5].astype(bool)))]
         if lv.run():
             # Which way the walls run is better known: what was too short to
             # be a wall may be one now, and the other way about.
@@ -1639,6 +1973,13 @@ class WallMap:
             segs = segs[np.lexsort(segs.T[::-1])]
         if not same(segs, tile.segs, SAME):
             tile.segs = segs
+            if self.floored:
+                radius = math.ceil(HALL_REACH / TILE)
+                for x in range(tx - radius, tx + radius + 1):
+                    for y in range(ty - radius, ty + radius + 1):
+                        other = lv.tiles.get((x, y))
+                        if other is not None and other.hall:
+                            lv.dress.add((x, y))
         return self._dress(lv, tx, ty, every)
 
     def _dress(self, lv, tx, ty, cells=None):
@@ -1651,11 +1992,46 @@ class WallMap:
         x0, y0 = tx * TILE, ty * TILE
         if cells is None:
             cells = self._cells(lv, tx, ty)
-        stand, doors, wins = self._doorways(lv, tile.segs, cells, (x0, y0, x0 + TILE, y0 + TILE))
+        passed = []
+        stand, doors, wins = self._doorways(lv, tile.segs, cells, (x0, y0, x0 + TILE, y0 + TILE), passed)
+        if self.windows:
+            # A long header can win the line vote at a different angle.
+            # A repeated sill can supply its own axis, but not its own
+            # jambs: require the same wall ends plus a measured head.
+            sills = cells[cells[:, 3] != NONE, :2]
+            if len(sills) >= FEW and np.count_nonzero(cells[:, 4] != NONE) >= 3:
+                axes = segments(sills, least=DOOR)
+                _, _, extra = self._doorways(lv, axes, cells, (x0, y0, x0 + TILE, y0 + TILE))
+                steps = lv.path.get((tx, ty))
+                for win in extra:
+                    if win[5] >= lv.draw_z + TOP_TO - CELL or any(
+                            covers(win[:4], s[:4]) or covers(s[:4], win[:4]) for rows in (stand, doors, wins) for s in rows):
+                        continue
+                    # A projecting header and the sill can yield two axes
+                    # for one window. Prefer the sill fit in that case,
+                    # but never discard a frame the path went through.
+                    for k, prior in enumerate(wins):
+                        if (np.max(np.abs(prior[4:] - win[4:])) <= HEAD_BIN + 0.001
+                                and _frame_projection(prior, win, FILL) is not None
+                                and not (steps and (len(crossings(prior, steps)) or len(crossings(win, steps))))):
+                            wins[k] = win
+                            break
+                    else:
+                        wins = np.vstack([wins, win])
         stand, doors = self._passed(lv, (tx, ty), stand, doors)
         doors, wins = self._walked(lv, (tx, ty), doors, wins)
         stand, doors, wins = self._hollowed(lv, (tx, ty), stand, doors, wins)
-        stand, doors, wins = self._roofless(lv, (tx, ty), stand, doors, wins)
+        if passed:
+            # A shaft can cut the opening in two. Keep only the portion
+            # actually crossed, not a second frame on the other side.
+            _, parts, _ = self._hollowed(lv, (tx, ty), [], np.asarray(passed), [])
+            for part in parts:
+                if not len(crossings(part, lv.path[tx, ty])):
+                    continue
+                if not any(covers(part[:4], s[:4]) or covers(s[:4], part[:4]) for rows in (stand, doors, wins) for s in rows):
+                    doors = np.vstack([doors, np.round(part, 2)])
+        stand, doors, wins = self._roofless(lv, (tx, ty), stand, doors, wins, cells)
+        doors = _single_passages(doors, lv.path.get((tx, ty)), lv.draw_z - self.carried + HEAD)
         high = (SAME, SAME, SAME, SAME, HEAD_BIN + 0.001)
         if same(stand, tile.walls, SAME) and same(doors, tile.doors, high) and same(wins, tile.wins, high + high[-1:]):
             return False
@@ -1663,7 +2039,38 @@ class WallMap:
         self._refaced(lv, (tx, ty))
         return True
 
-    def _doorways(self, lv, segs, cells, box):
+    def _facade(self, lv, a, d, lo, hi, step, along, across, heads):
+        """A missing sill is not by itself evidence for either class.
+        Require a roof on just one side and either a high head or another
+        separated row of through-seen heads at the same height."""
+        if not self.windows or not lv.ground or hi - lo > 2.0:
+            return False
+        if OPEN + (step + .5) * HEAD_BIN < HIGH_HEAD:
+            same = (np.abs(across) < THICK) & (np.abs(heads - step) <= LEVEL)
+            for offset in (lo - along[same], along[same] - hi):
+                row = np.sort(offset[(offset >= JAMB) & (offset <= DOOR_MAX)])
+                if len(row) >= 4 and any(len(part) >= 4 and np.ptp(part) >= DOOR / 2
+                                         for part in np.split(row, np.flatnonzero(np.diff(row) > GAP) + 1)):
+                    break
+            else:
+                return False
+        # Sample measured ceiling squares, never inferred floor or path.
+        mid = a + d * ((lo + hi) * .5)
+        normal = np.array([-d[1], d[0]])
+        totals = []
+        for side in (-1, 1):
+            count = 0
+            for offset in (1., 1.5, 2.):
+                p = mid + side * offset * normal
+                for u in (-PLATE, 0., PLATE):
+                    x, y = np.floor((p + u * d) / PLATE).astype(int)
+                    ground = lv.ground.get((x // PLATES, y // PLATES))
+                    if ground is not None and ground.cells[(x % PLATES) * PLATES + y % PLATES]:
+                        count += 1
+            totals.append(count)
+        return min(totals) <= 1 and max(totals) >= 6
+
+    def _doorways(self, lv, segs, cells, box, passed=None):
         """The lines segs as they are drawn: (where the wall stands from the
         floor up (m, 4), the doorways in it (k, 5): x1, y1, x2, y2 and the
         height its head hangs down to, the windows in it (k, 6): x1, y1, x2,
@@ -1677,7 +2084,8 @@ class WallMap:
         other (which may be another line's: an opening is given once, by
         the tile it is in, box).
 
-        With a head over it all, or most of it (WINDOW), it is a doorway, if
+        With a stretch of wall on both sides and a level head over most of it (WINDOW),
+        an opening up to DOOR_MAX wide is a doorway, if
         the head does hang: lower than the ceiling to either side (_hangs).
         If not, the ceiling is all there is of it, and the line has a gap
         there.
@@ -1692,7 +2100,8 @@ class WallMap:
 
         What is left of the wall next to an opening is drawn however short."""
         stand, doors, wins = [], [], []
-        far = MARGIN * CELL
+        steps = lv.path.get((int(box[0] / TILE), int(box[1] / TILE)))
+        far = 2 * MARGIN * CELL  # wide windows can have a sill but no header to extend the fitted line
         xy, heads, sills, hung = cells[:, :2], cells[:, 2], cells[:, 3], cells[:, 4]
         solid = (heads == NONE) & (sills == NONE)
         for s in segs:
@@ -1706,7 +2115,48 @@ class WallMap:
                 # ... and on past its ends: a line ends at the tile's edge, or at the doorway. That need not.
                 on = np.flatnonzero((np.abs(across) < np.where(solid, OFF, THICK)) & (along > -far) & (along < length + far))
                 on = on[np.argsort(along[on])]
+                # A tall window head can itself pass the wall-height test
+                # in the neighbouring cell. Don't let that second return
+                # split a confirmed row of sills at the same position.
+                ledges = on[sills[on] != NONE]
+                if len(ledges) >= 3:
+                    pos = np.searchsorted(along[ledges], along[on])
+                    duplicate = np.zeros(len(on), dtype=bool)
+                    for k in (pos - 1, pos):
+                        nearby = ledges[k.clip(0, len(ledges) - 1)]
+                        duplicate |= ((along[nearby] - along[on]) ** 2 + (across[nearby] - across[on]) ** 2 < OFF ** 2)
+                    on = on[~(duplicate & solid[on])]
                 t, w = along[on], solid[on]
+                if passed is not None and steps and self.doorways:
+                    _walked_specks(t, w, heads[on], a, d, steps)
+                    # No head or sill is needed where the path crossed a
+                    # door-sized break between two well supported jambs.
+                    body = t[w]
+                    widths = np.diff(body)
+                    for k in np.flatnonzero((widths >= DOOR) & (widths <= DOOR_MAX)):
+                        lo, hi = body[k:k+2]
+                        if hi < -GAP or lo > length + GAP:
+                            continue
+                        left_run = body[(body >= lo - JAMB) & (body <= lo)]
+                        right_run = body[(body >= hi) & (body <= hi + JAMB)]
+                        # Multiple hits on a post are not a length of wall.
+                        # Wide unmeasured gaps need substantial flanks; a
+                        # high or rejected beam must not become a 2.1 m door.
+                        support = JAMB - CELL if hi - lo > SINGLE else GAP
+                        if (len(left_run) < FEW or len(right_run) < FEW
+                                or min(np.ptp(left_run), np.ptp(right_run)) + .001 < support):
+                            continue
+                        opening = np.r_[a + d * lo, a + d * hi]
+                        hit = crossings(opening, steps)
+                        if ((hit > CELL) & (hit < hi - lo - CELL)).any():
+                            inside = on[(t > lo) & (t < hi)]
+                            if np.count_nonzero(heads[inside] != NONE) >= 3:
+                                # Measured headers are judged below, including
+                                # the ceiling check. Do not bypass that veto.
+                                continue
+                            part = clip(opening, *box)
+                            if part is not None and math.dist(part[:2], part[2:]) > CELL:
+                                passed.append(np.r_[part, lv.draw_z - self.carried + HEAD])
                 i = 0
                 while i < len(on):
                     if w[i]:
@@ -1716,32 +2166,61 @@ class WallMap:
                     while j + 1 < len(on) and not w[j + 1] and t[j + 1] - t[j] <= GAP:
                         j += 1
                     t0, t1 = t[i], t[j]
-                    left, right = bool(i and t0 - t[i - 1] <= GAP), bool(j + 1 < len(on) and t[j + 1] - t1 <= GAP)
+                    edge = JAMB if np.any(sills[on[i:j + 1]] != NONE) else GAP
+                    left = i > 0 and w[i - 1] and t0 - t[i - 1] <= edge
+                    right = j + 1 < len(on) and w[j + 1] and t[j + 1] - t1 <= edge
                     if left:
                         t0 = t[i - 1]                    # from the wall it opens in
                     if right:
                         t1 = t[j + 1]                    # to the wall beyond
                     if t1 - t0 >= DOOR and t1 > -GAP and t0 < length + GAP:
-                        n, cut = j + 1 - i, on[i:j + 1]
+                        cut = on[i:j + 1]
                         h, low, over = heads[cut], sills[cut], hung[cut]
                         ends = a + d * t[i], a + d * t[j]
                         given = None
-                        if (low != NONE).sum() >= WINDOW * n:
-                            level = np.abs(low - np.median(low[low != NONE])) <= LEVEL      # (NONE is far from any)
-                            if left and right and level.sum() >= WINDOW * n:
-                                top = lv.z_first + TOP_TO            # open to the top
-                                if (over != NONE).sum() >= WINDOW * n:
-                                    step = float(np.median(over[over != NONE]))
-                                    if self._hangs(lv, ends[0], ends[1], step):
-                                        top = lv.z_first + self.open + (step + 0.5) * HEAD_BIN
-                                sill = lv.z_first - self.carried + SILL + (float(np.median(low[low != NONE])) + 1.0) * HEAD_BIN
-                                given = (wins, (sill, top))
-                        elif (h != NONE).sum() >= WINDOW * n:
-                            step = float(np.median(h[h != NONE]))
-                            if self._hangs(lv, ends[0], ends[1], step):
-                                given = (doors, (lv.z_first + self.open + (step + 0.5) * HEAD_BIN,))
+                        lintel = False
+                        span = t[i:j + 1]
+                        sill_step = _opening_step(span, low, t0, t1)
+                        if sill_step is not None and left and right:
+                            top = lv.draw_z + TOP_TO            # open to the top
+                            step = _opening_step(span, over, t0, t1)
+                            if step is not None and self._hangs(lv, ends[0], ends[1], step):
+                                top = lv.draw_z + self.open + (step + 0.5) * HEAD_BIN
+                            sill = lv.draw_z - self.carried + SILL + (sill_step + 1.0) * HEAD_BIN
+                            given = (wins, (sill, top))
+                        elif t1 - t0 <= DOOR_MAX:
+                            walked = steps and len(crossings(np.r_[a + d * t0, a + d * t1], steps))
+                            has_sill = (low != NONE).any()
+                            if left and right and (not has_sill or filled(span[low != NONE], t0, t1) < 1 - WINDOW):
+                                step = _opening_step(span, h, t0, t1, lintel=True)
+                                lintel = step is not None and self._hangs(lv, ends[0], ends[1], step)
+                            if lintel:
+                                if (not walked and not has_sill and cells.shape[1] > 5
+                                        and _backed(along, across, cells[:, 5], t0, t1)):
+                                    # Keep only the fitted wall. Never extend it into an unobserved gap.
+                                    i = j + 1
+                                    continue
+                                # A recessed jamb may be just beyond GAP.
+                                # Wide openings need a stretch of wall, not
+                                # the thickness of a post under a beam.
+                                window = not walked and self._facade(lv, a, d, t0, t1, step, along, across, heads)
+                                wide = not window and t1 - t0 > SINGLE
+                                support = GAP if wide else CELL / 2
+                                left_wall = np.any(w & (t >= t0 - JAMB) & (t <= t0 - support))
+                                right_wall = np.any(w & (t <= t1 + JAMB) & (t >= t1 + support))
+                                if (walked and not wide) or (left_wall and right_wall):
+                                    top = lv.draw_z + self.open + (step + 0.5) * HEAD_BIN
+                                    if window:
+                                        given = (wins, (lv.draw_z - self.carried + ASSUMED_SILL, top))
+                                    else:
+                                        given = (doors, (top,))
+                            # A walk under a beam is a passage, not a
+                            # frame. Only the two-jamb gap check above may
+                            # supply a door when no lintel was measured.
                         if min(t1, length) - max(t0, 0.0) > 0:
-                            parts.append((max(t0, 0.0), min(t1, length), given is not None))
+                            # A measured lintel still bounds short wall fragments
+                            # even when one jamb is too weak to call it a door.
+                            parts.append((max(t0, 0.0), min(t1, length), lintel or given is not None))
                         piece = clip(np.r_[a + d * t0, a + d * t1], *box) if given else None
                         if (piece is not None and math.hypot(piece[2] - piece[0], piece[3] - piece[1]) > CELL
                                 and not any(covers(o[:4], piece) for o in doors + wins)):
@@ -1752,8 +2231,15 @@ class WallMap:
                 continue
             at, was = 0.0, False
             for lo, hi, hangs in parts + [(length, length, False)]:
-                if lo - at > CELL and (was or hangs or lo - at >= LEAST):
-                    stand.append(np.r_[a + d * at, a + d * lo])
+                if lo - at > CELL:
+                    keep = was or hangs or lo - at >= LEAST
+                    if not keep and lo - at >= DOOR:
+                        # An uncertain opening must not erase its short,
+                        # well observed jambs along with the lintel.
+                        flank = t[w & (t >= at) & (t <= lo)]
+                        keep = len(flank) >= FEW and filled(flank, at, lo) >= FILL
+                    if keep:
+                        stand.append(np.r_[a + d * at, a + d * lo])
                 at, was = hi, hangs
         return (np.round(np.array(stand).reshape(-1, 4), 2), np.round(np.array(doors).reshape(-1, 5), 2),
                 np.round(np.array(wins).reshape(-1, 6), 2))
@@ -1805,6 +2291,14 @@ class WallMap:
         for the next call): scans are not taken in meanwhile."""
         began = time.monotonic()
         for lv in self.levels:
+            if lv.real and (abs(lv.z - lv.draw_z) > STEADY_M or
+                            (lv.draw_z - lv.z > HEAD_BIN / 2 and
+                             any(len(t.doors) and t.doors[:, 4].max() > lv.z - self.carried + TALLEST
+                                 for t in lv.tiles.values()))):
+                # The viewer draws all tiles against the *current* floor.
+                # Refresh previous openings too, even outside the live scan.
+                lv.draw_z = lv.z
+                lv.dress.update(k for k, tile in lv.tiles.items() if len(tile.doors) or len(tile.wins))
             for key in lv.known:
                 self._stand(lv, *key)
             lv.known.clear()
@@ -1815,7 +2309,7 @@ class WallMap:
                                      ((e[1][0] + 0.5) * TILE - ax) ** 2 + ((e[1][1] + 0.5) * TILE - ay) ** 2))
         out = []
         for i, (lv, (tx, ty)) in enumerate(todo[:most]):
-            if i and within is not None and time.monotonic() - began > within:
+            if i and within is not None and time.monotonic() - began >= within:
                 break
             lv.stale.discard((tx, ty))
             if self._fit(lv, tx, ty):
@@ -1826,7 +2320,7 @@ class WallMap:
             if not lv.real:
                 continue
             for key in sorted(lv.dress - lv.stale):
-                if len(out) >= most or (looked and within is not None and time.monotonic() - began > within):
+                if len(out) >= most or (looked and within is not None and time.monotonic() - began >= within):
                     break
                 looked += 1
                 if self._dress(lv, *key):
@@ -1839,7 +2333,7 @@ class WallMap:
                 if lv.ground[k].grown >= NEWS or self.scan - lv.ground[k].since >= NEWS_SCANS]
         more.sort(key=lambda e: -e[0].ground[e[1]].grown)
         for lv, key in more:
-            if len(out) >= most or (out and within is not None and time.monotonic() - began > within):
+            if len(out) >= most or (out and within is not None and time.monotonic() - began >= within):
                 break
             tile, had = lv.tiles.get(key), lv.ground[key].strips
             laid = self._lay(lv, key)

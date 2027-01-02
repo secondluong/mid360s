@@ -250,6 +250,21 @@ class Pieces(unittest.TestCase):
 
 
 class Rooms(unittest.TestCase):
+    def test_short_diagonal_wall_needs_tall_columns_beyond_the_main_axis(self):
+        for top, count in ((.6, 1), (1.5, 2)):
+            rng = np.random.default_rng(189)
+            wm = WallMap()
+
+            def scan():
+                return np.vstack([wall(rng, (.3, 1.03), (7., 1.03), 2400),
+                                  wall(rng, (1., 3.), (2.8, 4.2), 600, z1=top)])
+
+            scans(wm, scan, device=AT, n=12)
+            segs = all_of(wm)
+            self.assertEqual(len(segs), count)
+            if count == 2:
+                self.assertLess(off_line(segs[segs[:, 1] > 2], (1, 3), (2.8, 4.2)), .05)
+
     def test_a_room_is_its_walls_with_the_door_open(self):
         rng = np.random.default_rng(5)
         wm = WallMap()
@@ -279,6 +294,19 @@ class Rooms(unittest.TestCase):
         scans(wm, scan, device=(0.0, 0.0, 0.0), n=12)
         self.assertEqual(len(all_of(wm)), 0)
         self.assertAlmostEqual(wm.floors()[0]["z1"], 1.4, delta=0.06)
+
+    def test_a_single_occluded_band_does_not_hide_a_wall(self):
+        rng = np.random.default_rng(187)
+        for width, expected in ((0.25, 6.0), (0.50, 0.0)):
+            wm = WallMap()
+
+            def scan():
+                pts = wall(rng, (0.3, 2.03), (6.3, 2.03), 1400)
+                return pts[(pts[:, 2] < 0.5) | (pts[:, 2] >= 0.5 + width)]
+
+            scans(wm, scan, device=AT)
+            self.assertAlmostEqual(length(all_of(wm)), expected, delta=0.15)
+            self.assertFalse(len(doorways(wm)) or len(windows(wm)))
 
     def test_what_stops_short_of_the_ceiling_is_no_wall(self):
         """A cupboard's front is a metre and more of points one on another,
@@ -483,6 +511,141 @@ def doorway(rng, door=(2.5, 3.5), head=0.8, top=1.6, y=2.03, x0=0.3, x1=6.3, bey
 
 
 class Doorways(unittest.TestCase):
+    def lintel(self):
+        x = np.arange(1.05, 6., .1)
+        gap = (x > 2.) & (x < 3.)
+        step = np.where(gap, 5, walls.NONE)
+        return np.c_[x, x*0 + 2, step, x*0 + walls.NONE, step, ~gap]
+
+    def test_projecting_lintel_does_not_cut_a_continuous_wall(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0.)
+        tile = lv.tiles[0, 0] = walls.Tile()
+        tile.segs = np.array([[1., 2., 6., 2.]])
+        cells = self.lintel()
+        body = cells[cells[:, 2] != walls.NONE].copy()
+        body[:, 2:5] = walls.NONE
+        body[:, 5] = 1
+        for offset, closed in ((.16, True), (-.16, True), (.30, False),
+                               (np.where(body[:, 0] < 2.5, -.16, .16), False)):
+            body[:, 1] = 2 + offset
+            wm._dress(lv, 0, 0, np.vstack([cells, body]))
+            self.assertEqual(len(tile.doors), int(not closed))
+            self.assertEqual(len(tile.walls), 1 if closed else 2)
+            if closed:
+                np.testing.assert_array_equal(tile.walls, tile.segs)
+        body[:, 1] = 2.16
+        body[3:7, 5] = 0  # not enough repeated body-height returns
+        wm._dress(lv, 0, 0, np.vstack([cells, body]))
+        self.assertEqual(len(tile.doors), 1)
+        body[:, 5] = 1
+        lv.path[0, 0] = [(2.5, 1.8, 2.5, 2.2)]
+        wm._dress(lv, 0, 0, np.vstack([cells, body]))
+        self.assertEqual(len(tile.doors), 1)
+        self.assertFalse(any(len(walls.crossings(s, lv.path[0, 0])) for s in tile.walls))
+
+    def test_one_cell_is_not_a_jamb_but_the_gap_and_short_wall_stay(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0.)
+        cells = self.lintel()
+        cells = cells[cells[:, 0] < 3.1]
+        line = np.array([[1.5, 2., 3.05, 2.]])
+        stand, doors, _ = wm._doorways(lv, line, cells, (0, 0, 8, 8))
+        self.assertEqual(len(doors), 0)
+        np.testing.assert_allclose(stand, [[1.5, 2., 1.95, 2.]])
+        lv.path[0, 0] = [(2.5, 1.8, 2.5, 2.2)]
+        _, doors, _ = wm._doorways(lv, line, cells, (0, 0, 8, 8))
+        self.assertEqual(len(doors), 1)
+
+    def test_a_wide_beam_or_an_uneven_head_is_not_a_door(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0)
+        for width, uneven in ((3.6, False), (1.2, True), (1.2, False)):
+            x = np.arange(1.05, 7, .1)
+            gap = (x > 2.0) & (x < 2.0 + width)
+            step = np.where(gap, np.where(uneven & (x > 2.6), 10, 4), walls.NONE)
+            cells = np.c_[x, x * 0 + 2, step, x * 0 + walls.NONE, step]
+            stand, doors, wins = wm._doorways(lv, np.array([[1., 2., 7., 2.]]), cells, (0, 0, 8, 8))
+            self.assertEqual(len(stand), 2)
+            self.assertEqual(len(doors), int(width < 2 and not uneven))
+            self.assertEqual(len(wins), 0)
+
+    def test_two_overlapping_headers_use_the_lower_continuous_band(self):
+        t = np.arange(.05, 1., .1)
+        # The median lies in empty space. A lower header must span both jambs.
+        values = np.repeat([5., 11.], len(t))
+        self.assertEqual(walls._opening_step(np.tile(t, 2), values, 0., 1., lintel=True), 5)
+        self.assertIsNone(walls._opening_step(t, values[::2], 0., 1., lintel=True))
+        self.assertIsNone(walls._opening_step(np.tile(t, 2), values, 0., 1.))
+
+    def test_walked_beam_stays_open_without_a_fictitious_door(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0.)
+        tile = lv.tiles[0, 0] = walls.Tile()
+        tile.segs = np.array([[1., 2., 6., 2.]])
+        lv.path[0, 0] = [(2.5, 1.8, 2.5, 2.2)]
+        cells = self.lintel()
+        # A ceiling lower than the apparent header on the other side.
+        tile.up[:] = 1 << 3
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual(len(tile.walls), 2)
+        self.assertEqual(len(tile.doors), 0)
+        self.assertFalse(any(len(walls.crossings(s, lv.path[0, 0])) for s in tile.walls))
+
+    def test_post_at_end_of_walked_gap_is_not_a_second_wall(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0.)
+        tile = lv.tiles[0, 0] = walls.Tile()
+        tile.segs = np.array([[1., 2., 2., 2.]])
+        lv.path[0, 0] = [(2.5, 1.8, 2.5, 2.2)]
+        x = np.r_[np.arange(1., 2.01, .1), np.arange(3., 3.21, .04)]
+        cells = np.c_[x, x*0 + 2, np.full((len(x), 3), walls.NONE), x*0 + 1]
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual(len(tile.doors), 0)
+        np.testing.assert_array_equal(tile.walls, tile.segs)
+
+    def test_walked_lintel_is_not_split_by_a_single_return(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0.)
+        tile = lv.tiles[0, 0] = walls.Tile()
+        tile.segs = np.array([[1., 2., 6., 2.]])
+        lv.path[0, 0] = [(2.7, 1.8, 2.7, 2.2)]
+        cells = self.lintel()
+        cells[14, 2:5] = walls.NONE
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual(len(tile.doors), 1)
+        np.testing.assert_allclose(tile.doors[0, :4], [1.95, 2., 3.05, 2.])
+        # A real pier must not be removed by the same rule.
+        cells[13:16, 2:5] = walls.NONE
+        wm._dress(lv, 0, 0, cells)
+        self.assertFalse(any(s[0] < 2.4 and s[2] > 2.6 for s in tile.doors))
+
+    def test_recessed_jamb_but_not_a_post_supports_a_wide_door(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0.)
+        line = np.array([[1., 2., 6., 2.]])
+        cells = self.lintel()
+        cells[(cells[:, 0] > 3.) & (cells[:, 0] < 3.6), 2] = 5
+        for cut, expected in ((cells[:, 0] < 3.9, 0),
+                              ((cells[:, 0] < 3.7) | (cells[:, 0] > 4.), 1)):
+            _, doors, _ = wm._doorways(lv, line, cells[cut], (0., 0., 8., 8.))
+            self.assertEqual(len(doors), expected)
+
+    def test_drift_moves_existing_openings_with_the_displayed_floor(self):
+        rng = np.random.default_rng(188)
+        wm = WallMap()
+        t = scans(wm, lambda: doorway(rng), device=AT, n=30)
+        all_of(wm)
+        before = doorways(wm)[0].copy()
+        for i in range(350):
+            wm.add(t + i * .1, (3., 0., -.9), np.zeros((0, 3)))
+        updates = wm.take(most=50)
+        self.assertTrue(any(len(tile[4]) for tile in updates))
+        after = doorways(wm)[0]
+        np.testing.assert_allclose(after[:4], before[:4])
+        self.assertAlmostEqual(after[4] - wm.floors()[0]["z0"], 2.1, delta=.1)
+        self.assertEqual(wm.take(most=50), [])
+
     def test_a_doorway_keeps_the_wall_over_it(self):
         rng = np.random.default_rng(31)
         wm = WallMap()
@@ -621,6 +784,52 @@ class Passages(unittest.TestCase):
 
     def near(self, wm):
         return sorted((min(s[0], s[2]), max(s[0], s[2])) for s in all_of(wm) if abs(s[1] - 2.03) < 0.1)
+
+    def test_both_faces_of_one_walked_opening_give_one_frame(self):
+        doors = np.array([[32.55, 30.07, 34.85, 30.03, -.11], [33.15, 30.31, 35.28, 30.30, -.11]])
+        steps = [(33.4, 30.4, 33.4, 30.25), (33.4, 30.25, 33.4, 30.13), (33.4, 30.13, 33.4, 30.)]
+        for order in (doors, doors[::-1]):
+            np.testing.assert_array_equal(walls._single_passages(order, steps, -.11), doors[:1])
+        # Separate visits, a second passage unique to the narrower frame,
+        # or a different measured height must keep both.
+        for path in ([], steps[:1], steps[::2], steps + [(35., 30.4, 35., 30.1)]):
+            np.testing.assert_array_equal(walls._single_passages(doors, path, -.11), doors)
+        doors[1, 4] += .2
+        np.testing.assert_array_equal(walls._single_passages(doors, steps, -.11), doors)
+
+    def test_walked_break_between_two_fitted_walls_needs_no_lintel(self):
+        rng = np.random.default_rng(37)
+        wm = WallMap()
+        scene = lambda: doorway(rng, head=None)
+        t = scans(wm, scene, device=AT, n=30)
+        before = self.near(wm)
+        self.assertEqual(len(before), 2)
+        self.assertEqual(len(doorways(wm)), 0)
+        # Walk past it, then through it. The original gap contains no
+        # observations, so neither the wall nor its head can be crossed.
+        wm.walk(t, 1., 0.)
+        t = walked(wm, scene, (1., 0.), (3., 0.), t)
+        all_of(wm)
+        self.assertEqual(len(doorways(wm)), 0)
+        walked(wm, scene, (3., 0.), (3., 4.), t)
+        near = self.near(wm)
+        self.assertEqual(len(doorways(wm)), 1)
+        np.testing.assert_allclose(near, before, atol=.08)
+        np.testing.assert_allclose(sorted(doorways(wm)[0, :4:2]), [near[0][1], near[1][0]], atol=.06)
+
+    def test_walked_gap_cut_by_a_shaft_does_not_give_two_doors(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0.)
+        tile = lv.tiles[0, 0] = walls.Tile()
+        tile.segs = np.array([[1., 2., 3., 2.], [5., 2., 7., 2.]])
+        x = np.r_[np.arange(1., 3.01, .1), np.arange(5., 7., .1)]
+        cells = np.c_[x, x*0 + 2, np.full((len(x), 3), walls.NONE), x*0 + 1]
+        lv.path[0, 0] = [(3.4, 1.9, 3.4, 2.1)]
+        hole = lv.void[0, 0] = np.zeros((walls.PLATES, walls.PLATES), dtype=bool)
+        hole[8, :] = True  # x = 4 to 4.5
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual(len(tile.doors), 1)
+        np.testing.assert_allclose(tile.doors[0], [3., 2., 4., 2., .8], atol=.02)
 
     def test_a_wall_the_device_went_through_has_a_doorway_there(self):
         rng = np.random.default_rng(41)
@@ -907,7 +1116,8 @@ class Walled(unittest.TestCase):
         for i in range(40):
             wm.add(t + 0.1 * i, (0.0, 0.0, 0.0), np.concatenate([self.eave(rng), wall(rng, (-5.03, 0.0), (-5.03, 5.0), 1250)]))
         got = wm.take(most=50)
-        self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)
+        # The distant 5 m wall is visible, but does not enclose the eave.
+        self.assertAlmostEqual(length(all_of(wm)), 11.0, delta=0.15)
         self.assertEqual(len(floor_of(wm)), 0)
         self.assertEqual([len(g) for _, x, y, _, _, g, _ in got if (x, y) in ((-1, 0), (0, 0))], [0, 0])    # and that is said
 
@@ -1032,35 +1242,113 @@ class Between(unittest.TestCase):
 
 
 class Roofless(unittest.TestCase):
-    """A wall with no floor by it (no ceiling was seen there) is not given
-    out, unless the device has come by: what shows far off through a door or
-    a window is a wall by itself in the dark."""
+    """Long, tall runs stand on their own. Short or low rows still need
+    evidence of a room or a nearby path."""
 
     def far_wall(self, rng):
-        return wall(rng, (-3, 5.03), (3, 5.03), 1500)
+        return wall(rng, (-1.3, 5.03), (1.3, 5.03), 900)
 
-    def test_a_wall_far_off_with_no_ceiling_by_it_is_not_given_out(self):
+    def test_stationary_view_across_tile_edge_without_ceiling(self):
+        rng = np.random.default_rng(271)
+        wm = WallMap(floored=True)
+        scans(wm, lambda: wall(rng, (6., 6.03), (10., 6.03), 1200), device=(8., 0., 0.), n=12)
+        self.assertAlmostEqual(length(all_of(wm)), 4., delta=.15)
+        self.assertFalse(len(floor_of(wm)))
+        self.assertFalse(wm.on.path)
+        # Do not count detached short pieces on opposite sides of a gap.
+        wm = WallMap(floored=True)
+        scans(wm, lambda: np.vstack([wall(rng, (x, 6.03), (x+1.8, 6.03), 600)
+                                     for x in (5.8, 8.4)]), device=(8., 0., 0.), n=12)
+        self.assertEqual(len(all_of(wm)), 0)
+
+    def test_middle_tile_requires_real_wall_returns_but_not_visible_ends(self):
+        rng = np.random.default_rng(237)
+        wm = WallMap(floored=True)
+        left = lambda: ceiling(rng, -3., 2., -1.25, 5.)
+        right = lambda: ceiling(rng, 9.25, 2., 11., 5.)
+        whole = lambda: wall(rng, (-3., 5.03), (11., 5.03), 3000)
+        # One end has a ceiling; the entire run has repeated tall returns.
+        t = scans(wm, lambda: np.vstack([whole(), left()]), device=(4., 0., 0.), n=14)
+        self.assertAlmostEqual(length(all_of(wm)), 14., delta=.15)
+        for i in range(10):
+            wm.add(t + .1 * i, (4., 0., 0.), np.vstack([whole(), right()]))
+        self.assertAlmostEqual(length(all_of(wm)), 14., delta=.15)
+        self.assertNotIn((0, 0), wm.on.anchors)  # never propagate from a recovered tile
+        self.assertEqual(wm.take(most=50), [])
+        # A missing body-height band cannot be interpolated from its endpoints.
+        tile = wm.on.tiles[0, 0]
+        tile.bits.reshape(walls.TILE_CELLS, walls.TILE_CELLS)[35:45] = 0
+        wm.on.dress.add((0, 0))
+        self.assertAlmostEqual(length(all_of(wm)), 6., delta=.15)
+
+    def test_losing_a_visible_end_keeps_the_measured_middle_tile(self):
+        rng = np.random.default_rng(238)
+        wm = WallMap(floored=True)
+        scans(wm, lambda: np.vstack([wall(rng, (-3., 5.03), (11., 5.03), 3000),
+                                     ceiling(rng, -3., 2., -1.25, 5.), ceiling(rng, 9.25, 2., 11., 5.)]),
+              device=(4., 0., 0.), n=14)
+        self.assertAlmostEqual(length(all_of(wm)), 14., delta=.15)
+        wm.on.tiles[1, 0].segs = np.empty((0, 4))
+        wm.on.dress.add((1, 0))
+        self.assertAlmostEqual(length(all_of(wm)), 11., delta=.15)
+        self.assertEqual(wm.take(most=50), [])
+
+    def test_hall_wall_needs_a_clear_walk_along_it_not_just_a_distant_view(self):
+        rng = np.random.default_rng(189)
+        wm = WallMap(floored=True)
+
+        def scan():
+            return np.vstack([wall(rng, (.3, y), (6.3, y), 1300, z1=.7) for y in (5.03, 11.03)])
+
+        t = scans(wm, scan, device=AT, n=12)
+        self.assertEqual(len(all_of(wm)), 0)
+        wm.walk(t, 1., 0.)
+        t = walked(wm, scan, (1., 0.), (5., 0.), t)
+        segs = all_of(wm)
+        self.assertAlmostEqual(length(segs), 6., delta=.15)
+        self.assertLess(off_line(segs, (0, 5.03), (6, 5.03)), .05)
+        self.assertFalse(len(floor_of(wm)))  # no inferred ceiling or slab
+        # A nearer wall discovered later invalidates the old line of sight.
+        for i in range(12):
+            wm.add(t + .1 * (i + 1), (5., 0., 0.),
+                   np.vstack([scan(), wall(rng, (.3, 1.53), (6.3, 1.53), 1300)]))
+        segs = all_of(wm)
+        self.assertAlmostEqual(length(segs), 6., delta=.15)
+        self.assertLess(off_line(segs, (0, 1.53), (6, 1.53)), .05)
+
+    def test_hall_wall_cut_short_at_tile_border_needs_full_height(self):
+        for top, expected in ((.55, 0.), (1.6, 2.7)):
+            rng = np.random.default_rng(242)
+            wm = WallMap(floored=True)
+            scene = lambda: wall(rng, (5.3, 5.03), (11., 5.03), 1500, z1=top)
+            t = scans(wm, scene, device=(5.4, 0., 0.), n=12)
+            wm.walk(t, 5.4, 0.)
+            walked(wm, scene, (5.4, 0.), (7.9, 0.), t)
+            all_of(wm)
+            self.assertAlmostEqual(length(wm.on.tiles[0, 0].walls), expected, delta=.15)
+
+    def test_a_short_wall_far_off_still_needs_a_ceiling_or_a_visit(self):
         rng = np.random.default_rng(71)
         wm = WallMap(floored=True)
         t = scans(wm, lambda: self.far_wall(rng), device=(0.0, 0.0, 0.0), n=20)
         self.assertEqual(len(all_of(wm)), 0)
         self.assertEqual(wm.take(most=50), [])
         # It is found all the same, and given out once there is a ceiling before it: by itself, no line of it new.
-        self.assertAlmostEqual(length(np.vstack([t.segs for t in wm.levels[0].tiles.values()])), 6.0, delta=0.15)
+        self.assertAlmostEqual(length(np.vstack([t.segs for t in wm.levels[0].tiles.values()])), 2.6, delta=0.15)
         for i in range(6):
             wm.add(t + 0.1 * i, (0.0, 0.0, 0.0), np.concatenate([self.far_wall(rng), ceiling(rng, -3, 0, 3, 5)]))
         got = wm.take(most=50)
         self.assertEqual(sorted((x, y) for _, x, y, *_ in got), [(-1, 0), (0, 0)])
-        self.assertAlmostEqual(length(all_of(wm)), 6.0, delta=0.15)
+        self.assertAlmostEqual(length(all_of(wm)), 2.6, delta=0.15)
 
     def test_floor_by_a_part_of_it_gives_the_whole_piece(self):
         rng = np.random.default_rng(72)
         wm = WallMap(floored=True)
-        # The ceiling over 2 m of the 6: the wall is one, with the room it is the wall of seen in part.
+        # A ceiling over one end of the short wall.
         scans(wm, lambda: np.concatenate([self.far_wall(rng), ceiling(rng, 0.5, 0, 2.5, 5)]), device=(0.0, 0.0, 0.0), n=20)
         segs = all_of(wm)
         self.assertEqual(len(segs), 1)                         # in the tile it has floor in; the rest of it, next door, has none
-        self.assertAlmostEqual(length(segs), 3.0, delta=0.1)
+        self.assertAlmostEqual(length(segs), 1.3, delta=0.1)
         # Half a metre of ceiling at its end is none of its own.
         rng = np.random.default_rng(72)
         wm = WallMap(floored=True)
@@ -1078,20 +1366,21 @@ class Roofless(unittest.TestCase):
         self.assertEqual(len(all_of(wm)), 0)
         walked(wm, lambda: self.far_wall(rng), (0.0, 2.5), (0.0, 4.0), t)
         segs = all_of(wm)
-        self.assertAlmostEqual(length(segs), 6.0, delta=0.15)  # all of it, not the two metres it came by
+        self.assertAlmostEqual(length(segs), 2.6, delta=0.15)
         self.assertLess(off_line(segs, (-3, 5.03), (3, 5.03)), 0.03)
 
     def test_a_doorway_goes_with_its_wall(self):
         rng = np.random.default_rng(74)
         wm = WallMap(floored=True)
-        scene = lambda: doorway(rng, y=5.03, beyond=3.0)
+        scene = lambda: doorway(rng, y=5.03, x1=5.8, beyond=3.0)
         t = scans(wm, scene, device=AT, n=30)
-        self.assertEqual((len(all_of(wm)), len(doorways(wm))), (0, 0))
+        self.assertEqual((len(all_of(wm)), len(doorways(wm))), (1, 0))
+        self.assertAlmostEqual(all_of(wm)[0, 1], 8.03, delta=.05)
         t = walked(wm, scene, AT[:2], (1.5, 4.0), t)
         walked(wm, scene, (1.5, 4.0), (4.5, 4.0), t)
         segs = all_of(wm)
         self.assertEqual(len([s for s in segs if abs(s[1] - 5.03) < 0.1]), 2)
-        self.assertEqual(len([s for s in segs if abs(s[1] - 8.03) < 0.1]), 0)         # the wall beyond is as far off as it was
+        self.assertEqual(len([s for s in segs if abs(s[1] - 8.03) < 0.1]), 1)
         self.assertEqual(len(doorways(wm)), 1)
 
 
@@ -1124,6 +1413,118 @@ class Windows(unittest.TestCase):
 
     def near(self, wm):
         return sorted((min(s[0], s[2]), max(s[0], s[2])) for s in all_of(wm) if abs(s[1] - 2.03) < 0.1)
+
+    def test_facade_needs_one_sided_roof_and_high_or_repeated_heads(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0.)
+        tile = lv.tiles[0, 0] = walls.Tile()
+        tile.segs = np.array([[1., 2., 6., 2.]])
+        roof = lv.ground[0, 0] = walls.Ground()
+        roof.cells.reshape(walls.PLATES, walls.PLATES)[:, 4:] = True
+        cells = Doorways().lintel()
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual((len(tile.wins), len(tile.doors)), (0, 1))
+        other = cells.copy()
+        other[(other[:, 0] > 4) & (other[:, 0] < 5), 2] = 5
+        wm._dress(lv, 0, 0, other)
+        self.assertEqual((len(tile.wins), len(tile.doors)), (2, 0))
+        cells[cells[:, 2] != walls.NONE, 2] = 11
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual((len(tile.wins), len(tile.doors)), (1, 0))
+        self.assertAlmostEqual(tile.wins[0, 4] + walls.CARRIED, walls.ASSUMED_SILL)
+        lv.path[0, 0] = [(2.5, 1.8, 2.5, 2.2)]
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual((len(tile.wins), len(tile.doors)), (0, 1))
+        lv.path.clear()
+        roof.cells[:] = True
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual((len(tile.wins), len(tile.doors)), (0, 1))
+        roof.cells[:] = False
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual((len(tile.wins), len(tile.doors)), (0, 1))
+
+    def test_offset_header_and_sill_yield_one_window_on_the_sill(self):
+        wm = WallMap()
+        lv = walls.Level(0, 0.)
+        tile = lv.tiles[0, 0] = walls.Tile()
+        tile.segs = np.array([[1., 2.22, 5., 2.22]])
+        x = np.arange(1.05, 5., .1)
+        opening = (x > 2.) & (x < 4.)
+        cells = np.c_[x, x*0 + 2, x*0 + walls.NONE, np.where(opening, 3, walls.NONE),
+                      np.where(opening, 5, walls.NONE), ~opening]
+        jambs = cells[~opening].copy()
+        jambs[:, 1] = 2.22
+        cells = np.vstack([cells, jambs])
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual(len(tile.wins), 1)
+        np.testing.assert_allclose(tile.wins[0, :4], [1.95, 2., 4.05, 2.])
+        # A passage on the other axis must survive the window comparison.
+        lv.path[0, 0] = [(3., 2.1, 3., 2.4)]
+        wm._dress(lv, 0, 0, cells)
+        self.assertEqual(len(tile.doors), 1)
+        self.assertEqual(len(tile.wins), 1)
+
+    def test_sill_can_supply_its_own_axis_but_not_invent_the_frame(self):
+        # No fitted wall in this direction. Only accept a separate sill
+        # line with both jambs and a measured level head, never a counter.
+        for has_head, right, count in ((True, True, 1), (False, True, 0), (True, False, 0)):
+            wm = WallMap()
+            lv = walls.Level(0, 0.)
+            tile = lv.tiles[0, 0] = walls.Tile()
+            x = np.arange(1.05, 5. if right else 4., .1)
+            opening = (x > 2.) & (x < 4.)
+            cells = np.c_[x, 2. + 0*x, 0*x + walls.NONE, np.where(opening, 3, walls.NONE),
+                          np.where(opening & has_head, 5, walls.NONE), ~opening]
+            wm._dress(lv, 0, 0, cells)
+            self.assertEqual(len(tile.wins), count)
+            self.assertEqual(len(tile.walls) + len(tile.doors), 0)
+            if count:
+                self.assertAlmostEqual(tile.wins[0, 4], -.4)
+                self.assertAlmostEqual(tile.wins[0, 5], .85)
+                # The main fit later catches up. Do not emit the window twice.
+                tile.segs = np.array([[1., 2., 5., 2.]])
+                wm._dress(lv, 0, 0, cells)
+                self.assertEqual(len(tile.wins), 1)
+
+    def test_low_sill_is_not_a_door_when_rays_pass_high_above_it(self):
+        rng = np.random.default_rng(87)
+        wm = WallMap()
+        scans(wm, lambda: window(rng, sill=-.65), device=AT, n=60)
+        self.assertEqual(len(self.near(wm)), 2)
+        self.assertEqual(len(doorways(wm)), 0)
+        self.assertEqual(len(windows(wm)), 1)
+        self.assertAlmostEqual(windows(wm)[0, 4], -.65, delta=.1)
+
+    def test_a_tall_lintel_does_not_fill_a_confirmed_window(self):
+        rng = np.random.default_rng(87)
+        wm = WallMap()
+        scans(wm, lambda: window(rng, head=.5, top=2.2), device=AT, n=60)
+        near = self.near(wm)
+        self.assertEqual(len(near), 2)
+        self.assertEqual(len(doorways(wm)), 0)
+        self.assertEqual(len(windows(wm)), 1)
+        self.assertAlmostEqual(windows(wm)[0, 5], .5, delta=.1)
+
+    def test_wide_window_without_a_header_joins_both_jambs(self):
+        rng = np.random.default_rng(87)
+        wm = WallMap()
+        scans(wm, lambda: window(rng, span=(1.5, 5.), head=None), device=AT, n=60)
+        near = self.near(wm)
+        self.assertEqual(len(near), 2)
+        self.assertEqual(len(windows(wm)), 1)
+        np.testing.assert_allclose(sorted(windows(wm)[0, :4:2]), [near[0][1], near[1][0]], atol=.05)
+
+    def test_drifted_level_measures_new_sills_locally(self):
+        rng = np.random.default_rng(87)
+        wm = WallMap()
+        t = scans(wm, lambda: np.zeros((0, 3)), device=AT, n=3)
+        for i in range(350):
+            wm.add(t + i * .1, (3., 0., -.9), np.zeros((0, 3)))
+        scans(wm, lambda: window(rng) - [0., 0., .9], device=(3., 0., -.9), n=30, t0=t+35)
+        all_of(wm)
+        self.assertEqual(len(doorways(wm)), 0)
+        self.assertEqual(len(windows(wm)), 1)
+        self.assertAlmostEqual(windows(wm)[0, 4] - wm.floors()[0]["z0"], .9, delta=.1)
 
     def test_an_opening_over_a_sill_is_a_window(self):
         rng = np.random.default_rng(81)

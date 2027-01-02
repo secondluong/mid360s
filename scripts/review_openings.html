@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>门窗标注</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#fff; font:14px/1.55 "Microsoft YaHei",system-ui,sans-serif; color:#192d37; --line:#d9e1e4; --brand:#086c65 }
+header,nav,.row,.tools,.legend { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+header,nav { padding:12px 18px; border-bottom:1px solid var(--line) }
+header { justify-content:space-between }
+h1,h2,p { margin:0 }
+h1 { font-size:20px } h2 { font-size:16px }
+small,#source,.hint { color:#566b76; font-size:13px }
+button,input,textarea { font:inherit; border:1px solid #cdd8dd; border-radius:6px; background:white; color:inherit; padding:6px 11px }
+button { cursor:pointer; min-height:34px }
+button:hover { background:#edfaf7; border-color:var(--brand) }
+button:focus-visible,textarea:focus-visible { outline:2px solid var(--brand); outline-offset:2px }
+button.active,.primary { background:var(--brand); border-color:var(--brand); color:white }
+.primary:hover { background:#06514b }
+button.done:not(.active) { color:var(--brand); border-color:#96c9c0; background:#edf8f5 }
+label { display:flex; align-items:center; cursor:pointer; gap:4px }
+input { margin:0; accent-color:var(--brand) }
+textarea { width:100%; resize:vertical; display:block; margin-top:8px }
+#status { color:var(--brand); font-size:13px }
+#status.error,#error { color:#af3024 }
+#error { padding:24px }
+#app { display:flex; flex-direction:column; height:100dvh }
+[hidden] { display:none!important }
+main { display:grid; grid-template-columns:minmax(0,1fr) 306px; flex:1; min-height:0 }
+section { display:flex; flex-direction:column; min-width:0; min-height:0 }
+.tools,.legend { padding:10px 16px; gap:12px }
+.tools { border-bottom:1px solid var(--line) }
+.legend { border-top:1px solid var(--line); font-size:13px }
+.legend b { display:inline-block; width:18px; border-top:4px solid; vertical-align:middle; margin-right:4px }
+#area { flex:1; position:relative; overflow:hidden; background:#f6f8f9 }
+canvas { width:100%; height:100%; display:block; position:absolute; cursor:grab; touch-action:none }
+#guide { position:absolute; top:10px; left:12px; pointer-events:none; background:#fff; padding:6px 12px; border:1px solid var(--brand); color:var(--brand); border-radius:6px }
+aside { border-left:1px solid var(--line); overflow:auto }
+article { padding:16px; display:grid; gap:10px; border-bottom:1px solid var(--line) }
+#items { display:grid; grid-template-columns:repeat(auto-fill,minmax(53px,1fr)); gap:6px }
+#items button { padding:4px }
+#answers button { flex:auto }
+@media(max-width:850px){
+  #app { height:auto } main { display:block } #area { flex:none; height:clamp(285px,44dvh,580px) }
+  aside { border-left:none; border-top:1px solid var(--line) }
+  header,nav,.tools,.legend,article { padding:9px 12px; gap:6px }
+  button { padding:5px 9px } .tools label { font-size:13px }
+  nav button,.tools button { padding:4px 6px; font-size:13px }
+  nav button { flex:auto }
+  .legend small { font-size:12px }
+  .tools label { gap:2px }
+}
+</style>
+<div id="error">正在载入本地地图…</div>
+<div id="app" hidden>
+  <header>
+    <div class="row"><h1>门窗标注</h1><span id="title"></span><span id="source"></span></div>
+    <div class="row"><span id="progress"></span><span id="status" role="status">自动保存到本机</span>
+      <button hidden id="retry">重试保存</button></div>
+  </header>
+  <nav id="floors" aria-label="相对高度层"></nav>
+  <main>
+    <section>
+      <div class="tools">
+        <button id="in" aria-label="放大">＋</button><button id="out" aria-label="缩小">−</button><button id="fit">全图</button>
+        <button id="door">补画门</button><button id="window">补画窗</button>
+        <label><input type="checkbox" id="cloud" checked>点云</label>
+        <label><input type="checkbox" id="trail" checked>轨迹</label>
+        <label><input type="checkbox" id="ids" checked>编号</label>
+      </div>
+      <div id="area"><canvas aria-label="分层俯视地图"></canvas><div id="guide" hidden></div></div>
+      <div class="legend">
+        <span><b style="color:#263d4b"></b>墙</span><span><b style="color:#e46b13"></b>门</span>
+        <span><b style="color:#2672cf"></b>窗</span><span><b style="color:#098478;border-top-style:dashed"></b>轨迹</span>
+        <small>拖动平移 · 滚轮缩放 · 点击编号核对</small>
+      </div>
+    </section>
+    <aside>
+      <article>
+        <h2 id="selection"></h2>
+        <p id="detail" class="hint"></p>
+        <div class="row" id="answers"></div>
+        <textarea id="note" rows="2" placeholder="此处备注，如玻璃门、位置偏左" hidden></textarea>
+        <div class="row"><button id="next" class="primary">下一处未标</button><button id="undo" hidden></button></div>
+      </article>
+      <article>
+        <h2 id="count"></h2><div id="items"></div>
+        <p class="hint">点击编号放大定位。✓ 表示已标，未标不算正确。同一扇门窗可能分成多段。</p>
+      </article>
+      <article>
+        <h2>整场备注</h2>
+        <textarea id="notes" rows="2" placeholder="例如 A 是几楼、哪些区域不确定"></textarea>
+        <p class="hint">这是离线重建图，高度相对起点，不是实际楼层号。标完后回到对话说“第一场标好了”。</p>
+      </article>
+    </aside>
+  </main>
+</div>
+<script>
+"use strict"
+const $ = id => document.getElementById(id)
+const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d")
+const colors = {门:"#e46b13",窗:"#2672cf",墙:"#263d4b",空缺:"#78868f",不确定:"#8751a4"}
+const letter = i => String.fromCharCode(65+i)
+const midpoint = ([a,b,c,d]) => [(a+c)/2,(b+d)/2]
+const lengthOf = ([a,b,c,d]) => Math.hypot(a-c,b-d)
+function button(text, action, cls=""){
+  const b = document.createElement("button")
+  b.textContent=text; b.onclick=action; b.className=cls
+  return b
+}
+let data,state,base,level,f,items,selected,view,home,labels=[],tool="",start,mouse,drag
+let dirty=false,saving=false
+function changed(){
+  dirty=true
+  save()
+}
+async function save(){
+  if(saving)return
+  saving=true
+  $("retry").hidden=true; $("status").className=""; $("status").textContent="正在保存…"
+  try {
+    while(dirty){
+      dirty=false
+      const r=await fetch("/labels",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(state)})
+      if(!r.ok)throw Error(r.status===409?"其他页面已修改，请先保留本页改动再刷新":"保存失败，请检查本地服务")
+      state.revision=(await r.json()).revision
+    }
+    $("status").textContent="已保存到本机"
+  }catch(e){
+    dirty=true; $("status").textContent=e.message; $("status").className="error"; $("retry").hidden=false
+  }finally{saving=false}
+}
+window.onbeforeunload=e=>{if(dirty||saving){e.preventDefault();e.returnValue=true}}
+$("retry").onclick=save
+$("notes").oninput=e=>{state.notes=e.target.value;changed()}
+$("note").oninput=e=>{state.marks[selected.id].note=e.target.value;changed()}
+function bounds(){
+  const pts=f.track.flat().concat([...f.s,...f.d,...f.w].flatMap(s=>[s.slice(0,2),s.slice(2,4)]))
+  const xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1])
+  const left=Math.min(...xs),right=Math.max(...xs),top=Math.max(...ys),bottom=Math.min(...ys)
+  return {x:(left+right)/2,y:(top+bottom)/2,k:Math.min((canvas.clientWidth-52)/(right-left+1),(canvas.clientHeight-52)/(top-bottom+1))}
+}
+function screen([x,y]){
+  return [canvas.clientWidth/2+(x-view.x)*view.k,canvas.clientHeight/2-(y-view.y)*view.k]
+}
+function world(x,y){
+  return [view.x+(x-canvas.clientWidth/2)/view.k,view.y-(y-canvas.clientHeight/2)/view.k]
+}
+function zoom(factor,x=canvas.clientWidth/2,y=canvas.clientHeight/2){
+  const [a,b]=world(x,y),k=Math.max(home.k*.5,Math.min(260,view.k*factor))
+  view={x:a-(x-canvas.clientWidth/2)/k,y:b+(y-canvas.clientHeight/2)/k,k}
+  draw()
+}
+function stroke(a,b,color,width){
+  ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke()
+}
+function text(name,x,y,color){
+  ctx.strokeStyle="#f6f8f9";ctx.lineWidth=4;ctx.strokeText(name,x,y)
+  ctx.fillStyle=color;ctx.fillText(name,x,y)
+}
+function draw(){
+  if(!view)return
+  const w=canvas.clientWidth,h=canvas.clientHeight,k=view.k
+  ctx.clearRect(0,0,w,h)
+  const unit=10**Math.floor(Math.log10(100/k)), step=unit*k<22?unit*5:unit
+  const [ox,oy]=screen([0,0])
+  for(let x=ox%(k*step);x<w;x+=k*step)stroke([x,0],[x,h],"#e6ebee",1)
+  for(let y=oy%(k*step);y<h;y+=k*step)stroke([0,y],[w,y],"#e6ebee",1)
+  if($("cloud").checked&&f.image?.naturalWidth){
+    const bg=f.bg;ctx.globalAlpha=.26
+    ctx.drawImage(f.image,...screen([bg.x,-bg.y]),bg.w*k,bg.h*k)
+    ctx.globalAlpha=1
+  }
+  ctx.lineJoin="round";ctx.lineCap="round";ctx.font="600 13px Microsoft YaHei, sans-serif";ctx.textAlign="center"
+  for(const s of f.s)stroke(screen(s),screen(s.slice(2)),colors.墙,Math.max(2,k*.085))
+  if($("trail").checked){
+    ctx.setLineDash([5,4]);ctx.strokeStyle="#098478";ctx.lineWidth=2
+    for(const line of f.track){
+      ctx.beginPath();for(const p of line)ctx.lineTo(...screen(p));ctx.stroke()
+    }
+    ctx.setLineDash([])
+    const [x,y]=screen(f.track[0][0])
+    ctx.beginPath();ctx.arc(x,y,5,0,2*Math.PI);ctx.fillStyle="#098478";ctx.fill()
+    text("起点",x+20,y+4,"#06685e")
+  }
+  labels=[]
+  for(const item of items){
+    const a=screen(item.segment),b=screen(item.segment.slice(2))
+    const type=state.marks[item.id]?.actual||item.predicted
+    if(selected===item)stroke(a,b,"#0a867c55",Math.max(16,k*.22))
+    if(type==="空缺")ctx.setLineDash([2,5])
+    stroke(a,b,colors[type],Math.max(5,k*.11));ctx.setLineDash([])
+  }
+  const ordered=selected?[selected,...items.filter(it=>it!==selected)]:items
+  for(const item of ordered){
+    if(!$("ids").checked&&item!==selected)continue
+    const [a,b]=screen(midpoint(item.segment))
+    if(a<0||b<0||a>w||b>h)continue
+    for(const [dx,dy] of [[0,-22],[0,22],[32,-21],[-32,21],[-32,-21],[32,21],[0,46],[0,-46]]){
+      const x=Math.min(w-23,Math.max(23,a+dx)),y=Math.min(h-13,Math.max(13,b+dy))
+      if(labels.some(l=>Math.abs(l.x-x)<48&&Math.abs(l.y-y)<24))continue
+      labels.push({item,x,y})
+      stroke([a,b],[x,y],"#7f929a",1)
+      const checked=!!state.marks[item.id]
+      const name=item.id+(checked?" ✓":""),width=ctx.measureText(name).width+12
+      ctx.fillStyle=item===selected?"#086c65":"#ffffff"
+      ctx.beginPath();ctx.roundRect(x-width/2,y-11,width,22,5);ctx.fill()
+      ctx.strokeStyle=checked||item===selected?"#086c65":"#b8c7ce";ctx.lineWidth=1;ctx.stroke()
+      ctx.fillStyle=item===selected?"#ffffff":"#1d3642";ctx.fillText(name,x,y+4);break
+    }
+  }
+  if(start){
+    const p=screen(start)
+    stroke(p,mouse||p,colors[tool],4)
+    ctx.beginPath();ctx.arc(...p,5,0,2*Math.PI);ctx.fillStyle=colors[tool];ctx.fill()
+  }
+  const bar=unit*k<25?unit*2:unit
+  stroke([14,h-13],[14+bar*k,h-13],colors.墙,2)
+  text(`${+bar.toFixed(3)} m`,14+bar*k/2,h-20,colors.墙)
+}
+function refresh(){
+  const marks=Object.values(state.marks),extra=marks.filter(m=>m.predicted==="漏检")
+  items=base[level].concat(extra.filter(m=>m.floor===f.id))
+  const checked=base[level].filter(it=>state.marks[it.id]).length
+  $("progress").textContent=`已标 ${marks.length-extra.length} / ${base.flat().length} · 补画 ${extra.length}`
+  $("count").textContent=`${letter(level)} 层 · 已标 ${checked} / ${base[level].length} 段`
+  $("items").replaceChildren(...items.map(it=>button(it.id+(state.marks[it.id]?" ✓":""),()=>choose(it,true),
+    it===selected?"active":state.marks[it.id]?"done":"")))
+  const mark=selected&&state.marks[selected.id]
+  $("selection").textContent=selected?`${selected.id} · ${selected.predicted==="漏检"?"手动补画":"原判"+selected.predicted} · ${lengthOf(selected.segment).toFixed(2)} m`:"核对门窗"
+  $("detail").textContent=selected?"选择现场实际情况。空缺指没有墙，也没有门窗。":"点击图中编号，或选「下一处未标」。若有漏检，选补画后依次点击两端。"
+  $("answers").replaceChildren(...(selected?Object.keys(colors).map(type=>button(type,()=>{
+    state.marks[selected.id]={...selected,actual:type,note:mark?.note||""}
+    selected=state.marks[selected.id].predicted==="漏检"?state.marks[selected.id]:selected
+    changed();refresh()
+  },mark?.actual===type?"active":"")):[]))
+  $("note").hidden=$("undo").hidden=!mark
+  $("note").value=mark?.note||""
+  $("undo").textContent=selected?.predicted==="漏检"?"删除补画":"撤销标注"
+  $("next").hidden=checked===base[level].length
+  $("guide").hidden=!tool
+  $("guide").textContent=`补画${tool}：点击${start?"另一端（至少相距 15 cm）":"第一端"} · Esc 取消`
+  $("door").textContent=tool==="门"?"取消补画":"补画门"
+  $("window").textContent=tool==="窗"?"取消补画":"补画窗"
+  canvas.style.cursor=tool?"crosshair":"grab"
+  draw()
+}
+function choose(it,focus=false){
+  selected=it;tool="";start=null
+  if(focus){
+    const [x,y]=midpoint(it.segment)
+    view={x,y,k:Math.max(home.k,Math.min(canvas.clientWidth,canvas.clientHeight)/Math.max(8,lengthOf(it.segment)*2))}
+  }
+  refresh()
+}
+function showFloor(i){
+  level=i;f=data.floors[i];view=home=bounds()
+  $("floors").replaceChildren(...data.floors.map((floor,j)=>button(`${letter(j)} · ${j?(floor.z-data.floors[0].z).toFixed(1)+" m":"起点层"}`,()=>showFloor(j),j===i?"active":"")))
+  choose(null)
+}
+$("undo").onclick=()=>{
+  delete state.marks[selected.id];changed()
+  choose(selected.predicted==="漏检"?null:selected)
+}
+$("next").onclick=()=>{
+  const list=base[level],i=list.indexOf(selected)
+  const it=list.slice(i+1).concat(list.slice(0,i+1)).find(m=>!state.marks[m.id])
+  if(it)choose(it,true)
+}
+for(const [id,type] of [["door","门"],["window","窗"]]){
+  $(id).onclick=()=>{tool=tool===type?"":type;selected=start=null;refresh()}
+}
+document.onkeydown=e=>{if(e.key==="Escape"&&view)choose(null)}
+for(const id of ["cloud","trail","ids"])$(id).onchange=draw
+$("fit").onclick=()=>{view=home;draw()}
+$("in").onclick=()=>zoom(1.5)
+$("out").onclick=()=>zoom(1/1.5)
+canvas.onwheel=e=>{e.preventDefault();zoom(e.deltaY<0?1.2:1/1.2,e.offsetX,e.offsetY)}
+canvas.onpointerdown=e=>{
+  if(e.button!==0)return
+  canvas.setPointerCapture(e.pointerId)
+  drag={x:e.offsetX,y:e.offsetY,view}
+}
+canvas.onpointermove=e=>{
+  const x=e.offsetX,y=e.offsetY
+  mouse=[x,y]
+  if(drag&&(drag.moved||Math.hypot(x-drag.x,y-drag.y)>4)){
+    drag.moved=true
+    view={...drag.view,x:drag.view.x-(x-drag.x)/view.k,y:drag.view.y+(y-drag.y)/view.k}
+    draw()
+  }else if(start)draw()
+}
+canvas.onpointercancel=()=>{drag=null}
+canvas.onpointerup=e=>{
+  const d=drag;drag=null
+  if(!d||d.moved)return
+  const x=e.offsetX,y=e.offsetY
+  if(tool){
+    const p=world(x,y).map(n=>+n.toFixed(2))
+    if(!start){start=p;mouse=[x,y];refresh();return}
+    const segment=start.concat(p)
+    if(lengthOf(segment)<.15)return
+    let n=1
+    while(state.marks[letter(level)+"+"+n])n++
+    const id=letter(level)+"+"+n
+    const it={id,floor:f.id,segment,predicted:"漏检",actual:tool,note:""}
+    state.marks[id]=it;changed();choose(it);return
+  }
+  const hit=labels.find(l=>Math.abs(l.x-x)<=22&&Math.abs(l.y-y)<=12)
+  if(hit){choose(hit.item);return}
+  let closest=null,dist=13
+  for(const it of items){
+    const [a,b]=screen(it.segment),[c,d]=screen(it.segment.slice(2)),u=c-a,v=d-b
+    const t=Math.min(1,Math.max(0,((x-a)*u+(y-b)*v)/(u*u+v*v||1)))
+    const r=Math.hypot(x-a-t*u,y-b-t*v)
+    if(r<dist){dist=r;closest=it}
+  }
+  choose(closest)
+}
+function resize(){
+  const ratio=window.devicePixelRatio||1
+  canvas.width=canvas.clientWidth*ratio;canvas.height=canvas.clientHeight*ratio
+  ctx.setTransform(ratio,0,0,ratio,0,0)
+  if(f){
+    const reset=view===home
+    home=bounds()
+    if(reset)view=home
+    draw()
+  }
+}
+async function load(){
+  [data,state]=await Promise.all(["/map","/labels"].map(async url=>{
+    const r=await fetch(url)
+    if(!r.ok)throw Error(`读取 ${url} 失败`)
+    return r.json()
+  }))
+  base=data.floors.map((floor,i)=>{
+    if(floor.bg){
+      floor.image=new Image();floor.image.onload=draw
+      floor.image.src="data:image/png;base64,"+floor.bg.png
+    }
+    return [...floor.d,...floor.w].map((segment,j)=>({id:letter(i)+(j+1),floor:floor.id,segment,predicted:j<floor.d.length?"门":"窗"}))
+  })
+  $("title").textContent=state.title
+  $("source").textContent=`${data.bags[0].slice(5,15)} · ${data.bags.length} 个分包`
+  $("notes").value=state.notes
+  $("app").hidden=false;$("error").hidden=true
+  resize();showFloor(0)
+  new ResizeObserver(resize).observe($("area"))
+}
+load().catch(e=>{$("error").hidden=false;$("error").textContent="地图加载失败："+e.message+"。请检查本机服务后刷新。"})
+</script>
+</html>

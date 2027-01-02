@@ -83,16 +83,24 @@ import threading
 import time
 
 import numpy as np
-import rospy
-from geometry_msgs.msg import TwistStamped
-from nav_msgs.msg import Odometry
-from sensor_msgs.msg import Imu, PointCloud2, PointField
-from std_msgs.msg import Bool, Header, String
+
+# The read-only levelling replay uses the same sensor math without a ROS node.
+try:
+    import rospy
+except ModuleNotFoundError as exc:
+    if __name__ == "__main__" or exc.name != "rospy":
+        raise
+    rospy = None
+else:
+    from geometry_msgs.msg import TwistStamped
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import Imu, PointCloud2, PointField
+    from std_msgs.msg import Bool, Header, String
+    from node_kill import kill_node
 
 from cloud_fields import cloud_array as cloud_xyz, columns, records
 from elevator import G, RideDetector
 from fusion import HEIGHT_CONFLICT, HEIGHT_DRIFT, Fusion, ImuClock, OpenHeight, age_ms, decide
-from node_kill import kill_node
 from pace import STRIDE_M, GaitProfile, Pace, Shake, Stride
 from sight import BLIND_M, Paces, Sight, find_wide, range_counts
 from smoke_stairs import StairEvidence
@@ -125,6 +133,7 @@ LOOP_GUARD = os.environ.get("MAP_LOOP_GUARD", "watch").lower()
 SHAFT_RETURN = os.environ.get("MAP_SHAFT_RETURN", "true").lower() == "true"
 TRANSIENT_GUARD = os.environ.get("MAP_TRANSIENT_GUARD", "watch").lower()
 KEEP_LEVEL = ACT and os.environ.get("MAP_KEEP_LEVEL", "false") == "true"   # off: see _keep_level
+LEVEL_TURN_BIAS = KEEP_LEVEL and os.environ.get("MAP_LEVEL_TURN_BIAS", "true").lower() == "true"
 ALONG_WALLS = ACT and os.environ.get("MAP_ALONG_WALLS", "false") == "true"   # off: see _along_walls
 LEVEL_NEW = ACT and os.environ.get("MAP_LEVEL_NEW", "false") == "true"     # off: see _begun
 KEEP_MAP = ACT and os.environ.get("MAP_KEEP_ON_RESTART", "true") != "false"   # see _hold
@@ -976,6 +985,78 @@ def shift_frame(T, yaw, pivot, d, slope=(0.0, 0.0)):
     return (q, t)
 
 
+class TurnBias:
+    """Estimate a body-fixed accelerometer offset, not a grade of the path.
+
+    Across a short turn gravity in the raw LIO frame is nearly constant.
+    After subtracting the wearer's acceleration, the change in horizontal
+    readings should be (mean R_after - mean R_before) @ bias. No absolute
+    height, floor, heading or return to a known position is required.
+    """
+
+    def __init__(self):
+        self.turns = collections.deque(maxlen=16)
+        self.bias = None
+
+    def observe(self, rows, plumb, vertical):
+        # Ten complete one-second rows, disjoint from the last accepted
+        # turn. A pose gap discards Plumb's rows, not a sensor calibration.
+        expired = False
+        while self.turns and rows[-1][1] - self.turns[0][0] > 600.:
+            self.turns.popleft()
+            expired = True
+        if expired:
+            self.bias = self._fit()
+        if len(rows) < 10 or (self.turns and rows[-10][0] <= self.turns[-1][0]):
+            return
+        rows = rows[-10:]
+        if any(not .9 <= r[1]-r[0] <= 1.1 or r[5] < 175 for r in rows):
+            return
+        # Stair landings combine a sharp turn with changing vertical speed.
+        # Veto training there; never use a small rise as a zero-height target.
+        heights = [sum(p*u for p, u in zip(plumb.where(t)[1:], vertical))
+                   for t in [rows[0][0]] + [r[1] for r in rows]]
+        if max(heights) - min(heights) > math.hypot(*vertical):  # over one metre
+            return
+
+        # Average three staggered four-second measurements on each side
+        # so one footfall at the middle velocity cannot dominate a turn.
+        speed = plumb._centered_speed
+        rotation = np.zeros((2, 3))
+        change = np.zeros(2)
+        for start in (0, 1, 2, 4, 5, 6):
+            part = rows[start:start+4]
+            a, b = part[0][0], part[-1][1]
+            n = sum(r[5] for r in part)
+            weight = (-1. if start < 4 else 1.) / 3.
+            rotation += weight * sum(r[7][:2] for r in part) / n
+            acceleration = np.sum([r[2:4] for r in part], axis=0) / n
+            change += weight * (acceleration - np.subtract(speed(b), speed(a)) / (b-a))
+        if not (np.linalg.norm(rotation) >= 1.2 and np.linalg.norm(change) <= .32):
+            return
+        self.turns.append((rows[-1][1], rotation, change))
+        self.bias = self._fit()
+
+    def _fit(self):
+        if len(self.turns) < 6:
+            return None
+        # Yaw alone cannot identify the vertical component. Regularize
+        # toward zero and require prediction of *other* turns to improve.
+        a = np.vstack([r[1] for r in self.turns])
+        y = np.concatenate([r[2] for r in self.turns])
+        normal = a.T @ a + .5 * np.eye(3)
+        rhs = a.T @ y
+        error = 0.
+        for _, block, observed in self.turns:
+            other = np.linalg.solve(normal - block.T @ block, rhs - block.T @ observed)
+            residual = observed - block @ other
+            error += residual @ residual
+        if error >= .6 * (y @ y) or error > len(self.turns) * .07**2:
+            return None
+        bias = np.linalg.solve(normal, rhs)
+        return bias if np.linalg.norm(bias) <= .15 else None
+
+
 class Plumb:
     """Which way is up in Point-LIO's own frame, by the accelerometer.
 
@@ -1003,9 +1084,10 @@ class Plumb:
     POSE_AGE_S = 0.4
     PENDING_S = 0.25   # wait for a newer pose, never extend POSE_AGE_S
 
-    def __init__(self, t0):
+    def __init__(self, t0, *, turn_bias=LEVEL_TURN_BIAS):
         self.t0 = t0
-        self.rows = []     # a second each: [first t, last t, sum x, sum y, sum z, samples, speed at first t]
+        self.turn_bias = TurnBias() if turn_bias else None
+        self.rows = []     # per second: [first t, last t, sum xyz, samples, initial speed, sum rotation]
         self.track = collections.deque()   # (t, x, y, z) of the poses of the last MAX_S seconds
         self.v = None      # m/s along x and y, by them
         self.pending = collections.deque(maxlen=64)  # about 50 samples at 200 Hz
@@ -1016,6 +1098,8 @@ class Plumb:
     def add_pose(self, t, x, y, z=0.0):
         track = self.track
         if track and not 0 < t - track[-1][0] < self.POSE_AGE_S:
+            if self.turn_bias and t <= track[-1][0]:
+                self.turn_bias = TurnBias()
             track.clear()   # poses lost: no speed across that, and nothing averaged across it
             self.rows.clear()
             self.pending.clear()
@@ -1077,7 +1161,7 @@ class Plumb:
             return
         rows = self.rows
         if not rows or t - rows[-1][0] >= 1.0:
-            rows.append([t, t, 0.0, 0.0, 0.0, 0, self.v])
+            rows.append([t, t, 0.0, 0.0, 0.0, 0, self.v, np.zeros((3, 3)) if self.turn_bias else None])
             del rows[:-self.MAX_S]
         x, y, z = q_rotate(q, ax, ay, az)
         row = rows[-1]
@@ -1086,6 +1170,8 @@ class Plumb:
         row[3] += y
         row[4] += z
         row[5] += 1
+        if self.turn_bias:
+            row[7] += q_matrix(q)
 
     def _xy_at(self, t):
         """Interpolate within the continuous pose history; the caller checks coverage."""
@@ -1153,6 +1239,11 @@ class Plumb:
         x = sum(r[2] for r in rows) / n - (v1[0] - v0[0]) / seconds
         y = sum(r[3] for r in rows) / n - (v1[1] - v0[1]) / seconds
         z = sum(r[4] for r in rows) / n
+        if centered and self.turn_bias and seconds >= LEVEL_MIN_S and z > .5 * G:
+            self.turn_bias.observe(rows, self, (x, y, z))
+            if self.turn_bias.bias is not None:
+                dx, dy, dz = sum(r[7] for r in rows) @ self.turn_bias.bias / n
+                x, y, z = x - float(dx), y - float(dy), z - float(dz)
         result = (x / z, y / z, (first[0] + final[1]) / 2) if z > 0.5 * G else None
         if centered:
             self._centered_cache = key, result
@@ -4035,7 +4126,7 @@ class MapFrame:
         k = min(1.0, most / math.hypot(up[0], up[1]))
         self._tilt((up[0] * k, up[1] * k), move_point(self.T, *self.up.where(up[3])[1:]))
         said = math.degrees(math.atan(math.hypot(self.leaned[0] - self.leaned[2], self.leaned[1] - self.leaned[3])))
-        if said >= 1.0:
+        if said >= 1.0 and rospy is not None:
             self.leaned[2:] = self.leaned[:2]
             rospy.loginfo("[map-frame] kept level by the accelerometer: Point-LIO's map has leaned another %.1f° "
                           "(%.1f° since the start)", said,
