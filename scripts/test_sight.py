@@ -16,7 +16,24 @@ def test_points_nearer_than_point_lio_takes_do_not_count():
     assert far_points(xyz) == 2      # 0.52 m and 4.6 m; the beam that came back from nowhere is at 0
     assert far_points(xyz[:0]) == 0
     assert range_counts([[r, 0, 0] for r in (0, 0.5, 1.9, 2, np.inf, np.nan)]) == (3, 1)
+    assert range_counts(xyz, require_finite=True) == (2, 1)
+    assert range_counts(xyz[:0], require_finite=True) == (0, 0)
+    assert range_counts([[np.nan, 0, 0], [2, 0, 0]], require_finite=True) is None
     assert abs(BLIND_M - 0.5) < 1e-9   # as Point-LIO's own (config/mid360.yaml: blind)
+
+
+def test_range_counts_excludes_invalid_and_overflowing_ranges_at_both_thresholds():
+    bad = [np.nan, np.inf, -np.inf, np.finfo(np.float32).max]
+    below = np.nextafter(np.array([.5, 2.], np.float32), np.float32(0))
+    xyz = np.zeros((8, 3), np.float32)
+    xyz[::2, 0] = bad
+    xyz[1::2, 0] = [below[0], .5, below[1], 2.]
+    xyz.setflags(write=False)
+    with np.errstate(over="ignore", invalid="ignore"):
+        assert range_counts(xyz, require_finite=True) is None
+        assert range_counts(xyz[::-1]) == (3, 1)
+        assert range_counts(xyz[::2]) == (0, 0)
+        assert range_counts(xyz[1::2], require_finite=True) == (3, 1)
 
 
 def scans(sight, t, counts):
@@ -126,6 +143,20 @@ def test_steps_are_counted_and_standing_is_none():
     n = p.n
     walk(p, 10.0, 1.8, 0.03, t)               # a tremor is no walk
     assert p.n == n
+
+
+def test_step_filter_caps_fast_gain_and_keeps_the_trough_until_the_next_step():
+    p = Paces()
+    p.add(0., 10.)
+    p.add(.125, 8.)  # Longer than the fast filter time, shorter than a gap.
+    assert (p.fast, p.slow, p.lo, p.hi) == (8., 9.75, -1.75, 0.)
+    assert p.armed and p.n == 0
+    p.add(.125, 12.)  # A duplicate timestamp has zero gain.
+    assert (p.fast, p.slow, p.lo, p.hi) == (8., 9.75, -1.75, 0.)
+    p.add(.25, 12.)
+    assert (p.fast, p.slow) == (12., 10.03125)
+    assert p.n == 1 and not p.armed and p.hi == p.lo == 1.96875
+    assert p.m == .97 * ((1.96875 + 1.75) / p.G) ** .6
 
 
 def test_samples_lost_count_no_step():

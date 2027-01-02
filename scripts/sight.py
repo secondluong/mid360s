@@ -41,18 +41,29 @@ BLIND_M = 0.5          # Point-LIO's own blind (config/mid360.yaml): nearer than
 DISTANT_M = 2.0
 
 
-def range_counts(xyz):
+def range_counts(xyz, *, require_finite=False, count_distant=True):
     """Usable and distant returns. A near curtain can leave many 'usable'
-    points while obscuring almost all of the surrounding structure."""
+    points while obscuring almost all of the surrounding structure.
+    With require_finite, flag any nonfinite squared range for filtering.
+    The second count is None when count_distant is disabled."""
     xyz = np.asarray(xyz, np.float32)
     r2 = np.einsum("ij,ij->i", xyz, xyz)
-    finite = np.isfinite(r2)
-    return (int(np.count_nonzero(finite & (r2 >= BLIND_M**2))),
-            int(np.count_nonzero(finite & (r2 >= DISTANT_M**2))))
+    mask = np.isfinite(r2)
+    if not mask.all():
+        if require_finite:
+            return None
+        r2 = r2[mask]
+        mask = mask[:len(r2)]
+    # The validity mask is no longer needed. Reuse it for each threshold.
+    usable = np.count_nonzero(np.greater_equal(r2, BLIND_M**2, out=mask))
+    if not count_distant:
+        return int(usable), None
+    distant = np.count_nonzero(np.greater_equal(r2, DISTANT_M**2, out=mask))
+    return int(usable), int(distant)
 
 
 def far_points(xyz):
-    return range_counts(xyz)[0]
+    return range_counts(xyz, count_distant=False)[0]
 
 
 class Sight:
@@ -202,10 +213,15 @@ class Paces:
             self.fast = self.slow = a     # the first, or samples lost
             self.armed, self.hi, self.lo = False, 0.0, 0.0
             return
-        self.fast += min(dt / self.FAST_S, 1.0) * (a - self.fast)
-        self.slow += min(dt / self.SLOW_S, 1.0) * (a - self.slow)
+        fast = dt / self.FAST_S
+        slow = dt / self.SLOW_S
+        self.fast += (1.0 if fast > 1.0 else fast) * (a - self.fast)
+        self.slow += (1.0 if slow > 1.0 else slow) * (a - self.slow)
         s = self.fast - self.slow
-        self.hi, self.lo = max(self.hi, s), min(self.lo, s)
+        if s > self.hi:
+            self.hi = s
+        if s < self.lo:
+            self.lo = s
         if s < -self.SWING:
             self.armed = True
         if self.armed and s > self.SWING and t - self.last > self.APART_S:

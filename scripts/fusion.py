@@ -31,25 +31,59 @@ class OpenHeight:
 
     def __init__(self):
         self.risk = False
+        # A turn near the middle of a leg can shorten it enough to clear
+        # the history. Try staggered starts, never pool overlapping legs.
+        self.windows = [_OpenLegs() for _ in range(4)]
         self.break_walk()
 
+    @property
+    def samples(self):
+        return self.windows[0].samples
+
     def break_walk(self):
-        self.samples = deque(maxlen=128)
-        self.legs = deque(maxlen=12)
+        self.start = None
+        for window in self.windows:
+            window.clear()
 
     def observe(self, t, x, y, z, reach):
         if self.risk:
             return
-        if not all(map(math.isfinite, (t, x, y, z, reach))):
+        sample = (t, x, y, z, reach)
+        if not all(map(math.isfinite, sample)):
             self.break_walk()
             return
+        if self.samples and not 0 <= t - self.samples[-1][0] <= .6:
+            self.break_walk()
+        if self.start is None:
+            self.start = t
+        for i, window in enumerate(self.windows):
+            if t - self.start < i * 2.5:
+                break
+            if window.add(sample):
+                self.risk = True
+                break
+
+
+class _OpenLegs:
+    """One independent sequence of ten-second open-walk observations."""
+
+    def __init__(self):
+        self.samples = deque(maxlen=128)
+        self.legs = deque(maxlen=12)
+
+    def clear(self):
+        self.samples.clear()
+        self.legs.clear()
+
+    def add(self, sample):
+        t = sample[0]
         if self.samples:
             dt = t - self.samples[-1][0]
             if dt < 0 or dt > .6:
-                self.break_walk()
+                self.clear()
             elif dt < .09:
                 return
-        self.samples.append((t, x, y, z, reach))
+        self.samples.append(sample)
         if t - self.samples[0][0] < 10:
             return
         rows = list(self.samples)
@@ -68,8 +102,8 @@ class OpenHeight:
                 or abs(change) < .8 * sum(abs(r[3]) for r in self.legs)):
             return
         falling_or_rising = [r for r in self.legs if r[3] * math.copysign(1., change) > .04]
-        self.risk = (len(falling_or_rising) >= 5 and
-                     any(a[0]*b[0]+a[1]*b[1] < .5 for a in falling_or_rising for b in falling_or_rising))
+        return (len(falling_or_rising) >= 5 and
+                any(a[0]*b[0]+a[1]*b[1] < .5 for a in falling_or_rising for b in falling_or_rising))
 
 
 class ImuClock:

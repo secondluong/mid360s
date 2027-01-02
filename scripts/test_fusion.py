@@ -128,6 +128,33 @@ class OpenHeightTest(unittest.TestCase):
         for grade in (0., -.14, .35):
             self.assertFalse(self.walk(grade).risk)
 
+    def test_corner_in_middle_of_a_leg_is_not_a_stop(self):
+        # At .95 m/s a right angle splits a 9.12 m leg into a chord
+        # shorter than 7 m. The same walk starting a few seconds later
+        # should not lose its warning just because the corner moved.
+        for turn in (50., 52.8, 55., 57.5):
+            h = OpenHeight()
+            for i in range(1151):
+                t = i/10
+                h.observe(t, .95*min(t, turn), .95*max(0., t-turn), -.012*t, 16.)
+                if .95*t < 90:
+                    self.assertFalse(h.risk)
+            self.assertTrue(h.risk, turn)
+
+    def test_staggered_windows_never_combine_across_a_break(self):
+        for event in ('explicit', 'invalid', 'clock'):
+            h = OpenHeight()
+            for i in range(1201):
+                t = i/10
+                if i == 600:
+                    if event == 'explicit':
+                        h.break_walk()
+                    elif event == 'invalid':
+                        h.observe(t, 0., 0., float('nan'), 16.)
+                stamp = t-60 if event == 'clock' and i >= 600 else t
+                h.observe(stamp, min(t, 60.), max(0., t-60), -.012*t, 16.)
+            self.assertFalse(h.risk, event)
+
     def test_warning_does_not_change_xy_or_mask_sensor_loss_or_lift(self):
         e = OK._replace(conflict=HEIGHT_DRIFT)
         self.assertEqual(decide(e), Decision("limited", "height_drift", "lio", "unknown", "relative"))

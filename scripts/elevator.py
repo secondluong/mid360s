@@ -244,6 +244,7 @@ class RideDetector:
             if abs(u) <= self.A_GATE:
                 if quiet and not sh:   # not sh: as in a ride, the level it began with
                     self._base += (mean - self._base) * dt / self.BASE_TAU_S
+                return events
             else:
                 self.state = PUSH
                 self._sign = 1.0 if u > 0 else -1.0
@@ -361,15 +362,18 @@ class RideDetector:
         self._win.append((t, d))
         self._sum += d
         self._sumsq += d * d
-        while self._win[0][0] < t - self.BOX_S:
+        cutoff = t - self.BOX_S
+        while self._win[0][0] < cutoff:
             _, old = self._win.popleft()
             self._sum -= old
             self._sumsq -= old * old
         n = len(self._win)
         mean = self._sum / n
-        var = max(0.0, self._sumsq / n - mean * mean)
+        var = self._sumsq / n - mean * mean
+        if not var > 0.0:  # Like max(0.0, var), including roundoff below zero and NaN.
+            var = 0.0
         if self._fill:
-            while self._fill and self._fill[0][0] < t - self.BOX_S:
+            while self._fill and self._fill[0][0] < cutoff:
                 self._fill.popleft()
             mean = (self._sum + sum(x for _, x in self._fill)) / (n + len(self._fill))
         return mean, var
@@ -594,9 +598,20 @@ class RideDetector:
         p = self._poses[-1] if self._poses else None
         if p and p[0] > self._t_ride and math.dist(p[1:3], self._xy) > self.car_max_m:
             return "walked away"   # further than a car is wide
-        late = [r for ts, r in self._scans if ts > self._t_ride][-self.OPEN_SCANS:]
-        if len(late) == self.OPEN_SCANS and min(late) > 1.5 * self.car_max_m:
-            return "lidar reaches %.1f m" % min(late)
+        # Checked at IMU rate. Only the last OPEN_SCANS post-start readings
+        # matter, and one short reach in that suffix rules out an open space.
+        limit = 1.5 * self.car_max_m
+        late = []
+        for ts, reach in reversed(self._scans):
+            if ts > self._t_ride:
+                if reach <= limit:
+                    return None
+                late.append(reach)
+                if len(late) == self.OPEN_SCANS:
+                    nearest = min(reversed(late))  # original arrival order
+                    if nearest > limit:
+                        return "lidar reaches %.1f m" % nearest
+                    break
         return None
 
     def _stopped(self, t, slowed=None):

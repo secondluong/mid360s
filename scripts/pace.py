@@ -42,7 +42,6 @@ class Shake:
     def __init__(self):
         self.a = collections.deque()
         self.sum = self.sq = 0.0
-        self.now = 0.0
 
     def add(self, a):
         self.a.append(a)
@@ -52,8 +51,15 @@ class Shake:
             old = self.a.popleft()
             self.sum -= old
             self.sq -= old * old
+
+    @property
+    def now(self):
+        """Keep every IMU sample, but compute deviation only when read."""
         n = len(self.a)
-        self.now = math.sqrt(max(0.0, self.sq / n - (self.sum / n) ** 2))
+        if not n:
+            return 0.0
+        variance = self.sq / n - (self.sum / n) ** 2
+        return math.sqrt(variance) if variance > 0.0 else 0.0
 
 
 class Pace:
@@ -89,6 +95,7 @@ class Pace:
         self.stride = stride
         self.at = collections.deque(maxlen=self.KEPT_STEPS)
         self.t0 = None
+        self._median_period = None
         self.run_at = None
 
     def step(self, t, shake=0.0):
@@ -96,6 +103,7 @@ class Pace:
             self.at.clear()
             self.run_at = None
         self.at.append(t)
+        self._median_period = None
         # A veto on blending only: missed steps can bring the median period back
         # into walking range. Impact alone is not a run.
         if len(self.at) >= 4 and t-self.at[-4] < 1.26 and shake > 2.4:
@@ -127,11 +135,15 @@ class Pace:
 
     def period(self, t):
         """Recent seconds per step, independent of any assumed stride."""
-        at = list(self.at)
-        if len(at) >= self.WALK_STEPS:
-            each = _median([b - a for a, b in zip(at, at[2:])]) / 2.0
-            if self.STEP_S[0] <= each <= self.STEP_S[1] and 0 <= t - at[-1] <= self.LATE * each:
-                return each
+        if len(self.at) < self.WALK_STEPS:
+            return None
+        # Between steps only the median is fixed; recency changes at each query.
+        if self._median_period is None:
+            at = list(self.at)
+            self._median_period = _median([b - a for a, b in zip(at, at[2:])]) / 2.0
+        each = self._median_period
+        if self.STEP_S[0] <= each <= self.STEP_S[1] and 0 <= t - self.at[-1] <= self.LATE * each:
+            return each
         return None
 
     def say(self, t, shake):
@@ -140,6 +152,7 @@ class Pace:
         since = t - (self.at[-1] if self.at else self.t0)
         if since < 0.0:          # the clock went back: a new recording
             self.at.clear()
+            self._median_period = None
             self.t0, since = t, 0.0
         if since > self.STILL_S:
             return 0.0, self.STILL_SIGMA[0 if shake < self.STILL_SHAKE else 1], self.MOST

@@ -48,6 +48,35 @@ def test_rotation_vector_and_quaternion_agree():
     assert close(turn_of(q_turn((0.0, 0.0, 2 * math.pi - 0.2))), (0.0, 0.0, -0.2))
 
 
+def test_move_point_rotates_all_axes_before_translating():
+    q = quat(.37, -.81, 1.42)
+    xyz = (1.2, -3.4, 5.6)
+    rotated = q_mul(q_mul(q, (*xyz, 0.)), q_inv(q))[:3]
+    for offset in ((0., 0., 0.), (7., -2., .53)):
+        expected = tuple(r + d for r, d in zip(rotated, offset))
+        assert close(move_point((q, offset), *xyz), expected, 1e-12)
+
+
+def test_move_point_matches_matrix_arithmetic_with_mixed_precision():
+    for rotation_type in (float, np.float32, np.float64):
+        q = tuple(map(rotation_type, quat(.37, -.81, 1.42)))
+        for point_type in (float, np.float32, np.float64):
+            x, y, z = map(point_type, (1.2, -3.4, 5.6))
+            offset = tuple(map(point_type, (7., -2., .53)))
+            expected = tuple(a*x + b*y + c*z + d for (a, b, c), d in zip(map_frame.q_matrix(q), offset))
+            actual = move_point((q, offset), x, y, z)
+            assert actual == expected
+            assert tuple(map(type, actual)) == tuple(map(type, expected))
+
+
+def test_vertical_acceleration_matches_the_full_rotation_used_during_a_restart():
+    for q in (quat(0., 0., 0.), quat(.4, -.7, 1.3), quat(-1.6, .1, -2.4), (0., 1., 0., 0.)):
+        for a in ((0., 0., 0.), (0., 0., 9.81), (2., -3., 8.4), (-1., 4., -6.)):
+            expected = tuple(x*a[0] + y*a[1] + z*a[2] for x, y, z in map_frame.q_matrix(q))
+            assert map_frame.q_rotate(q, *a) == expected
+            assert map_frame.q_vertical(q, *a) == expected[2]
+
+
 def test_tied_frame_puts_the_new_pose_on_the_held_one():
     held, held_q = (12.0, -3.0, 9.4), quat(0.02, 0.03, 2.1)
     new, new_q = (0.03, -0.01, 0.02), quat(0.02, 0.03, 0.0)
@@ -76,6 +105,67 @@ def turn_at(rate, bias, seconds, gyro, t0=0.0, lio=None):
         if i % 20 == 19:
             gyro.learn(t - 0.05, q_mul(quat(0.1, 0.2, 0.3), q))   # Point-LIO's own frame, stamped late
     return q
+
+
+def test_scan_orientation_interpolates_both_ends_in_the_body_frame():
+    gyro = Gyro()
+    pose = quat(.2, -.3, .7)
+    for i in range(101):
+        gyro.add(i/200, 0., 0., 1.)
+    for start, end in ((.102, .153), (.3, .5), (.302, .5), (.102, .103)):
+        expected = q_mul(pose, q_turn((0., 0., end-start)))
+        assert close(gyro.scan_orientation(start, pose, end), expected, 1e-8)
+    # The lookup used by lift and texture tracking still rounds down.
+    assert close(gyro.at(.102), q_turn((0., 0., .1)))
+
+
+def test_scan_orientation_does_not_extrapolate_or_cross_imu_holes():
+    gyro = Gyro()
+    pose = quat(.2, -.3, .7)
+    assert gyro.scan_orientation(0., pose, .05) is pose
+    for i in range(101):
+        gyro.add(i/200, 0., 0., 1.)
+    for start, end in ((.1, .099), (.2, .51), (-.001, .1), (0., .4)):
+        assert gyro.scan_orientation(start, pose, end) is pose
+    gyro.add(.54, 0., 0., 1.)
+    gyro.add(.545, 0., 0., 1.)
+    for start, end in ((.45, .545), (.52, .545), (.45, .52)):
+        assert gyro.scan_orientation(start, pose, end) is pose
+    assert close(gyro.scan_orientation(.54, pose, .545), q_mul(pose, q_turn((0., 0., .005))))
+    gyro.add(.8, 0., 0., 1.)
+    assert gyro.scan_orientation(.53, pose, .8) is pose
+    gyro.add(.805, float('nan'), 0., 1.)
+    assert gyro.scan_orientation(.8, pose, .803) is pose
+    assert gyro.scan_orientation(.8, pose, .805) is pose
+
+
+def test_gyro_at_returns_the_last_covered_sample_across_the_search_boundary():
+    gyro = Gyro()
+    assert gyro.at(0.) is gyro.q
+    for i in range(16):
+        gyro.hist.append((i // 2, quat(0., 0., .01 * i)))
+    for t, index in ((-1., 0), (0., 1), (3., 7), (3.99, 7), (4., 9), (4.01, 9), (8., 15)):
+        assert gyro.at(t) is gyro.hist[index][1]
+    gyro.hist.clear()
+    for i in range(401):
+        gyro.add(i / 200, 0., 0., .1)
+    assert gyro.at(.99) is gyro.hist[0][1]
+    assert gyro.at(1.502) is gyro.hist[100][1]
+
+
+def test_gyro_small_turns_and_history_at_the_one_second_boundary():
+    for angle in (0., 1e-12, 1e-9, 1.1e-9, .3):
+        gyro = Gyro()
+        gyro.add(0., 0., 0., 0.)
+        gyro.add(.125, 0., -8 * angle, 0.)
+        assert close(gyro.q, (0., -math.sin(angle / 2), 0., math.cos(angle / 2)), 1e-15)
+    held = gyro.q
+    gyro.add(1., 0., 0., 2.)  # Do not integrate across a gap.
+    assert gyro.q == held and gyro.lost_t == 1. and gyro.hist[0][0] == 0.
+    gyro.add(1.125, 0., 0., 0.)
+    assert gyro.hist[0] == (.125, held)
+    gyro.add(1.126, 0., 0., 0.)
+    assert gyro.hist[0] == (1., held)
 
 
 def test_gyro_learns_its_bias_from_point_lio():
@@ -245,6 +335,42 @@ def test_tilt_levels_a_known_plane_about_the_translated_pivot():
             end = move_point(move, *(pivot + 100*along))
             expected = pivot + shift + 100*np.array([math.cos(heading), math.sin(heading), 0.])
             assert close(end, expected, 1e-9), (deg, heading, end)
+
+
+def test_tilt_keeps_the_pivot_fixed_on_an_already_transformed_map():
+    m = bare_node(0.)
+    m.T = (quat(.13, -.23, 1.4), (23., -17., 8.))
+    m.leaned = [0., 0., 0., 0.]
+    raw = (300., -450., 17.)
+    pivot = move_point(m.T, *raw)
+    slopes = ((0., 0.), (1e-12, 0.), (.012, -.031), (-.1, .08))
+    for slope in slopes:
+        move = shift_frame(IDENTITY, 0., pivot, (0., 0., 0.), slope)
+        expected = (q_mul(move[0], m.T[0]), move_point(move, *m.T[1]))
+        m._tilt(slope, pivot)
+        assert m.T == expected
+        assert close(move_point(m.T, *raw), pivot, 1e-10)
+    assert m.leaned[:2] == [sum(axis) for axis in zip(*slopes)]
+
+
+def test_continuous_level_projection_requires_same_slope_and_rotation():
+    from unittest.mock import Mock
+    m = bare_node(0.)
+    m.up = Mock()
+    m.up.slope.return_value = (0., 0., 12.)
+    first = m._up_in_map(centered=True)
+    assert first == (0., 0., 0., 12.)
+    m.T = (m.T[0], (10., -5., 2.))
+    assert m._up_in_map(centered=True) is first
+    m.T = (quat(0., math.radians(5.), 0.), m.T[1])
+    rotated = m._up_in_map(centered=True)
+    assert abs(rotated[2] - 5.) < 1e-9
+    m.up.slope.return_value = (0., 0., 13.)
+    assert m._up_in_map(centered=True) == (*rotated[:3], 13.)
+    m.up.slope.return_value = (0.1, 0., 13.)
+    assert m._up_in_map(centered=True)[0] != rotated[0]
+    m.up.slope.return_value = None
+    assert m._up_in_map(centered=True) is None
 
 
 def test_invalid_or_inverted_gravity_cannot_tilt_the_map():
@@ -659,6 +785,7 @@ def bare_node(z):
     m.open_height = map_frame.OpenHeight()
     m.z_out, m.late_step, m.leaving = None, 0.0, None
     m.up, m.leaned, m.refit, m.level_t = None, [0.0, 0.0, 0.0, 0.0], None, 0.0
+    m._up_projection = None
     m.q_hist, m.car, m.inst, m.det = collections.deque(), CarWalls(), 0, RideDetector()
     m.walls, m.runs, m.run_at, m.raw_mono = [], [], None, 0.0
     m.smoke, m.smoke_run = None, 0
@@ -1054,6 +1181,50 @@ def test_repeated_floor_at_mid_height_defers_lift_and_stair_loops():
     assert m.T != IDENTITY and "floors" not in m.refit
 
 
+def test_stationary_lift_stop_eases_only_the_published_height():
+    # The recorded car was still at the stop, but removing the residual
+    # vertical velocity changed the reported height by 1.864 m in one pose.
+    with a_node() as (m, dev):
+        dev.go(2.0)
+        m.leaving = {"car": True, "poses": 0, "mono": None, "off": [], "clouds": []}
+        m.ride_z0 = m.last["z"]
+        target = m.ride_z0 - 23.535
+        m.z_out = target - 1.864
+        heights = [m.z_out]
+        events = iter([[("stop", -23.535)]])
+        m.det.add_imu = lambda *args: next(events, [])
+        for _ in range(6):
+            m.reach, m.reach_t = 1.8, dev.t
+            dev.go(0.1)
+            heights.append(dev.shown()[3])
+            assert abs(m.last["z"] - target) < 1e-9 and m.stop[2] == target
+            assert m.z_hist[-1][1] == m.last["z"] and not m.late_step
+        assert np.allclose(np.diff(heights), [0.4, 0.4, 0.4, 0.4, 0.264, 0.0])
+        assert heights[-1] == m.last["z"] and "settle" not in m.leaving
+
+
+def test_lift_stop_does_not_delay_an_exit_or_bridge_a_gap():
+    with a_node() as (m, dev):
+        dev.go(2.0)
+        t = m.imu_t
+        m.reach_t, m.reach = t, 1.8
+        m.leaving = {"car": True, "settle": (t, 1.0)}
+        assert abs(m._landing_output(t, 0.0) - 0.6) < 1e-9
+        m.raw_speed = 0.83  # recorded wearer already walking at the stop
+        assert m._landing_output(t, 0.0) == 0.0 and "settle" not in m.leaving
+        m.raw_speed = 0.0
+        for stop, reach_t, reach, target in (
+                (t, t, m.out_m + 0.1, 1.0), (t, None, 1.8, 1.0),
+                (t, t - 0.5, 1.8, 1.0), (t - 0.5, t, 1.8, 1.0),
+                (t, t, 1.8, 0.3), (t, t, 1.8, 3.2)):
+            m.leaving["settle"] = (stop, 0.0)
+            m.reach_t, m.reach = reach_t, reach
+            assert m._landing_output(t, target) == target and "settle" not in m.leaving
+        m.leaving["settle"] = (t, 1.0)
+        m._imu_break(t + 0.4, "gap")
+        assert "settle" not in m.leaving
+
+
 def test_a_ride_seen_only_when_over_still_draws_its_way_down():
     m = bare_node(1.1)
     assert m._height(1.1) == 1.1
@@ -1131,6 +1302,208 @@ def test_the_accelerometer_says_how_the_map_is_tilted():
     assert plumb.slope() is None and not plumb.rows
 
 
+def test_continuous_level_does_not_read_turning_as_tilt():
+    # A level circle at 1 m/s. Poses arrive 100 ms behind the IMU.
+    plumb = Plumb(0.)
+    w = math.pi / 6
+    for i in range(4001):
+        t = i / 200
+        if i >= 20 and i % 20 == 0:
+            s = (i - 20) / 200
+            plumb.add_pose(s, math.sin(w*s)/w, -math.cos(w*s)/w)
+        plumb.add(t, IDENTITY[0], -w*math.sin(w*t), w*math.cos(w*t), 9.81)
+    once = plumb.slope()
+    assert math.hypot(*plumb.slope(LEVEL_WINDOW_S)[:2]) > 0.0005
+    x, y, mid = plumb.slope(LEVEL_WINDOW_S, centered=True)
+    assert math.hypot(x, y) < 0.00005
+    # Neither the partial last row nor the preceding second is bracketed.
+    assert abs(mid - (2. + 18.995) / 2) < 1e-8
+    assert plumb.slope() == once
+    plumb.add_pose(21., 1., 2.)
+    assert plumb.slope(LEVEL_WINDOW_S, centered=True) is None
+
+
+def test_continuous_level_where_keeps_exact_or_preceding_pose_after_history_rolls():
+    up = Plumb(0.)
+    for i in range(251):
+        up.add_pose(i / 10 + .002 * (i % 5), i, -i)
+        if i not in (0, 7, 8, 9, 250):
+            continue
+        track = list(up.track)
+        assert up.where(-1.) is track[0]
+        assert up.where(100.) is track[-1]
+        for j, row in enumerate(track):
+            assert up.where(row[0]) is row
+            assert up.where(row[0] - .01) is track[max(0, j - 1)]
+    assert up.track[0][0] > 0.
+
+
+def test_continuous_level_speed_uses_last_pose_at_or_before_target():
+    for hz in (8, 10, 12, 20):
+        up = Plumb(0.)
+        for i in range(30):
+            t = i / hz + (0.002 if i % 3 == 1 else 0.)
+            x, y = i * i, -i
+            up.add_pose(t, x, y)
+            if i < 6:
+                continue
+            target = t - Plumb.SPEED_S
+            was = next((r for r in reversed(up.track) if r[0] <= target), up.track[0])
+            dt = t - was[0]
+            if dt >= 0.6 * Plumb.SPEED_S:
+                assert up.v == ((x - was[1]) / dt, (y - was[2]) / dt)
+        up.add_pose(t + 1., 0., 0.)
+        assert up.v is None and len(up.track) == 1
+
+
+def test_continuous_level_never_extrapolates_endpoint_speeds():
+    plumb = Plumb(0.)
+    for i in range(101):
+        t = i / 10
+        plumb.add_pose(t, 2*t, -t)
+    assert close(plumb._centered_speed(.15), (2., -1.))
+    assert close(plumb._centered_speed(9.85), (2., -1.))
+    # A lost pose clears the track. Speed estimates can resume close to
+    # its new beginning, but no IMU window may use the old positions.
+    plumb.add_pose(11., 0., 0.)
+    plumb.add_pose(11.3, .3, 0.)
+    for i in range(1201):
+        # Delayed IMU samples: the first velocity would need a pose at 10.95.
+        t = 11.1 + i / 200
+        if i >= 60 and i % 20 == 0:
+            plumb.add_pose(t, t - 11., 0.)
+        plumb.add(t, IDENTITY[0], 0., 0., 9.81)
+    assert plumb.slope() is not None
+    assert plumb.slope(centered=True) is None
+
+
+def test_continuous_level_reuses_only_a_still_bracketed_unchanged_window():
+    up = Plumb(0.)
+    for i in range(99):
+        up.add_pose(i / 10, 0., 0.)
+    for i in range(941):
+        up.add(i / 100, IDENTITY[0], .2, 0., 9.81)
+    first = up.slope(centered=True)
+    assert first is not None and up.slope(centered=True) is first
+    assert up.slope(least=8., centered=True) is None
+    assert up.slope() is not first  # trailing velocity is not cached
+    up.defer(9.5, IDENTITY[0], 1., 0., 9.81)
+    up.catch_up((9.4, IDENTITY[0]), 9.6)
+    later = up.slope(centered=True)
+    assert later[0] > first[0] and later[2] > first[2]
+    up.add(10., IDENTITY[0], 1., 0., 9.81)
+    assert up.slope(centered=True) is later  # newest row not bracketed yet
+    for i in range(99, 103):
+        up.add_pose(i / 10, 0., 0.)
+    full = up.slope(centered=True)
+    shorter = up.slope(last=5, centered=True)
+    assert full[2] > later[2] and shorter[2] > full[2]
+    for i in range(103, 271):
+        up.add_pose(i / 10, 0., 0.)
+    assert up.slope(last=5, centered=True) is None  # first speed no longer covered
+
+
+def test_continuous_level_drops_cached_gravity_on_repeated_timestamps_after_reset():
+    up = Plumb(0.)
+    for x in (.3, -.3):
+        for i in range(101):
+            up.add_pose(i / 10, 0., 0.)
+        for i in range(951):
+            up.add(i / 100, IDENTITY[0], x, 0., 9.81)
+        assert up.slope(centered=True)[0] * x > 0.
+
+
+def test_continuous_level_first_covered_pose_starts_the_cooldown():
+    for gravity in (9.81, 0.):
+        m = bare_node(1.2)
+        m.up, m.T, m.level_t = Plumb(0.), IDENTITY, 0.
+        m.leaned = [0.] * 4
+        attempts = []
+        for i in range(3301):
+            t = i / 200
+            if i % 20 == 0:
+                m.up.add_pose(t, 0., 0.)
+            m.up.add(t, IDENTITY[0], .3, 0., gravity)
+            if i % 20 == 0:
+                last = m.level_t
+                m._maybe_keep_level(t)
+                if last != m.level_t:
+                    attempts.append(m.level_t)
+        # The row ending at 14.995 needs poses through 15.145. Before
+        # that the preceding row covers just 12 s, not the required 12.8.
+        assert attempts == [15.2, 15.5, 15.7, 16., 16.2, 16.5], attempts
+        assert (m.T != IDENTITY) == bool(gravity)
+        assert m.up.first_level == (not gravity)
+        m.up.add_pose(18., 0., 0.)
+        m._maybe_keep_level(18.)
+        assert m.level_t == 16.5 and not m.up.has_level_window()
+        assert m.up.level_due is None and m.up.first_level
+
+
+def test_continuous_level_limits_tilt_by_elapsed_time_without_catching_up_after_a_pause():
+    m = bare_node(1.2)
+    m.T, m.up = IDENTITY, Plumb(0.)
+    m.up.add_pose(20., 0., 0.)
+    m.up.has_level_window = lambda: True
+    steps = []
+    m._tilt = lambda slope, pivot: steps.append(math.degrees(math.atan(math.hypot(*slope))))
+    m._up_in_map = lambda *args, **kwargs: None
+    m._maybe_keep_level(20.)
+    assert not steps and m.up.first_level
+    m._up_in_map = lambda *args, **kwargs: (.02, 0., 1.15, 20.)
+    for t in (20.25, 20.25, 20.55, 20.74, 20.75, 23., 23.01, 23.25):
+        m._maybe_keep_level(t)
+    # First valid reading, then 0.30s, 0.20s, a pause capped at 0.50s, 0.25s.
+    assert close(steps, [.2, .06, .04, .1, .05], 1e-9), steps
+    assert m.up.level_due == 23.5
+    m.up = Plumb(1.)
+    m.up.add_pose(1., 0., 0.)
+    m.up.has_level_window = lambda: True
+    m._maybe_keep_level(1.)
+    assert len(steps) == 6 and abs(steps[-1] - .2) < 1e-9
+
+
+def test_continuous_level_does_not_replace_an_already_level_transform():
+    m = bare_node(1.2)
+    m.T, m.up = IDENTITY, Plumb(0.)
+    m._up_in_map = lambda *args, **kwargs: (1e-12, 0., 6e-11, 0.)
+    m._keep_level()
+    assert m.T is IDENTITY and not m.up.first_level
+
+
+def test_continuous_level_late_pose_recovers_each_sample_once_in_its_orientation():
+    up = Plumb(0.)
+    for i in range(31):
+        up.add_pose(i / 10, 0., 0.)
+    q = quat(0., 0., math.pi / 2)
+    up.defer(3.42, q, 1., 0., 9.81)
+    up.defer(3.54, IDENTITY[0], 2., 0., 9.81)
+    up.add_pose(3.1, 0., 0.)
+    up.catch_up((3.1, q), 3.55)
+    assert len(up.pending) == 1 and up.rows[0][5] == 1
+    assert close(up.rows[0][2:5], (-1., 0., 9.81))
+    up.add_pose(3.2, 0., 0.)
+    up.catch_up((3.2, q), 3.56)
+    up.catch_up((3.2, q), 3.57)
+    assert not up.pending and up.rows[0][5] == 2
+    assert close(up.rows[0][2:5], (-1., 2., 19.62))
+
+
+def test_continuous_level_pending_is_bounded_and_cannot_cross_a_pose_gap():
+    up = Plumb(0.)
+    for i in range(31):
+        up.add_pose(i / 10, 0., 0.)
+    for i in range(500):
+        up.defer(3.41 + i / 10000, IDENTITY[0], 0., 0., 9.81)
+    assert len(up.pending) == 64
+    up.add_pose(3.1, 0., 0.)
+    up.catch_up((3.1, IDENTITY[0]), 3.8)
+    assert not up.pending and not up.rows
+    up.defer(3.82, IDENTITY[0], 0., 0., 9.81)
+    up.add_pose(3.7, 0., 0.)
+    assert not up.pending and not up.rows
+
+
 def test_a_frame_tied_tilted_is_levelled_where_the_device_stands():
     # The pose a ride began with was pitched and rolled a few degrees more than
     # the device was; the new instance, level in itself, was tied to it.
@@ -1191,22 +1564,22 @@ def test_a_map_that_leans_as_it_goes_is_kept_level():
     m.T = (quat(0.0, 0.0, 0.0), (5.0, 6.0, 7.0))
     m.up = Plumb(100.0)
     now = carried(m.up, lean, LEVEL_WINDOW_S + 6.0)
-    t_mid = m.up.slope(LEVEL_WINDOW_S)[2]
+    t_mid = m.up.slope(LEVEL_WINDOW_S, centered=True)[2]
     then = m.up.where(t_mid)[1:]
     assert 6.0 < m.up.track[-1][0] - t_mid < 10.0 and now[0] - then[0] > 2.0
     was = [move_point(m.T, *p) for p in (then, now)]
-    read = m._up_in_map(LEVEL_WINDOW_S)
+    read = m._up_in_map(LEVEL_WINDOW_S, centered=True)
     assert math.hypot(read[0] - lean[0], read[1] - lean[1]) < 0.006 and 1.0 < read[2] < 1.6, read
     # One go takes off no more than a fifth of a degree, about where the device was when that was read.
     m._keep_level()
     step = math.tan(math.radians(LEVEL_STEP_DEG))
-    left = m._up_in_map(LEVEL_WINDOW_S)
+    left = m._up_in_map(LEVEL_WINDOW_S, centered=True)
     assert abs(math.hypot(*read[:2]) - math.hypot(*left[:2]) - step) < 1e-4, (read, left)
     assert close(move_point(m.T, *then), was[0], 1e-9)
     # In the end the frame is level, and the steps taken since have the height they lost.
     for _ in range(12):
         m._keep_level()
-    assert math.hypot(*m._up_in_map(LEVEL_WINDOW_S)[:2]) < 1e-6
+    assert math.hypot(*m._up_in_map(LEVEL_WINDOW_S, centered=True)[:2]) < 1e-6
     assert close(move_point(m.T, *then), was[0], 1e-9) and abs(yaw_of(m.T[0])) < 1e-3
     rose = move_point(m.T, *now)[2] - was[1][2]
     should = read[0] * (now[0] - then[0]) + read[1] * (now[1] - then[1])
@@ -1243,6 +1616,76 @@ def test_batched_wall_angles_are_identical_to_full_histograms():
         h = np.bincount(idx.ravel(), minlength=2*count*span).reshape(2*count, span)
         score = ((h[:, 1:]+h[:, :-1])**2).sum(axis=1)
         np.testing.assert_array_equal(map_frame.bunched(xy, a, cell, far), score[:count]+score[count:])
+
+
+def test_batched_wall_angles_at_signed_bin_and_buffer_boundaries():
+    # Three directions fit exactly at the limit; one extra point changes
+    # the batch size. Exercise both shared float64 and separate float32 storage.
+    for dtype, limit in ((np.float64, 24576), (np.float32, 16384)):
+        cell = dtype(.05)
+        edge = np.arange(-40, 41, dtype=dtype) * cell
+        values = np.stack((np.nextafter(edge, dtype(-np.inf)), edge,
+                           np.nextafter(edge, dtype(np.inf))), axis=1).ravel()
+        # Read both directions from a strided, reversed angle grid.
+        angles = np.radians(np.arange(-2., 2.5, .5, dtype=dtype))[::-2]
+        angles.setflags(write=False)
+        for n in (limit // 3, limit // 3 + 1, limit + 1):
+            xy = np.resize(values, (n, 3))[::-1, :2]
+            xy.setflags(write=False)
+            expected = []
+            for c, s in zip(np.cos(angles), np.sin(angles)):
+                x, y = xy.T
+                score = 0
+                for w in (x*c + y*s, y*c - x*s):
+                    bins = np.floor(w / cell).astype(np.intp) + 100
+                    h = np.bincount(bins, minlength=200)
+                    score += np.sum((h[1:] + h[:-1])**2, dtype=np.int64)
+                expected.append(score)
+            np.testing.assert_array_equal(map_frame.bunched(xy, angles, cell, 4.), expected)
+            np.testing.assert_array_equal(
+                map_frame.bunched(xy, angles, cell, 4., per_direction=True), expected)
+
+
+def test_car_wall_batches_match_default_for_full_and_partial_batches():
+    walls = CarWalls()
+    rng = np.random.default_rng(293)
+    for dtype in (np.float64, np.float32):
+        for n in (800, 2999, 3000, 3001, 4096, 4097, 7999):
+            xy = rng.uniform(-1.5, 1.5, (n, 3)).astype(dtype)[::-1, :2]
+            xy[::7] = [-walls.BIN, walls.BIN]
+            xy[:4] = [[walls.far, 0.], [-walls.far, 0.], [0., walls.far], [0., -walls.far]]
+            xy.setflags(write=False)
+            for count in (1, 8, 9, 17, 20, 21, 90):
+                angles = np.radians(np.arange(count, dtype=dtype))
+                expected = map_frame.bunched(xy, angles, walls.BIN, walls.far)
+                np.testing.assert_array_equal(walls.bunched(xy, angles), expected)
+
+
+def test_car_fine_scores_preserve_ties_and_require_an_exact_centre():
+    walls = CarWalls()
+    xy = np.zeros((walls.LEAST, 2))
+    calls = []
+
+    def tied(points, angles):
+        calls.append(angles.copy())
+        return np.ones(len(angles))
+
+    walls.bunched = tied
+    for count in (9, 21):
+        mid = count // 2
+        fine = 1. + np.radians((np.arange(count) - mid) * .05)
+        fine.setflags(write=False)
+        scores = walls._fine_scores(xy, fine, 1., 1.)
+        np.testing.assert_array_equal(calls.pop(), np.delete(fine, mid))
+        np.testing.assert_array_equal(scores, np.ones(count))
+        assert scores.argmax() == 0
+        scores = walls._fine_scores(xy, fine, 1., 2.)
+        assert scores.argmax() == mid and scores[mid] == 2.
+        assert len(calls.pop()) == count - 1
+        # A one-ulp difference can move points across a histogram boundary.
+        scores = walls._fine_scores(xy, fine, np.nextafter(1., np.inf), 2.)
+        np.testing.assert_array_equal(calls.pop(), fine)
+        np.testing.assert_array_equal(scores, np.ones(count))
 
 
 def test_wall_angle_search_handles_empty_and_read_only_inputs():
@@ -1498,6 +1941,21 @@ def test_a_scan_is_read_as_the_lidar_sent_it():
     assert stamp == 12.5 and got.shape == (0, 3)
 
 
+def test_livox_packed_coordinates_keep_wire_stride_and_own_their_copy():
+    # Pack independently of the decoder's dtype, including nonzero dt/tag/line.
+    raw = (struct.pack("<IIII3sQIB3xI", 7, 12, 500000000, 3, b"lid", 0, 2, 192, 2)
+           + struct.pack("<IfffBBB", 13, 1., -0., -3., 47, 8, 2)
+           + struct.pack("<IfffBBB", 29, 4., 5., 6., 192, 7, 1))
+    stamp, xyz, r = livox_xyz(raw, True)
+    assert stamp == 12.5 and r.tolist() == [47, 192]
+    assert xyz.flags.f_contiguous and xyz.flags.writeable
+    assert xyz.tolist() == [[1., 0., -3.], [4., 5., 6.]] and np.signbit(xyz[0, 1])
+    xyz[0, 0] = 9.
+    assert livox_xyz(raw)[1][0, 0] == 1.
+    with np.testing.assert_raises(ValueError):
+        livox_xyz(raw[:-1])
+
+
 def test_livox_range_boundaries_and_reflectivity_survive_bad_returns():
     half, two = np.float32(0.5), np.float32(2)
     xyz = np.array([[0, 0, half], [np.nextafter(half, np.float32(0)), 0, 0],
@@ -1513,8 +1971,24 @@ def test_livox_range_boundaries_and_reflectivity_survive_bad_returns():
         assert intensity.dtype == np.uint8 and intensity.tolist() == levels
         assert np.array_equal(livox_xyz(buff)[1], xyz)
         assert map_frame.range_counts(got) == (3, 1)
+        t, decoded, r, counts = map_frame._livox_scan(buff)
+        assert t == stamp and np.array_equal(decoded, got)
+        assert r.tolist() == levels and counts == (3, 1)
+        t, decoded, r, counts = map_frame._livox_scan(buff, count_distant=False)
+        assert t == stamp and np.array_equal(decoded, got)
+        assert r.tolist() == levels and counts == (3, None)
     _, got, intensity = livox_xyz(wire(12, bad)._buff, True)
     assert got.shape == (0, 3) and intensity.shape == (0,)
+
+
+def test_livox_scan_keeps_finite_points_whose_squared_range_overflows():
+    large = np.finfo(np.float32).max
+    buff = wire(42., [[large, 0, 0], [np.inf, 0, 0], [0, 0, 2]], reflectivity=[1, 2, 3])._buff
+    with np.errstate(over="ignore"):
+        stamp, xyz, intensity, counts = map_frame._livox_scan(buff)
+        assert map_frame._livox_scan(buff, count_distant=False)[3] == (1, None)
+    assert stamp == 42. and xyz.tolist() == [[large, 0., 0.], [0., 0., 2.]]
+    assert intensity.tolist() == [1, 3] and counts == (1, 1)
 
 
 def in_a_car(walls, seconds, runs_off, turn=lambda t: 0.0, tilt=(0.05, -0.08), every=0.1, rng=None):
@@ -1535,6 +2009,101 @@ def in_a_car(walls, seconds, runs_off, turn=lambda t: 0.0, tilt=(0.05, -0.08), e
         pts = car[rng.random(len(car)) < 0.5] @ R.T + rng.normal(0.0, 0.01, (1, 3))
         walls.add_scan(t, pts.astype(np.float32), said)
     return t0, t0 + seconds
+
+
+def test_car_basis_matches_right_handed_frame_for_level_and_tilted_scans():
+    rng = np.random.default_rng(316)
+    for dtype in (np.float32, np.float64):
+        for v in (*np.eye(3), *-np.eye(3), *rng.normal(size=(64, 3))):
+            up = (v / np.linalg.norm(v)).astype(dtype)
+            ref = np.eye(3, dtype=dtype)[np.argmin(np.abs(up))]
+            e1 = ref - (ref @ up) * up
+            e1 /= np.linalg.norm(e1)
+            up.setflags(write=False)
+            e1.setflags(write=False)
+            expected = np.stack([e1, np.cross(up, e1), up])
+            actual = map_frame._car_basis(e1, up)
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual, expected)
+
+
+def test_car_projection_matches_whole_scan_at_split_boundaries():
+    rng = np.random.default_rng(286)
+    rotation = np.asarray(map_frame.q_matrix(quat(.17, -.32, .45)))
+    # Include a single-point remainder for a fixed 8192-point split,
+    # plus ordinary column-major scans and the filtered row-major path.
+    for n in (0, 1, 8192, 8193, 16385, 19968, 20001, 24576, 24577):
+        cloud = np.asfortranarray(rng.normal(size=(n, 3)).astype(np.float32))
+        for xyz in (cloud, np.ascontiguousarray(cloud), cloud[::-1], cloud.astype(np.float64)):
+            xyz.setflags(write=False)
+            expected = xyz.astype(np.float64) @ rotation.T
+            actual = map_frame._car_projection(xyz, rotation)
+            assert actual.dtype == np.float64 and not np.shares_memory(xyz, actual)
+            if xyz is cloud and 8192 < n <= 24576:
+                assert actual.flags.f_contiguous
+                np.testing.assert_array_equal(np.hypot(actual[:, 0], actual[:, 1]),
+                                              np.hypot(expected[:, 0], expected[:, 1]))
+            np.testing.assert_array_equal(actual, expected)
+
+
+def test_car_wall_sampling_filters_before_striding_in_scan_order():
+    for n in (799, 800, 7999, 8000, 8001, 11999, 12000, 12001, 20000):
+        walls = CarWalls()
+        samples = []
+
+        def score(xy, angles):
+            samples.append(xy)
+            return np.ones(len(angles))
+
+        walls.bunched = score
+        band = walls.BAND_M
+        valid = np.column_stack((np.ones(n), np.linspace(-.5, .5, n), np.zeros(n)))
+        valid[::3, 0] = -1.25
+        valid[0, 2] = np.nextafter(-band, 0.)
+        valid[1, 2] = np.nextafter(band, 0.)
+        # Insert excluded points between valid ones so striding the raw
+        # scan, or including either exact boundary, changes the result.
+        edges = [[walls.NEAR_M, 0., 0.], [walls.far, 0., 0.],
+                 [1., 0., -band], [1., 0., band]]
+        xyz = np.vstack((valid[:1], edges, valid[1:]))
+        xyz.setflags(write=False)
+        walls.add_scan(1., xyz, (0., 0., 0., 1.), gravity=(0., 0., 1.))
+        if n < walls.LEAST:
+            assert not samples
+        else:
+            expected = valid[::max(1, n // walls.MOST), :2]
+            assert samples
+            for xy in samples:
+                assert xy.flags.f_contiguous and xy is samples[0]
+                np.testing.assert_array_equal(xy, expected)
+
+
+def test_car_reach_matches_linear_percentile_without_reordering_ranges():
+    walls = CarWalls()
+    rng = np.random.default_rng(280)
+    for n in (*range(walls.LEAST - 1, walls.LEAST + 10), 19999, 20000):
+        visible = rng.uniform(.31, 20., n)
+        r = np.r_[visible, 0., walls.NEAR_M, np.nan][::-1]
+        r.setflags(write=False)
+        seen = r > walls.NEAR_M
+        expected = None if n < walls.LEAST else np.percentile(visible, 80)
+        assert walls._reach(r, seen) == expected
+    walls._LINEAR_REACH = False
+    assert walls._reach(r, seen) == expected
+
+
+def test_car_reach_at_the_search_threshold():
+    # The two ranks either side of the percentile straddle the gate.
+    for n in range(1002, 1007):
+        walls = CarWalls()
+        i = int((n - 1) * .8)
+        xyz = np.zeros((n, 3))
+        xyz[:i + 1, 0] = np.nextafter(walls.far, -np.inf)
+        xyz[i + 1:, 0] = np.nextafter(walls.far, np.inf)
+        expected = np.percentile(xyz[:, 0], 80)
+        reach = walls.add_scan(1., xyz, (0., 0., 0., 1.), gravity=(0., 0., 1.))
+        assert reach == expected
+        assert (bool(walls.rows) or walls.misses > 0) == (expected <= walls.far)
 
 
 def test_the_walls_of_a_lift_car_show_how_far_the_gyro_has_run_off():
@@ -1706,6 +2275,56 @@ def test_a_held_pose_that_point_lio_left_tipped_over_is_set_upright_before_the_t
         assert m.bridge is None and tilt_of(m.T[0]) < 0.5, tilt_of(m.T[0])
 
 
+def test_continuous_level_node_recovers_only_in_the_same_walk():
+    with a_node(keep_level=True) as (m, dev):
+        dev.go(4.)
+        stamp = m.raw_off[0]
+        dev.go(.4, lio=False)
+        assert m.up.pending
+        last = m.up.pending[-1][0]
+        msg = Odometry()
+        msg.header.seq = dev.seq
+        msg.header.stamp = rospy.Time.from_sec(stamp + .1)
+        msg.pose.pose.position.z = dev.at[2]
+        msg.pose.pose.orientation.w = 1.
+        m.on_odom(msg)
+        assert not m.up.pending and m.up.rows[-1][1] == last
+        dev.go(.1, lio=False)
+        assert m.up.pending
+        m.ride_z0 = 0.
+        msg.header.seq += 1
+        msg.header.stamp = rospy.Time.from_sec(stamp + .2)
+        m.on_odom(msg)
+        assert not m.up.pending and m.up.rows[-1][1] < m.imu_t
+        m.ride_z0 = None
+        dev.go(.1, lio=False)
+        assert m.up.pending
+        m._imu_break(m.imu_t, "gap")
+        assert m.up is None and m.raw_off is None
+
+
+def test_odom_uses_one_gyro_sample_for_both_offsets_with_or_without_bias_learning():
+    with a_node(keep_level=True) as (m, dev):
+        at = m.gyro.at
+        stamps = []
+
+        def sample(t):
+            stamps.append(t)
+            return at(t)
+
+        m.gyro.at = sample
+        for outside in (False, True):
+            m.reach = m.out_m + 1. if outside else 1.
+            stamps.clear()
+            dev.go(.1, turn=.5)
+            t = dev.t - .05
+            assert stamps == [t]
+            assert (m.gyro.ref is not None) == outside
+            assert m.raw_off[0] == t
+            assert close(m.raw_off[1], q_mul(quat(0., 0., dev.heading), q_inv(at(t))))
+            assert close(m.last["off"], q_mul(m.last["q"], q_inv(at(t))))
+
+
 def test_the_node_keeps_the_map_level_as_it_goes_when_asked_to():
     """MAP_KEEP_LEVEL: Point-LIO's own frame leans 2°, and a level floor walked along sinks 3.5 cm a metre in it."""
     ends = {}
@@ -1734,6 +2353,27 @@ def stairs(c, seconds, rise, t, z, v, poses=True, rest=9.84):
         if poses and i % 20 == 19 and len(kept) > 10:
             c.pose(*kept[-11])
     return t, z, v
+
+
+def test_climb_uses_the_last_height_at_or_before_a_delayed_pose():
+    for stamp in (1.125, 1.15):
+        c = Climb()
+        c.pose(1., 3.)
+        c.rest = 9.81
+        c.was.extend([(1.125, 3.2), (1.125, 3.), (1.175, 3.4)])
+        c.pose(stamp, 3.)
+        assert (c.z, c.v, c.rest, c.off_t) == (3., 0., 9.81, 1.)
+        assert len(c.was) == 3
+
+
+def test_climb_resets_instead_of_using_future_or_stale_heights():
+    for stamp in (1.05, 1.5):
+        c = Climb()
+        c.pose(1., 3.)
+        c.rest = 9.81
+        c.was.extend([(1.1, 3.), (1.2, 3.1)])
+        c.pose(stamp, 3.2)
+        assert not c.was and (c.z, c.v, c.off_t) == (3.2, 0., stamp)
 
 
 def test_the_accelerometer_says_how_far_the_stairs_went():
@@ -1800,6 +2440,27 @@ def test_the_held_pose_stops_when_the_wearer_does():
         assert m.bridge and close(dev.shown()[1:4], (12.0, 0.0, 1.2), 1e-6), dev.shown()
 
 
+def test_runaway_window_keeps_strict_speed_and_duration_limits():
+    with a_node() as (m, dev):
+        p = Odometry().pose.pose.position
+        p.x = p.y = p.z = 0.
+        assert m._ran_away(0., p) is None and m.raw_speed == 0.
+        p.z = 0.5 * map_frame.MAX_SPEED
+        assert m._ran_away(0.5, p) is None and m.fast_t == 0.5
+        # Alternate endpoints so each half-second displacement is exact.
+        for i in range(2, 6):
+            p.z = (i % 2) * 0.5 * map_frame.MAX_SPEED
+            assert m._ran_away(i * 0.5, p) is None
+            assert m.raw_speed == map_frame.MAX_SPEED and m.fast_t == 0.5
+        p.z = 0.
+        assert m._ran_away(3., p) == map_frame.MAX_SPEED
+        p.y = 0.5 * map_frame.SLOW_RUN * map_frame.MAX_SPEED
+        assert m._ran_away(3.5, p) is None and m.fast_t is None
+        p.x = map_frame.MAX_SPEED
+        assert m._ran_away(4., p) == 2 * map_frame.MAX_SPEED
+        assert m._ran_away(5., p) is None and m.raw_speed == 0.
+
+
 def test_a_pose_that_runs_away_is_not_passed_on():
     with a_node() as (m, dev):
         dev.go(20.0)
@@ -1854,6 +2515,22 @@ def test_duplicate_or_delayed_poses_cannot_hide_a_stall():
         assert all(close(p[1:4], dev.at) for p in m.pub_odom.msgs[count:])
 
 
+def test_pose_guard_keeps_range_and_stamp_boundaries_and_rejects_overflow():
+    with a_node() as (m, dev):
+        p = Odometry().pose.pose.position
+        q = (0., 0., 0., 1.)
+        m.raw_trail.append((10., 0., 0., 0.))
+        limit = map_frame.MAX_RANGE
+        p.x, p.y, p.z = -limit, limit, 0.
+        stamp = 10. - map_frame.STAMP_BACK_S
+        assert m._no_pose(stamp, p, q) is None
+        assert m._no_pose(stamp - .01, p, q).startswith("is stamped")
+        p.x, p.z = limit + 1., -limit - 2.
+        assert m._no_pose(stamp, p, q) == "is %.3g m from where its map began" % (limit + 2.)
+        assert m._no_pose(stamp, p, (1e154, 1e154, 0., 0.)) == "has an orientation that is none"
+        assert m._no_pose(stamp, p, (1e154, 1e154, math.inf, 0.)) == "is not a number"
+
+
 def test_what_is_no_pose_at_all_is_not_passed_on():
     # As it came lying on a desk: one pose stamped 0.1 s and 15755 km off, then poses 1e17 m off
     # stamped as they should be. Here the wearer is walking.
@@ -1873,6 +2550,7 @@ def test_what_is_no_pose_at_all_is_not_passed_on():
         assert all(abs(c) < 100.0 for sent in m.pub_odom.msgs for c in sent[1:4])
     # Not a number, no rotation, or stamped before the pose before it: none is a pose.
     for no_pose in (dict(xyz=(float("nan"), 0.0, 1.2)), dict(xyz=(10.0, 0.0, 1.2), q=(0.0, 0.0, 0.0, 0.0)),
+                    dict(xyz=(10.0, 0.0, 1.2), q=(1e154, 1e154, 0.0, 0.0)),
                     dict(xyz=(10.0, 0.0, 1.2), q=(0.0, 0.0, float("inf"), 1.0)), dict(xyz=(10.0, 0.0, 1.2), stamp=0.1)):
         with a_node() as (m, dev):
             dev.go(20.0)
@@ -2844,6 +3522,36 @@ def test_out_of_a_lift_on_a_floor_not_drawn_before_the_node_turns_the_map_to_the
             assert len(m.pub_cloud.msgs) >= sent + 19 and abs(off()) < 0.4
 
 
+def test_ride_log_imu_keeps_the_csv_precision_and_shared_clock():
+    import io
+
+    log = map_frame.RideLog.__new__(map_frame.RideLog)
+    log.f, log.t0 = io.StringIO(), None
+    log.row("i", 100.125, -0.0, 1.2345678, 9.81, 1e-8, -2e7, 0.00009999999)
+    log.row("e", 100.25, "start", "0.125")
+    log.row("i", 100.375, 1, 2, 3, 4, "5.000", 6)
+    log.row("i", 100.5, 1, 2, 3, 4, 5, 6)
+    assert log.f.getvalue() == (
+        "# t0=100.125\n"
+        "i,0.0000,-0,1.23457,9.81,1e-08,-2e+07,0.0001\n"
+        "e,0.1250,start,0.125\n"
+        "i,0.2500,1,2,3,4,5.000,6\n"
+        "i,0.3750,1,2,3,4,5,6\n")
+
+
+def test_ride_log_stops_writing_after_an_imu_write_fails():
+    from unittest.mock import Mock
+
+    log = map_frame.RideLog.__new__(map_frame.RideLog)
+    stream = Mock()
+    stream.write.side_effect = OSError("disk full")
+    log.f, log.t0 = stream, 100.0
+    log.row("i", 100.5, 1, 2, 3, 4, 5, 6)
+    assert log.f is None
+    log.row("i", 101.0, 1, 2, 3, 4, 5, 6)
+    stream.write.assert_called_once()
+
+
 def test_the_ride_log_is_kept_while_the_settings_page_says_so():
     """测试数据记录: ticked and unticked while the node runs, nothing restarted."""
     with tempfile.TemporaryDirectory() as d, a_node() as (m, dev):
@@ -3018,6 +3726,41 @@ def test_transient_guard_watch_and_active_on_registered_clouds():
     assert runs["false"] == runs["watch"]
 
 
+def test_transient_distant_count_follows_guard_and_recording_during_decode():
+    from unittest.mock import Mock, patch
+
+    decode = map_frame._livox_scan
+    with a_node() as (m, dev), given(m, log=None), given(map_frame, TRANSIENT_GUARD="watch"):
+        def scan(t):
+            m.on_scan(wire(t, [[1, 0, 0], [0, 0, 2], [0, 0, 0]]))
+
+        with patch.object(m.fusion, "visibility", return_value="clear") as visibility:
+            with patch.object(map_frame, "_livox_scan", wraps=decode) as read:
+                scan(100)
+                assert read.call_args[1]["count_distant"] is False and m.sight.far == 2
+                visibility.assert_not_called()
+                with given(map_frame, TRANSIENT_GUARD="true"):
+                    scan(101)
+                    assert read.call_args[1]["count_distant"] is True
+                    visibility.assert_called_once_with(101, 2, 1, True)
+
+            def start_recording(buff, *, count_distant):
+                assert not count_distant
+                result = decode(buff, count_distant=count_distant)
+                m.log = Mock()
+                return result
+
+            with given(map_frame, _livox_scan=start_recording):
+                scan(102)
+                visibility.assert_called_with(102, 2, 1, False)
+                m.log.row.assert_any_call("v1", 102, 2, 1, "clear", "watch")
+            scan(103)
+            visibility.assert_called_with(103, 2, 1, False)
+            m.log = None
+            scan(104)
+            assert visibility.call_count == 3
+
+
 def test_transient_bad_returns_keep_reflectivity_aligned_and_duplicates_are_ignored():
     msg = wire(100, [[1, 0, 0], [0, np.nan, 0], [0, 0, 5]], reflectivity=[2, 4, 6])
     _, xyz, r = map_frame.livox_xyz(msg._buff, True)
@@ -3036,6 +3779,42 @@ def imu_sample(t, g=9.81, rate=0.0):
     msg.header.stamp = rospy.Time.from_sec(t)
     msg.linear_acceleration.z, msg.angular_velocity.z = g, rate
     return msg
+
+
+def test_imu_scales_the_first_accepted_sample_once_in_g_or_si():
+    for unit, scale in ((1., map_frame.G), (9.81, 1.)):
+        with a_node(tunnel=False) as (m, dev):
+            shake, steps = [], []
+            m.shake.add = shake.append
+            m.paces.add = lambda t, accel: steps.append(accel)
+            for i in range(99):
+                m.on_imu(imu_sample(dev.t + i / 200, unit))
+            assert not shake and not steps and m.imu_scale is None
+            msg = imu_sample(dev.t + 99 / 200, .8 * unit)
+            a = msg.linear_acceleration
+            a.x, a.y = .3 * unit, -.4 * unit
+            m.on_imu(msg)
+            assert m.imu_scale == scale
+            assert shake == steps == [scale * math.sqrt(a.x*a.x + a.y*a.y + a.z*a.z)]
+            assert tuple(m.car.up) == (a.x * scale, a.y * scale, a.z * scale)
+
+
+def test_imu_rejects_nonfinite_values_on_every_axis_before_accepting_the_stamp():
+    with a_node(tunnel=False) as (m, dev):
+        t = dev.t
+        accepted = 0
+        for field in ("linear_acceleration", "angular_velocity"):
+            for axis in "xyz":
+                for bad in (math.nan, math.inf, -math.inf):
+                    t += .005
+                    msg = imu_sample(t)
+                    setattr(getattr(msg, field), axis, bad)
+                    m.on_imu(msg)
+                    assert len(m._norms) == accepted
+                    # An invalid message must not consume the next good sample's stamp.
+                    m.on_imu(imu_sample(t))
+                    accepted += 1
+                    assert len(m._norms) == accepted
 
 
 def test_imu_rejects_duplicates_and_invalid_values_before_any_learning():
@@ -3099,6 +3878,25 @@ def test_imu_short_tunnel_gap_does_not_reuse_cadence_or_clear_obstruction():
         dev.go(0.2, lio=False)
         assert 0 <= m.imu_clock.age(dev.clock.t) < 300
         assert m._pace_at(m.imu_t)[0] == -1
+
+
+def test_continuous_level_recovers_after_sensor_clock_reset():
+    with a_node(keep_level=True) as (m, dev):
+        dev.go(18.)
+        assert m.level_t > 110.
+        # A single old packet must not reset the cooldown.
+        last = m.level_t
+        m.on_imu(imu_sample(1.))
+        assert m.level_t == last
+        dev.t = 1.
+        dev.go(.5, lio=False)
+        assert m.imu_t < 2. and m.level_t == 0. and m.up is None
+        dev.restart()
+        dev.go(10.)
+        assert m.level_t == 0.  # still collecting a new window
+        dev.go(12.)
+        assert m.up.has_level_window()
+        assert 0. <= dev.shown()[-1] - m.level_t < 1.2
 
 
 def test_imu_clock_reset_recovers_step_count_without_reusing_old_cadence():
@@ -3496,6 +4294,27 @@ def test_a_node_that_does_not_answer_is_not_waited_for_for_ever():
         assert 0.2 < time.monotonic() - began < 2.0
 
 
+def test_ride_heading_prefers_last_outside_pose_and_handles_short_histories():
+    m = MapFrame.__new__(MapFrame)
+    m.leaving, m.out_m = None, CAR_OUT_M
+    now = quat(0.0, 0.0, 0.0)
+    last = {"off": now, "stamp": rospy.Time.from_sec(45.0)}
+    cutoff = 40.0 - map_frame.BEFORE_CAR_S
+    inside, outside = m.out_m, m.out_m + 1.0
+
+    def since(*poses):
+        m.q_hist = collections.deque((t, now, reach) for t, reach in poses)
+        return m._orientation_for_ride(40.0, last)[1]
+
+    assert since() == 45.0
+    assert since((cutoff, outside), (40.0, inside), (41.0, outside)) == cutoff
+    assert since((cutoff - 1, outside), (40.0, inside), (41.0, outside)) == 40.0
+    assert since((39.0, outside), (40.0, outside)) == 40.0
+    assert since((41.0, outside), (42.0, inside)) == 41.0
+    assert since((41.0, inside), (42.0, inside)) == 42.0
+    assert since((39.0, outside), (cutoff - 1, inside), (40.0, inside)) == 39.0
+
+
 def test_what_point_lio_turned_before_a_ride_is_said_the_short_way_round():
     """The two orientations a fraction of a degree apart, one of them the other sign of the same turn (q and -q):
     the log said "+358.3°"."""
@@ -3553,6 +4372,8 @@ def told(m):
 
 
 def test_fusion_pace_watch_and_active_filter_inputs_are_separate():
+    from unittest.mock import Mock, patch
+
     with a_node() as (m, dev):
         dev.world, dev.scans = a_tunnel(np.random.default_rng(37)), True
         dev.go(9.0, v=(1.3, 0.0))
@@ -3567,9 +4388,22 @@ def test_fusion_pace_watch_and_active_filter_inputs_are_separate():
         for mode in ("watch", "false", "typo"):
             with given(map_frame, ADAPTIVE_PACE=mode):
                 assert m._pace_measurement(t) == base
-        with given(map_frame, ADAPTIVE_PACE="true"):
+        walk = m.fusion.walk
+        with given(map_frame, ADAPTIVE_PACE="watch"), given(m, log=None), \
+                patch.object(walk, "measure", wraps=walk.measure) as measure:
+            assert m._pace_measurement(t) == base
+            measure.assert_not_called()
+            with given(m, log=Mock()):
+                assert m._pace_measurement(t) == base
+                m.log.row.assert_called_once()
+                row = m.log.row.call_args[0]
+                assert row[:6] == ("f2", t, "walk", "watch", base[0], base[1])
+            assert m._pace_measurement(t) == base
+            measure.assert_called_once()
+        with given(map_frame, ADAPTIVE_PACE="true"), given(m, log=None):
             speed, sigma, most = m._pace_measurement(t)
             assert base[0]-0.1 <= speed < base[0] and sigma > base[1] and most == base[2]
+            assert row[6:8] == (speed, sigma)
             assert m._pace_at(t) == base  # restart extrapolation unchanged
             m.in_place = t
             assert m._pace_measurement(t) == (0., 0.1, 3.)
@@ -3606,6 +4440,49 @@ def test_in_a_tunnel_point_lio_is_told_what_the_steps_say():
         dev.world, dev.scans = a_tunnel(np.random.default_rng(3)), True
         dev.go(6.0)
         assert m.pub_pace is None and not m.tunnel.inside
+
+
+def test_open_revisit_only_logs_fresh_open_views_without_changing_the_map():
+    import io
+    from types import SimpleNamespace
+
+    node = MapFrame.__new__(MapFrame)
+    node.boot, node.gen, node.inst = 123, 0, 1
+    node.log = map_frame.RideLog.__new__(map_frame.RideLog)
+    node.log.f, node.log.t0 = io.StringIO(), None
+    node.open_height = map_frame.OpenHeight()
+    node.open_revisit = None
+    node.T = IDENTITY
+    node.bridge = node.smoke = node.ride_z0 = node.leaving = node.refit = node.fresh = None
+    node.lost = node.late_step = False
+    node.sight = SimpleNamespace(blind=False)
+    node.fusion = map_frame.Fusion()
+    node.tunnel = map_frame.Tunnel()
+    node.imu_t = node.tunnel_t = 10.
+    node.reach_t, node.reach = 9., 14.
+    node.fusion.surfaces(10., .5, 20)
+    node._log_open_revisit(10., (0., 0., 0.), 0.)
+    assert node.open_revisit is None  # stale reach
+    node.reach_t = node.imu_t = 12.
+    node._log_open_revisit(12., (0., 0., 0.), 0.)
+    assert node.open_revisit is None  # stale geometry
+    node.fusion.surfaces(12., .5, 20)
+    node.tunnel.inside, node.tunnel_t = True, 12.
+    node._log_open_revisit(12., (0., 0., 0.), 0.)
+    assert node.open_revisit is None
+    node.tunnel.inside = False
+    for k in range(201):
+        t = k/4
+        node.reach_t = node.imu_t = 20.+t
+        node.fusion.surfaces(node.imu_t, .5, 20)
+        node._log_open_revisit(node.imu_t, (min(t, 50-t), 0., 0.), -.02*t)
+    rows = [r.split(",") for r in node.log.f.getvalue().splitlines() if r.startswith("open_z1,")]
+    assert rows[-1][2:4] == [node.frame, "1"]
+    assert list(map(float, rows[-1][4:])) == [50., 0., 0., -1., 1.]
+    assert node.T == IDENTITY and not node.open_height.risk
+    node.ride_z0 = 0.
+    node._log_open_revisit(70., (0., 0., 0.), -1.)
+    assert node.open_revisit is None
 
 
 def test_tunnel_height_conflict_is_reported_and_replayed_without_steering():

@@ -71,6 +71,7 @@ start); the viewer and relay start a new map when they see it change, and
 MyView clears what it had drawn.
 """
 
+import bisect
 import collections
 import glob
 import json
@@ -95,7 +96,7 @@ from node_kill import kill_node
 from pace import STRIDE_M, GaitProfile, Pace, Shake, Stride
 from sight import BLIND_M, Paces, Sight, find_wide, range_counts
 from smoke_stairs import StairEvidence
-from tunnel import Motion, ReturnHeight, Tunnel, held, scan_faces
+from tunnel import Motion, OpenRevisit, ReturnHeight, Tunnel, held, scan_faces
 
 RAW_ODOM = os.environ.get("LIO_ODOM_OUT", "/pointlio/raw/odom")
 RAW_CLOUD = os.environ.get("LIO_CLOUD_OUT", "/pointlio/raw/cloud_registered")
@@ -197,11 +198,14 @@ LEVEL_MAX_DEG = 10.0   # a tilt beyond this is not believed of the accelerometer
 HELD_UP_S = 3.0        # held this long, a pose's own tilt is read off the accelerometer, and one beyond LEVEL_MAX_DEG taken out (_held_up)
 NEW_LEVEL_S = 10.0     # so long after a map is begun its frame is levelled by the accelerometer, once (_begun),
 NEW_LEVEL_DEG = 1.0    # if it lies this far off level: less is what the accelerometer reads wrong on a walker
-LEVEL_EVERY_S = 1.0    # how often the frame is tilted on (_keep_level),
+LEVEL_EVERY_S = 0.25   # sensor-time cadence for continuous levelling
 LEVEL_WINDOW_S = 16    # by what the accelerometer read over the last so many seconds,
-LEVEL_STEP_DEG = 0.2   # and by this much at most: Point-LIO's map leaned 0.03 °/s outdoors, 0.1 °/s fresh from a car
+LEVEL_MIN_S = 0.8 * LEVEL_WINDOW_S  # minimum covered interval after a restart or gap
+LEVEL_STEP_DEG = 0.2   # first valid reading after collecting a window
+LEVEL_RATE_DEG_S = 0.2  # Point-LIO leaned 0.03 °/s outdoors, 0.1 °/s fresh from a car
 LATE_POSES = 20        # a ride seen only when over: its height is travelled in this many poses (2 s),
 LATE_STEP_M = (0.15, 0.4)   # at this much a pose at least and at most
+LANDING_SETTLE_S = 0.5  # at most half a second to show a stop correction while still in the car
 
 # Out of smoke (MapFrame._into_smoke, _find_the_map).
 SMOKE_BACK_S = 3.0     # the pose held is the last one from a scan that saw, if that is no longer ago than this
@@ -284,11 +288,34 @@ def q_matrix(q):
             (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)))
 
 
+def q_rotate(q, ax, ay, az):
+    """Rotate one vector without allocating the matrix used for point clouds."""
+    x, y, z, w = q
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    xw, yw, zw = x * w, y * w, z * w
+    return ((1.0 - 2.0 * (yy + zz)) * ax + 2.0 * (xy - zw) * ay + 2.0 * (xz + yw) * az,
+            2.0 * (xy + zw) * ax + (1.0 - 2.0 * (xx + zz)) * ay + 2.0 * (yz - xw) * az,
+            2.0 * (xz - yw) * ax + 2.0 * (yz + xw) * ay + (1.0 - 2.0 * (xx + yy)) * az)
+
+
+def q_vertical(q, ax, ay, az):
+    """Third row of q_matrix applied to a body-frame acceleration."""
+    x, y, z, w = q
+    return 2.0 * (x * z - y * w) * ax + 2.0 * (y * z + x * w) * ay + (1.0 - 2.0 * (x * x + y * y)) * az
+
+
 def q_turn(v):
     """Rotation vector (rad) → quaternion."""
-    a = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-    k = math.sin(a / 2) / a if a > 1e-9 else 0.5
-    return (v[0] * k, v[1] * k, v[2] * k, math.cos(a / 2))
+    return _q_turn_xyz(v[0], v[1], v[2])
+
+
+def _q_turn_xyz(x, y, z):
+    """Scalar form for gyro integration, without a temporary rotation vector."""
+    a = math.sqrt(x * x + y * y + z * z)
+    half = a * 0.5
+    k = math.sin(half) / a if a > 1e-9 else 0.5
+    return (x * k, y * k, z * k, math.cos(half))
 
 
 def turn_of(q):
@@ -329,22 +356,66 @@ class Gyro:
             self.lost_t = t
         elif dt > 0:
             b = self.bias
-            x, y, z, w = q_mul(self.q, q_turn(((wx - b[0]) * dt, (wy - b[1]) * dt, (wz - b[2]) * dt)))
+            turn = _q_turn_xyz((wx - b[0]) * dt, (wy - b[1]) * dt, (wz - b[2]) * dt)
+            x, y, z, w = q_mul(self.q, turn)
             n = math.sqrt(x * x + y * y + z * z + w * w)
             self.q = (x / n, y / n, z / n, w / n)
         self.hist.append((t, self.q))
-        while self.hist[0][0] < t - 1.0:
+        cutoff = t - 1.0
+        while self.hist[0][0] < cutoff:
             self.hist.popleft()
 
     def at(self, t):
         """self.q as it was at t; poses are stamped a little behind the IMU."""
-        for ts, q in reversed(self.hist):
+        hist = self.hist
+        # Recent scans need only a few steps. For delayed poses, search the
+        # ordered IMU epoch; _imu_break clears it when the clock resets.
+        if len(hist) > 8 and t < hist[-8][0]:
+            i = bisect.bisect_left(hist, (t,))
+            while hist[i][0] == t:  # a later sample exists at least at hist[-8]
+                i += 1
+            return hist[i - 1 if i else 0][1]
+        for ts, q in reversed(hist):
             if ts <= t:
                 return q
-        return self.hist[0][1] if self.hist else self.q
+        return hist[0][1] if hist else self.q
+
+    def scan_orientation(self, stamp, pose, target):
+        """Rotate the last LIO pose to mid-scan, or keep it if IMU coverage is incomplete."""
+        if (not 0 < target-stamp < .4 or not self.hist
+                or stamp < self.hist[0][0] or target > self.hist[-1][0]
+                or (self.lost_t is not None and stamp < self.lost_t)):
+            return pose
+
+        # Adjacent integrated quaternions are on the same continuous arc.
+        # Interpolate at both endpoints instead of rounding down twice.
+        def between(t, before, after):
+            ts, q = before
+            if ts == t:
+                return q
+            u = (t-ts)/(after[0]-ts)
+            v = tuple((1-u)*a + u*b for a, b in zip(q, after[1]))
+            norm = math.hypot(*v)
+            return tuple(a/norm for a in v) if norm > 0 else None
+
+        later = end = None
+        for sample in reversed(self.hist):
+            ts = sample[0]
+            # Even a short hole inside the interval invalidates the turn.
+            if later is not None and ts < target and not 0 < later[0]-ts <= .02:
+                return pose
+            if ts <= target and end is None:
+                end = between(target, sample, later)
+            if ts <= stamp:
+                start = between(stamp, sample, later)
+                if start is None or end is None or not all(map(math.isfinite, (*start, *end))):
+                    return pose
+                return q_mul(q_mul(pose, q_inv(start)), end)
+            later = sample
+        return pose
 
     def learn(self, t, q_lio):
-        """Point-LIO's orientation at t, any frame, the same one until forget()."""
+        """Learn in one LIO frame until forget(); return the gyro sample used at t."""
         g = self.at(t)
         if self.ref and t - self.ref[0] >= self.WINDOW_S:
             t0, g0, l0 = self.ref
@@ -358,6 +429,7 @@ class Gyro:
                     self.bias[k] += extra[k] * gain
         if self.ref is None:
             self.ref = (t, g, q_lio)
+        return g
 
     def forget(self):
         """Point-LIO restarted: its next orientation is in another frame."""
@@ -500,31 +572,59 @@ class SmokePDR:
 
 LIVOX_POINT = np.dtype([("dt", "<u4"), ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
                         ("r", "u1"), ("tag", "u1"), ("line", "u1")])
+# Read the three adjacent floats together, keeping the full wire stride.
+_LIVOX_SCAN_POINT = np.dtype({
+    "names": ["xyz", "r"],
+    "formats": [("<f4", 3), "u1"],
+    "offsets": [LIVOX_POINT.fields[key][1] for key in ("x", "r")],
+    "itemsize": LIVOX_POINT.itemsize,
+})
 
 
-def livox_xyz(buff, reflectivity=False):
-    """A livox CustomMsg as it came off the wire: (stamp, its points' x, y, z
-    as an (n, 3) float32 array, the lidar's own frame). Taken apart here:
-    rospy makes an object of every point, 20000 of them ten times a second."""
+def _livox_arrays(buff, reflectivity):
+    """Decode a CustomMsg without per-point ROS objects or validity checks."""
     sec, nsec, name = struct.unpack_from("<III", buff, 4)
     at = 16 + name + 16   # header; then timebase, point_num, lidar_id, rsvd[3]
     (count,) = struct.unpack_from("<I", buff, at)
-    pts = np.frombuffer(buff, dtype=LIVOX_POINT, count=count, offset=at + 4)
-    # Copy each strided wire field into a contiguous channel for the
-    # per-scan range tests. The transpose is a view, still one row per point.
-    xyz = np.stack([pts["x"], pts["y"], pts["z"]]).T
+    pts = np.frombuffer(buff, dtype=_LIVOX_SCAN_POINT, count=count, offset=at + 4)
+    # Keep each axis contiguous for the per-scan range tests.
+    xyz = pts["xyz"].copy(order="F")
     intensity = pts["r"] if reflectivity else None
+    return sec + nsec * 1e-9, xyz, intensity
+
+
+def _finite_returns(xyz, intensity):
     finite = np.isfinite(xyz)
     if not finite.all():
         valid = finite.all(axis=1)
         xyz = xyz[valid]
         if intensity is not None:
             intensity = intensity[valid]
-    scan = sec + nsec * 1e-9, xyz
-    return (*scan, intensity) if reflectivity else scan
+    return xyz, intensity
 
 
-def bunched(xy, angles, cell, far):
+def livox_xyz(buff, reflectivity=False):
+    """Return stamp and finite (n, 3) float32 lidar coordinates, optionally with reflectivity."""
+    stamp, xyz, intensity = _livox_arrays(buff, reflectivity)
+    xyz, intensity = _finite_returns(xyz, intensity)
+    return (stamp, xyz, intensity) if reflectivity else (stamp, xyz)
+
+
+def _livox_scan(buff, *, count_distant=True):
+    """Decode and count ranges in the live scan path."""
+    stamp, xyz, intensity = _livox_arrays(buff, True)
+    # Keep the range array local to counting: carrying it into the
+    # occasional tunnel fit raises peak memory by one float per point.
+    counts = range_counts(xyz, require_finite=True, count_distant=count_distant)
+    if counts is None:
+        # A finite squared range implies finite coordinates, but overflow
+        # alone must not remove a finite point from the geometry.
+        xyz, intensity = _finite_returns(xyz, intensity)
+        counts = range_counts(xyz, count_distant=count_distant)
+    return stamp, xyz, intensity, counts
+
+
+def bunched(xy, angles, cell, far, *, batch_points=24576, per_direction=False):
     """How well the points xy (n, 2), none further than `far` from (0, 0),
     bunch along axes turned by each of angles (rad): walls that run along
     the axes fall into few cells of `cell` m, each way."""
@@ -534,14 +634,23 @@ def bunched(xy, angles, cell, far):
     # projection order and floor before the integer offset (negative bins).
     points = np.ascontiguousarray(xy.T)
     c, s = np.cos(angles), np.sin(angles)
-    axes = np.vstack((np.column_stack((c, s)), np.column_stack((-s, c))))
+    k = len(angles)
+    axes = np.empty((2*k, 2), dtype=c.dtype)
+    axes[:k, 0] = c
+    axes[:k, 1] = s
+    np.negative(s, out=axes[k:, 0])
+    axes[k:, 1] = c
     span = int(2 * far / cell) + 4
-    batch = min(len(axes), max(1, 16384 // len(xy)))
-    offsets = (np.arange(batch, dtype=np.intp) * span + span // 2)[:, None]
+    dtype = np.result_type(points, axes)
+    reuse = dtype == np.float64 and np.dtype(np.intp).itemsize == dtype.itemsize
+    limit = batch_points if reuse else 16384
+    batch = min(len(axes), max(1, limit // len(xy)))
+    if not per_direction:
+        offsets = (np.arange(batch, dtype=np.intp) * span + span // 2)[:, None]
     # Reuse bounded scan-local buffers; do not share scratch space with
     # the concurrent floor search, or form two full projection products.
-    projected = np.empty((batch, len(xy)), dtype=np.result_type(points, axes))
-    indices = np.empty(projected.shape, dtype=np.intp)
+    projected = np.empty((batch, len(xy)), dtype=dtype)
+    indices = projected.view(np.intp) if reuse else np.empty(projected.shape, dtype=np.intp)
     scores = np.empty(len(axes))
     for start in range(0, len(axes), batch):
         directions = axes[start:start + batch]
@@ -550,12 +659,47 @@ def bunched(xy, angles, cell, far):
         np.einsum("ij,jk->ik", directions, points, out=w)
         w /= cell
         np.floor(w, out=w)
-        idx[:] = w
-        idx += offsets[:n]
-        h = np.bincount(idx.ravel(), minlength=n * span).reshape(n, span)
+        # The view shares storage, not values. Convert the floored numbers
+        # before adding offsets; flat contiguous views avoid a 2-D overlap copy.
+        idx.ravel()[:] = w.ravel()
+        if per_direction:
+            # Separate histograms need only a scalar shift to centre each row.
+            idx += span // 2
+            h = np.empty((n, span), dtype=np.intp)
+            for row in range(n):
+                h[row] = np.bincount(idx[row], minlength=span)
+        else:
+            idx += offsets[:n]
+            h = np.bincount(idx.ravel(), minlength=n * span).reshape(n, span)
         h = h[:, 1:] + h[:, :-1]   # include both cells at a wall edge
         scores[start:start + n] = np.einsum("ij,ij->i", h, h)
-    return scores[:len(angles)] + scores[len(angles):]
+    return scores[:k] + scores[k:]
+
+
+def _car_basis(e1, up):
+    """Rows of the level frame: e1, up × e1, up."""
+    # One pair of 3-vectors per scan: avoid the general batched cross
+    # product and stacking its result into a second array.
+    e2 = (up[1]*e1[2] - up[2]*e1[1],
+          up[2]*e1[0] - up[0]*e1[2],
+          up[0]*e1[1] - up[1]*e1[0])
+    return np.array([e1, e2, up])
+
+
+def _car_projection(xyz, rotation):
+    """Level the scan in the gyro frame, keeping double precision."""
+    n = len(xyz)
+    if not (8192 < n <= 24576 and xyz.dtype == np.float32 and xyz.flags.f_contiguous):
+        return xyz.astype(np.float64) @ rotation.T
+    # Typical Livox scans have ~20k points, stored one axis at a time.
+    # Cast half at a time to bound scratch space. Balanced halves avoid a
+    # single-row tail, which can round differently in matrix-vector kernels.
+    mid = n // 2
+    # Range, height filtering and wall sampling read one axis at a time.
+    p = np.empty(xyz.shape, dtype=np.float64, order="F")
+    np.matmul(xyz[:mid].astype(np.float64), rotation.T, out=p[:mid])
+    np.matmul(xyz[mid:].astype(np.float64), rotation.T, out=p[mid:])
+    return p
 
 
 class CarWalls:
@@ -623,7 +767,45 @@ class CarWalls:
 
     def bunched(self, xy, angles):
         """How well the points xy (n, 2) bunch along axes turned by each of angles."""
-        return bunched(xy, angles, self.BIN, self.far)
+        # The full scan buffers are gone by now. A larger batch saves
+        # passes here without growing the concurrent floor search.
+        # On short rows the extra bincount calls cost more than the shifts.
+        return bunched(xy, angles, self.BIN, self.far, batch_points=49152,
+                       per_direction=len(xy) >= 3000)
+
+    def _fine_scores(self, xy, fine, coarse_angle, coarse_score):
+        """Reuse the coarse winner only if the fine grid hits it exactly."""
+        mid = len(fine) // 2
+        if fine[mid] != coarse_angle:
+            return self.bunched(xy, fine)
+        other = self.bunched(xy, np.concatenate((fine[:mid], fine[mid + 1:])))
+        # Restore angle order so argmax still takes the first of tied walls.
+        scores = np.empty(len(fine))
+        scores[:mid] = other[:mid]
+        scores[mid] = coarse_score
+        scores[mid + 1:] = other[mid:]
+        return scores
+
+    # Older NumPy releases can round linear interpolation differently.
+    _LINEAR_REACH = np.lib.NumpyVersion(np.__version__) >= "1.22.0"
+
+    def _reach(self, r, seen):
+        """80th percentile of the visible horizontal ranges, or None."""
+        if np.count_nonzero(seen) < self.LEAST:
+            return None
+        values = r[seen]  # partition a copy: r must still line up with the scan
+        if not self._LINEAR_REACH or len(values) < 2:
+            return float(np.percentile(values, 80, overwrite_input=True))
+        pos = (len(values) - 1) * 0.8
+        i = int(pos)
+        frac = pos - i
+        values.partition((i, i + 1))
+        lo, hi = float(values[i]), float(values[i + 1])
+        if not math.isfinite(hi):
+            return float(np.percentile(values, 80, overwrite_input=True))
+        # Match NumPy's linear interpolation from the nearer end: even a
+        # one-ulp difference can change whether the car is searched.
+        return lo + (hi - lo) * frac if frac < 0.5 else hi - (hi - lo) * (1 - frac)
 
     def add_scan(self, t, xyz, gyro_q, gravity=None, idle=False):
         """A scan of the lidar (n, 3), its own frame, and the gyro's
@@ -652,20 +834,32 @@ class CarWalls:
             self.rows.clear()
         e1 = self.ref - (self.ref @ up) * up
         e1 /= np.linalg.norm(e1)
-        p = xyz.astype(np.float64) @ (np.stack([e1, np.cross(up, e1), up]) @ R).T   # level, turned by the gyro alone
+        p = _car_projection(xyz, _car_basis(e1, up) @ R)
         r = np.hypot(p[:, 0], p[:, 1])
         seen = r > self.NEAR_M
-        if seen.sum() < self.LEAST:
+        reach = self._reach(r, seen)
+        if reach is None:
             return None
-        reach = float(np.percentile(r[seen], 80, overwrite_input=True))
         while self.rows and self.rows[0][0] < t - self.KEEP_S:
             self.rows.popleft()
         if reach > self.far:
             return reach
-        xy = p[seen & (r < self.far) & (np.abs(p[:, 2]) < self.BAND_M), :2]
-        xy = xy[::max(1, len(xy) // self.MOST)]
-        if len(xy) < self.LEAST:
+        # Reuse the scan-local mask. Subsample the indices in scan order
+        # before copying coordinates so the search holds only selected points.
+        seen &= r < self.far
+        del r
+        seen &= p[:, 2] > -self.BAND_M
+        seen &= p[:, 2] < self.BAND_M
+        ids = np.flatnonzero(seen)
+        del seen
+        ids = ids[::max(1, len(ids) // self.MOST)]
+        if len(ids) < self.LEAST:
             return reach
+        # Gather each axis directly in the layout used by all three searches.
+        xy = np.empty((len(ids), 2), dtype=p.dtype, order="F")
+        xy[:, 0] = p[:, 0][ids]
+        xy[:, 1] = p[:, 1][ids]
+        del p, ids
         last = self.rows[-1] if self.rows else None
         near = last is not None and 0 <= t - last[0] < self.GAP_S
         self.misses += 1
@@ -678,7 +872,7 @@ class CarWalls:
         if near and i in (0, len(cand) - 1):
             return reach      # not where they were: left for now, looked for all round after GAP_S
         fine = cand[i] + np.radians(np.arange(-0.5 if not near else -0.2, 0.51 if not near else 0.21, 0.05))
-        f = self.bunched(xy, fine)
+        f = self._fine_scores(xy, fine, cand[i], s[i])
         th = float(fine[int(f.argmax())])
         if f.max() < self.SHARP * self.bunched(xy, np.array([th + math.pi / 4]))[0]:
             return reach      # no box
@@ -710,8 +904,9 @@ class CarWalls:
 
 
 def move_point(T, x, y, z):
-    q, t = T
-    return tuple(r[0] * x + r[1] * y + r[2] * z + d for r, d in zip(q_matrix(q), t))
+    q, (dx, dy, dz) = T
+    a, b, c = q_rotate(q, x, y, z)
+    return a + dx, b + dy, c + dz
 
 
 def tie_frames(hold_xyz, hold_q, new_xyz, new_q):
@@ -755,6 +950,16 @@ def turn_frame(T, angle, raw_xyz):
     return (q, (was[0] - x, was[1] - y, was[2] - z))
 
 
+def _tilt_rotation(slope):
+    """Rotate the normal (sx, sy, 1) onto vertical, or return None if level."""
+    grade = math.hypot(*slope)
+    if not grade:
+        return None
+    # Both the ceiling plane and gravity ratios give rise/run, not radians.
+    scale = math.atan(grade) / grade
+    return _q_turn_xyz(slope[1] * scale, -slope[0] * scale, 0.0)
+
+
 def shift_frame(T, yaw, pivot, d, slope=(0.0, 0.0)):
     """T followed by a turn of yaw (rad) about the vertical through pivot
     (x, y, z), a move by d, and a tilt about where that leaves pivot which
@@ -763,12 +968,8 @@ def shift_frame(T, yaw, pivot, d, slope=(0.0, 0.0)):
     x, y, z = T[1][0] - pivot[0], T[1][1] - pivot[1], T[1][2]
     q = q_mul((0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)), T[0])
     t = (c * x - s * y + pivot[0] + d[0], s * x + c * y + pivot[1] + d[1], z + d[2])
-    grade = math.hypot(*slope)
-    if grade:
-        # Both the ceiling plane and the gravity ratios give rise/run,
-        # not radians. Rotate their normal (sx, sy, 1) onto vertical.
-        scale = math.atan(grade) / grade
-        tilt = q_turn((slope[1] * scale, -slope[0] * scale, 0.0))
+    tilt = _tilt_rotation(slope)
+    if tilt is not None:
         about = [p + m for p, m in zip(pivot, d)]
         t = [a + r for a, r in zip(about, move_point((tilt, (0.0, 0.0, 0.0)), *[v - a for v, a in zip(t, about)]))]
         q, t = q_mul(tilt, q), tuple(t)
@@ -798,33 +999,76 @@ class Plumb:
     MAX_S = 20         # the last so many seconds are kept
     ONCE_S = 15        # and so many are read for levelling a new instance in one go
     SPEED_S = 0.5      # the speed is taken over this much of the track
+    HALF_SPEED_S = 0.15  # continuous levelling: either side of each IMU window endpoint
+    POSE_AGE_S = 0.4
+    PENDING_S = 0.25   # wait for a newer pose, never extend POSE_AGE_S
 
     def __init__(self, t0):
         self.t0 = t0
         self.rows = []     # a second each: [first t, last t, sum x, sum y, sum z, samples, speed at first t]
         self.track = collections.deque()   # (t, x, y, z) of the poses of the last MAX_S seconds
         self.v = None      # m/s along x and y, by them
+        self.pending = collections.deque(maxlen=64)  # about 50 samples at 200 Hz
+        self.level_due = None
+        self.first_level = True
+        self._centered_cache = None
 
     def add_pose(self, t, x, y, z=0.0):
         track = self.track
-        if track and not 0 < t - track[-1][0] < 0.4:
+        if track and not 0 < t - track[-1][0] < self.POSE_AGE_S:
             track.clear()   # poses lost: no speed across that, and nothing averaged across it
             self.rows.clear()
+            self.pending.clear()
             self.v = None
+            self.level_due = None
+            self.first_level = True
+            self._centered_cache = None
         track.append((t, x, y, z))
         while t - track[0][0] > self.MAX_S + 1.0:
             track.popleft()
-        was = self.where(t - self.SPEED_S)
+        target = t - self.SPEED_S
+        # At 10 Hz the last pose at or before the half-second mark is
+        # usually five or six samples back. Check the timestamps before
+        # taking that shortcut; gaps and other rates still use where().
+        if len(track) >= 7 and track[-7][0] <= target < track[-5][0]:
+            was = track[-6] if track[-6][0] <= target else track[-7]
+        else:
+            was = self.where(target)
         dt = t - was[0]
         if 0.6 * self.SPEED_S <= dt <= 1.5 * self.SPEED_S:
             self.v = ((x - was[1]) / dt, (y - was[2]) / dt)
 
+    def defer(self, t, gyro_q, ax, ay, az):
+        """Keep the gyro orientation at sample time, not at eventual delivery."""
+        while self.pending and t - self.pending[0][0] > self.PENDING_S:
+            self.pending.popleft()
+        self.pending.append((t, gyro_q, ax, ay, az))
+
+    def catch_up(self, anchor, imu_t):
+        """Use a late pose only for samples it precedes and still covers."""
+        stamp, offset = anchor
+        while self.pending:
+            t, gyro_q, ax, ay, az = self.pending[0]
+            if t - stamp >= self.POSE_AGE_S:
+                break  # a newer pose may cover this and the rest
+            self.pending.popleft()
+            if (t >= stamp and 0 <= imu_t - t <= self.PENDING_S
+                    and (not self.rows or t > self.rows[-1][1])):
+                self.add(t, q_mul(offset, gyro_q), ax, ay, az)
+
     def where(self, t):
         """(t, x, y, z) of the last pose at or before t, or of the oldest kept."""
         track = self.track
-        for i in range(len(track) - 1, -1, -1):
-            if track[i][0] <= t:
-                return track[i]
+        # Speed samples are usually only five poses back. For the much older
+        # tilt pivot, bisect rather than walking half the window.
+        if len(track) > 8 and t < track[-8][0]:
+            i = bisect.bisect_left(track, (t,))
+            if i and track[i][0] != t:
+                i -= 1
+            return track[i]
+        for row in reversed(track):
+            if row[0] <= t:
+                return row
         return track[0]
 
     def add(self, t, q, ax, ay, az):
@@ -835,7 +1079,7 @@ class Plumb:
         if not rows or t - rows[-1][0] >= 1.0:
             rows.append([t, t, 0.0, 0.0, 0.0, 0, self.v])
             del rows[:-self.MAX_S]
-        x, y, z = move_point((q, (0.0, 0.0, 0.0)), ax, ay, az)
+        x, y, z = q_rotate(q, ax, ay, az)
         row = rows[-1]
         row[1] = t
         row[2] += x
@@ -843,23 +1087,76 @@ class Plumb:
         row[4] += z
         row[5] += 1
 
-    def slope(self, last=ONCE_S, least=MIN_S):
+    def _xy_at(self, t):
+        """Interpolate within the continuous pose history; the caller checks coverage."""
+        i = bisect.bisect_left(self.track, (t,))
+        b = self.track[i]
+        if b[0] == t:
+            return b[1:3]
+        a = self.track[i-1]
+        u = (t - a[0]) / (b[0] - a[0])
+        return a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2])
+
+    def _centered_speed(self, t):
+        half = self.HALF_SPEED_S
+        x0, y0 = self._xy_at(t - half)
+        x1, y1 = self._xy_at(t + half)
+        return (x1 - x0) / (2 * half), (y1 - y0) / (2 * half)
+
+    def _centered_end(self):
+        # A trailing speed belongs to an earlier time. In a turn the
+        # mismatch looks like tilt. Use the newest IMU row with poses
+        # on both sides of its endpoint.
+        end = len(self.rows)
+        while end and self.rows[end-1][1] + self.HALF_SPEED_S > self.track[-1][0]:
+            end -= 1
+        return end
+
+    def has_level_window(self):
+        """Check time coverage only; slope still checks sample density and gravity."""
+        end = self._centered_end()
+        return end > 0 and self.rows[end-1][1] - self.rows[0][0] >= LEVEL_MIN_S
+
+    def slope(self, last=ONCE_S, least=MIN_S, *, centered=False):
         """Which way is up, over the last so many seconds: (along x, along y,
         when), the first two m/m, how much the frame's points have to rise
         for it to be level, the third the middle of the time that was read
         over. None if less than `least` seconds were seen."""
-        rows = self.rows[-last - 1:]
-        if not rows or self.v is None:
+        if not self.rows or self.v is None:
             return None
-        seconds = rows[-1][1] - rows[0][0]
+        end = self._centered_end() if centered else len(self.rows)
+        if not end:
+            return None
+        start = max(0, end - last - 1)
+        first, final = self.rows[start], self.rows[end-1]
+        seconds = final[1] - first[0]
+        if seconds < least:
+            return None
+        if centered:
+            if first[0] - self.HALF_SPEED_S < self.track[0][0]:
+                return None
+            # Appending poses cannot change bracketed speeds. IMU rows only
+            # grow at the tail; include its count for late additions. Cache
+            # the raw slope, never its projection through the changing map.
+            key = (first[0], final[1], final[5])
+            if self._centered_cache is not None and self._centered_cache[0] == key:
+                return self._centered_cache[1]
+        rows = self.rows[start:end]
         n = sum(r[5] for r in rows)
-        if seconds < least or n < 50 * seconds:
+        if n < 50 * seconds:
             return None
-        v0 = rows[0][6]
-        x = sum(r[2] for r in rows) / n - (self.v[0] - v0[0]) / seconds
-        y = sum(r[3] for r in rows) / n - (self.v[1] - v0[1]) / seconds
+        if centered:
+            v0 = self._centered_speed(rows[0][0])
+            v1 = self._centered_speed(rows[-1][1])
+        else:
+            v0, v1 = rows[0][6], self.v
+        x = sum(r[2] for r in rows) / n - (v1[0] - v0[0]) / seconds
+        y = sum(r[3] for r in rows) / n - (v1[1] - v0[1]) / seconds
         z = sum(r[4] for r in rows) / n
-        return (x / z, y / z, (rows[0][0] + rows[-1][1]) / 2) if z > 0.5 * G else None
+        result = (x / z, y / z, (first[0] + final[1]) / 2) if z > 0.5 * G else None
+        if centered:
+            self._centered_cache = key, result
+        return result
 
 
 class Climb:
@@ -929,8 +1226,14 @@ class Climb:
         """Point-LIO's height at t, map frame."""
         dt = t - self.pose_t if self.pose_t is not None else -1.0
         self.pose_t, self.pose_z = t, z
-        had = next((h for ts, h in reversed(self.was) if ts <= t), None) if self.z is not None else None
-        if had is None or not 0.0 < dt < 0.5 or abs(z - had) > 0.5:
+        had = None
+        if self.z is not None and 0.0 < dt < 0.5:
+            # add() stops tracking on time reversal. Include the last sample
+            # at exactly t, even if several samples share that timestamp.
+            i = bisect.bisect_right(self.was, (t, math.inf))
+            if i:
+                had = self.was[i - 1][1]
+        if had is None or abs(z - had) > 0.5:
             self.z, self.v, self.off_t = z, 0.0, t
             self.was.clear()
             return
@@ -1593,6 +1896,15 @@ class RideLog:
             if self.t0 is None:
                 self.t0 = t
                 self.f.write("# t0=%.3f\n" % t)
+            # At 200 Hz, format the six numeric IMU fields in one pass.
+            if kind == "i" and len(vals) == 6:
+                try:
+                    line = "i,%.4f,%.6g,%.6g,%.6g,%.6g,%.6g,%.6g\n" % ((t - self.t0,) + vals)
+                except TypeError:
+                    pass  # Preserve preformatted strings in the generic writer below.
+                else:
+                    self.f.write(line)
+                    return
             self.f.write("%s,%.4f,%s\n" % (kind, t - self.t0, ",".join(
                 v if isinstance(v, str) else "%.6g" % v for v in vals)))
         except OSError:
@@ -1635,6 +1947,8 @@ class MapFrame:
         self.watch_z = None    # watch mode: Point-LIO's height when a ride began
         self.raw_xy = None     # Point-LIO's own position, for scan_reach
         self.reach = None      # of the last scan
+        self.reach_t = None
+        self.open_revisit = None  # allocated only while recording an open walk
         self.q_hist = collections.deque()   # (t, orientation with the gyro's turn taken off, how far the lidar reached)
         self.boot = int(time.time())
         self.gen = 0
@@ -1699,16 +2013,17 @@ class MapFrame:
         self.shake = Shake()
         self.joins = 0         # restarts carried over that were not for a lift
         self.last = None       # last pose from Point-LIO, in the map frame
-        self.z_out = None      # last height published
+        self.z_out = None      # height before the short, output-only landing correction
         self.z_hist = collections.deque()
         self.gyro = Gyro()
         self.car = CarWalls()
         self.scan_type = None  # what comes on SCAN_TOPIC, once seen
         self.inst = 0          # which Point-LIO instance of this map is running: counted as their frames are tied
         self.up = None         # Plumb of the Point-LIO instance now running
+        self._up_projection = None
         self.climb = Climb()
         self.raw_off = None    # (t, its last orientation with the gyro's turn taken off)
-        self.level_t = 0.0     # when the frame was last tilted on (_keep_level),
+        self.level_t = 0.0     # sensor time of the last continuous levelling attempt
         self.leaned = [0.0, 0.0, 0.0, 0.0]   # by how much since the start: x, y; and as last logged
         self.imu_t = None
         self.imu_scale = None
@@ -1736,6 +2051,9 @@ class MapFrame:
         previous = self.fusion
         self.fusion = Fusion()
         self.open_height.break_walk()
+        self.open_revisit = self.reach_t = None
+        if self.leaving:
+            self.leaving.pop("settle", None)
         self.boarding = self.shaft = None
         self.distant = None
         if event == "gap":
@@ -1758,7 +2076,8 @@ class MapFrame:
             self.smoke["pdr"].stop = "imu"
         if event == "reset":
             # A new sensor epoch. Absolute times in the old epoch must
-            # neither inhibit new steps nor keep a lift in progress.
+            # not block levelling, inhibit new steps or keep a lift in progress.
+            self.level_t = 0.0
             self.paces.last = -1e9
             self.gyro.hist.clear()
             self.return_height = ReturnHeight()
@@ -1771,31 +2090,37 @@ class MapFrame:
     def on_imu(self, msg):
         a, w = msg.linear_acceleration, msg.angular_velocity
         t = msg.header.stamp.to_sec()
-        if not all(map(math.isfinite, (a.x, a.y, a.z, w.x, w.y, w.z))):
+        ax, ay, az = a.x, a.y, a.z
+        wx, wy, wz = w.x, w.y, w.z
+        if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)
+                and math.isfinite(wx) and math.isfinite(wy) and math.isfinite(wz)):
             return
         with self.lock:
             event = self.imu_clock.accept(t, time.monotonic())
             if not event:
                 return
+            magnitude = math.sqrt(ax * ax + ay * ay + az * az)
             if self.imu_scale is None:
                 # Livox reports g, most other drivers m/s².
                 if event != "ok":
                     self._norms.clear()
-                self._norms.append(math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
+                self._norms.append(magnitude)
                 if len(self._norms) < 100:
                     return
                 self.imu_scale = G if sum(self._norms) / len(self._norms) < 3.0 else 1.0
             if event != "ok":
                 self._imu_break(t, event)
             self.imu_t = t
-            self.gyro.add(t, w.x, w.y, w.z)
+            self.gyro.add(t, wx, wy, wz)
             k = self.imu_scale
-            self.shake.add(k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
+            accel = k * magnitude
+            ax, ay, az = ax * k, ay * k, az * k
+            self.shake.add(accel)
             steps, walked = self.paces.n, self.paces.m
-            self.paces.add(t, k * math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
+            self.paces.add(t, accel)
             if self.smoke and self.smoke["phase"] == "blind" and self.smoke.get("pdr"):
                 pdr = self.smoke["pdr"]
-                pdr.add(t, (a.x*k, a.y*k, a.z*k), (w.x, w.y, w.z), self.paces.m - walked)
+                pdr.add(t, (ax, ay, az), (wx, wy, wz), self.paces.m - walked)
             if self.paces.n != steps:
                 self.pace.step(t, self.shake.now)
             self.pace_due -= 1
@@ -1812,26 +2137,33 @@ class MapFrame:
                     self.way_hint = hint = None
                 said.twist.angular.y = hint[1] if hint else NO_HINT
                 self.pub_pace.publish(said)
-            self.car.add_imu(a.x * k, a.y * k, a.z * k)
-            if self.up and self.raw_off and 0.0 <= t - self.raw_off[0] < 0.4:
-                # The latest pose, turned on by the gyro to this sample.
-                self.up.add(t, q_mul(self.raw_off[1], self.gyro.q), a.x * k, a.y * k, a.z * k)
+            self.car.add_imu(ax, ay, az)
+            if self.up and self.raw_off:
+                age = t - self.raw_off[0]
+                if 0.0 <= age < Plumb.POSE_AGE_S:
+                    # The latest pose, turned on by the gyro to this sample.
+                    self.up.add(t, q_mul(self.raw_off[1], self.gyro.q), ax, ay, az)
+                elif age >= Plumb.POSE_AGE_S and self._can_defer_level():
+                    self.up.defer(t, self.gyro.q, ax, ay, az)
             b = self.bridge
             ref = b["q"] if b else self.last["off"] if self.last else None
             if ref is not None:
                 # Which way the device is turned now: the last pose's, carried on by the gyro.
-                x, y, z = move_point((q_mul(ref, self.gyro.q), (0.0, 0.0, 0.0)), a.x * k, a.y * k, a.z * k)
-                if not (b and b["ride"]):
-                    self.climb.add(t, z)
-                if b:
+                orientation = q_mul(ref, self.gyro.q)
+                if not b:
+                    self.climb.add(t, q_vertical(orientation, ax, ay, az))
+                else:
+                    x, y, z = q_rotate(orientation, ax, ay, az)
+                    if not b["ride"]:
+                        self.climb.add(t, z)
                     # And which way is up, as the held pose has it (_held_up).
                     up = b["up"]
                     if not up[5]:
                         up[0] = t
                     up[1], up[2], up[3], up[4], up[5] = t, up[2] + x, up[3] + y, up[4] + z, up[5] + 1
             if self.log:
-                self.log.row("i", t, a.x * k, a.y * k, a.z * k, w.x, w.y, w.z)
-            for kind, val in self.det.add_imu(t, a.x * k, a.y * k, a.z * k, w.x, w.y, w.z):
+                self.log.row("i", t, ax, ay, az, wx, wy, wz)
+            for kind, val in self.det.add_imu(t, ax, ay, az, wx, wy, wz):
                 if self.log:
                     shown = val - self.log.t0 if kind == "start" else val  # the log's clock
                     self.log.row("e", t, kind, shown if isinstance(shown, str) else "%.3f" % shown)
@@ -1843,6 +2175,11 @@ class MapFrame:
                     self._ride_started(val)
                 elif kind == "stop":
                     rospy.logwarn("[map-frame] lift stopped: %+.2f m", val)
+                    # Only a confirmed stop with live odometry in the car. A late
+                    # detection, an aborted ride or a held pose has its own path.
+                    if (self.ride_z0 is not None and not self.bridge and self.leaving and self.leaving["car"]
+                            and self.z_out is not None and self.raw_speed < 0.15):
+                        self.leaving["settle"] = (t, self.z_out)
                     self._ride_ended(val)
                 elif kind == "late":
                     self._rode_unseen(val)
@@ -1872,8 +2209,11 @@ class MapFrame:
         """Only the live filter measurement, never the restart extrapolation
         or stride learning. In watch mode the original tuple leaves unchanged."""
         base = self._pace_at(t)
-        if (ADAPTIVE_PACE not in ("watch", "true") or not self._in_tunnel(t)
-                or self.smoke or self.sight.blind or self.bridge or self.ride_z0 is not None):
+        # In watch mode only the f2 log consumes the proposed update.
+        if ADAPTIVE_PACE != "true" and not (ADAPTIVE_PACE == "watch" and self.log):
+            return base
+        if (not self._in_tunnel(t) or self.smoke or self.sight.blind
+                or self.bridge or self.ride_z0 is not None):
             return base
         speed, sigma, most = base
         gait = self.pace.gait(t, self.shake.now, speed)
@@ -1887,6 +2227,27 @@ class MapFrame:
         if ADAPTIVE_PACE == "true":
             return update.speed, update.sigma, most
         return base
+
+    def _log_open_revisit(self, stamp, raw, height):
+        """Log a cross-check only. Never set OpenHeight.risk or change the map."""
+        t = self.imu_t
+        if (t is None or not -.1 <= t-stamp < .5 or self.bridge or self.lost
+                or self.smoke or self.ride_z0 is not None or self.late_step or self.leaving
+                or self.refit or self.fresh or self.sight.blind or self.fusion.view_state != "clear"):
+            self.open_revisit = None
+            return
+        geom = self.fusion.geom_t
+        eligible = (self.reach_t is not None and 0 <= t-self.reach_t < .5
+                    and self.reach is not None and 11 <= self.reach <= REACH_MAX_M
+                    and geom is not None and -.2 <= t-geom < 1.2 and self.fusion.vertical
+                    and not self._in_tunnel(t))
+        if self.open_revisit is None:
+            if not eligible:
+                return
+            self.open_revisit = OpenRevisit()
+        row = self.open_revisit.add(stamp, raw, q_matrix(self.T[0])[2], height, eligible)
+        if row is not None:
+            self.log.row("open_z1", stamp, self.frame, self.inst, *row)
 
     def _tunnel_height(self, stamp, raw):
         """Translate poses and clouds together. Never feed the correction
@@ -1959,6 +2320,11 @@ class MapFrame:
             q = (self.raw_q if self.bridge is None and self.smoke is None and self.fusion.view_state == "clear"
                  else None)
             fusion = self.fusion
+            # A rejected or still-settling pose may have updated raw_q
+            # without a corresponding gyro anchor. Never mix the two.
+            if (q is not None and self.ride_z0 is None and self.raw_off and self.raw_trail
+                    and self.raw_off[0] == self.raw_trail[-1][0]):
+                q = self.gyro.scan_orientation(self.raw_off[0], q, stamp + .05)
             # Match at mid-scan; use only rotation, not the position
             # estimated using the very steps we are checking.
             match = (q is not None and self.tunnel.inside and self.ride_z0 is None
@@ -2012,6 +2378,9 @@ class MapFrame:
             elif was and not self.tunnel.inside:
                 rospy.loginfo("[map-frame] out of the tunnel: the lidar holds the pose all round again")
 
+    def _needs_visibility(self):
+        return TRANSIENT_GUARD == "true" or (TRANSIENT_GUARD == "watch" and bool(self.log))
+
     def on_scan(self, msg):
         """The lidar's own scans: whether it sees anything at all (Sight),
         and the walls of a lift car (CarWalls), Point-LIO's being no use
@@ -2024,14 +2393,17 @@ class MapFrame:
         if not self.scan_type.endswith("/CustomMsg"):
             return
         try:
-            stamp, xyz, reflectivity = livox_xyz(msg._buff, reflectivity=True)
+            stamp, xyz, reflectivity, (far, distant) = _livox_scan(
+                msg._buff, count_distant=self._needs_visibility())
         except (struct.error, ValueError):
             return
-        far, distant = range_counts(xyz)
         with self.lock:
             if self.sight.t == stamp:
                 return
-            if TRANSIENT_GUARD == "true" or (TRANSIENT_GUARD == "watch" and self.log):
+            if self._needs_visibility():
+                # Recording can start while the scan is decoded outside the lock.
+                if distant is None:
+                    distant = range_counts(xyz)[1]
                 state = self.fusion.visibility(stamp, far, distant, TRANSIENT_GUARD == "true")
                 if state != "clear" and self.wall_history.scans:
                     self.wall_history = WallHistory()
@@ -2098,6 +2470,7 @@ class MapFrame:
     def _ride_started(self, t0):
         if self.last is None or self.bridge:
             return
+        self.open_revisit = self.reach_t = None
         self.return_height = ReturnHeight()
         self._smoke_left("a lift ride began")
         self._car_seen()
@@ -2188,6 +2561,7 @@ class MapFrame:
         tunnel = self.tunnel.inside
         if tunnel:
             v = self._by_steps(last, v)
+        self.open_revisit = self.reach_t = None
         self.bridge = {
             "x": last["x"], "y": last["y"], "z": last["z"],
             "q": last["off"], "q_t": None,
@@ -2299,13 +2673,19 @@ class MapFrame:
         So such a pose is not passed on and nothing is learnt from it, and
         Point-LIO is restarted from the last one that was a pose.
         """
-        if not all(map(math.isfinite, (stamp, p.x, p.y, p.z) + q)):
+        x, y, z, w = q
+        px, py, pz = p.x, p.y, p.z
+        if not all(map(math.isfinite, (stamp, px, py, pz, x, y, z, w))):
             return "is not a number"
-        if abs(math.fsum(c * c for c in q) - 1.0) > 0.1:
+        try:
+            norm_sq = math.fsum((x * x, y * y, z * z, w * w))
+        except OverflowError:
+            # Finite but corrupt components can overflow even in the sum.
+            norm_sq = math.inf
+        if abs(norm_sq - 1.0) > 0.1:
             return "has an orientation that is none"
-        far = max(abs(p.x), abs(p.y), abs(p.z))
-        if far > MAX_RANGE:
-            return "is %.3g m from where its map began" % far
+        if abs(px) > MAX_RANGE or abs(py) > MAX_RANGE or abs(pz) > MAX_RANGE:
+            return "is %.3g m from where its map began" % max(abs(px), abs(py), abs(pz))
         if self.raw_trail and stamp < self.raw_trail[-1][0] - STAMP_BACK_S:
             return "is stamped %.1f s before the one before it" % (self.raw_trail[-1][0] - stamp)
         return None
@@ -2339,13 +2719,17 @@ class MapFrame:
         it), the pose leaves at hundreds of m/s and does not come back; one
         started in mid-walk has left slowly, gaining 0.75 m/s²."""
         trail = self.raw_trail
-        trail.append((stamp, p.x, p.y, p.z))
-        while trail[0][0] < stamp - RUN_WINDOW_S - 0.05:
+        x, y, z = p.x, p.y, p.z
+        trail.append((stamp, x, y, z))
+        cutoff = stamp - RUN_WINDOW_S - 0.05
+        while trail[0][0] < cutoff:
             trail.popleft()
-        self.raw_speed = 0.0
-        if stamp - trail[0][0] < 0.6 * RUN_WINDOW_S:
+        t, x0, y0, z0 = trail[0]
+        dt = stamp - t
+        if dt < 0.6 * RUN_WINDOW_S:
+            self.raw_speed = 0.0
             return None
-        self.raw_speed = v = math.dist(trail[0][1:], trail[-1][1:]) / (stamp - trail[0][0])
+        self.raw_speed = v = math.hypot(x - x0, y - y0, z - z0) / dt
         if v <= SLOW_RUN * MAX_SPEED:
             self.fast_t = None
             return None
@@ -2468,6 +2852,7 @@ class MapFrame:
     def _smoke_bridge(self, now):
         """The pose held through smoke (self.smoke), as one held while Point-LIO restarts (self.bridge)."""
         sm = self.smoke
+        self.open_revisit = self.reach_t = None
         self.bridge = {
             "x": sm["x"], "y": sm["y"], "z": sm["z"], "q": sm["q"], "q_t": None,
             "stamp": sm["stamp"], "child": sm["child"], "mono": sm["mono"],
@@ -2835,11 +3220,23 @@ class MapFrame:
             if since is None:
                 since = t0   # a Point-LIO still settling (_hold): the heading it was tied with
         else:
-            before = [h for h in self.q_hist if h[0] <= t0] or list(self.q_hist)
-            outside = [h for h in before if h[2] > self.out_m and h[0] >= t0 - BEFORE_CAR_S]
-            if not (outside or before):
-                return now, last["stamp"].to_sec()
-            t, q, _ = (outside or before)[-1]
+            # Walk back only to the last outside pose, keeping the last pre-ride pose as fallback.
+            cutoff = t0 - BEFORE_CAR_S
+            chosen = None
+            for h in reversed(self.q_hist):
+                if h[0] <= t0:
+                    if chosen is None:
+                        chosen = h
+                    if h[2] > self.out_m and h[0] >= cutoff:
+                        chosen = h
+                        break
+            if chosen is None:
+                # History began after the ride: apply the same preference to all available poses.
+                if not self.q_hist:
+                    return now, last["stamp"].to_sec()
+                chosen = next((h for h in reversed(self.q_hist)
+                               if h[2] > self.out_m and h[0] >= cutoff), self.q_hist[-1])
+            t, q, _ = chosen
             since = t
         # Both have the gyro taken off, so they differ by what Point-LIO turned
         # and the gyro did not. Only its part about the vertical is undone.
@@ -3086,6 +3483,21 @@ class MapFrame:
         self.z_out = z
         return z
 
+    def _landing_output(self, stamp, z):
+        """Ease only the displayed stop correction, never the map or the next ride's origin."""
+        stop, previous = self.leaving.pop("settle")
+        t = self.imu_t
+        step = LATE_STEP_M[1]
+        # Do not chase a moving wearer or conceal a larger relocation.
+        if (t is not None and 0 <= t - stop < LANDING_SETTLE_S and -.1 <= t - stamp < .5
+                and self.reach_t is not None and 0 <= t - self.reach_t < .5
+                and self.reach is not None and 0 < self.reach <= self.out_m
+                and self.raw_speed < 0.15 and not self.sight.blind and not self.smoke
+                and step < abs(z - previous) <= 5 * step):
+            z = previous + math.copysign(step, z - previous)
+            self.leaving["settle"] = (stop, z)
+        return z
+
     # ── Point-LIO odometry ───────────────────────────────────────────
 
     def _learn_stride(self, stamp, p, q, fast, discontinuity):
@@ -3122,6 +3534,7 @@ class MapFrame:
         with self.lock:
             restarted = self.raw_seq is not None and seq < self.raw_seq
             if restarted:
+                self.open_revisit = self.reach_t = None
                 self.gyro.forget()
                 self.raw_trail.clear()
                 self.fast_t = None
@@ -3249,12 +3662,21 @@ class MapFrame:
                 self._new_map("Point-LIO restarted")
 
             outside = (self.reach or 0.0) > self.out_m
-            if outside:
-                self.gyro.learn(stamp, q)   # in a lift car Point-LIO's heading is not to be learnt from
+            # Do not learn from the car. Under the callback lock both raw
+            # and map offsets use the same gyro sample, even if T changes.
+            gyro_q = self.gyro.learn(stamp, q) if outside else self.gyro.at(stamp)
+            gyro_inv = q_inv(gyro_q)
             if self.up is None:
                 self.up = Plumb(stamp)
             self.up.add_pose(stamp, p.x, p.y, p.z)
-            self.raw_off = (stamp, q_mul(q, q_inv(self.gyro.at(stamp))))
+            self.raw_off = (stamp, q_mul(q, gyro_inv))
+            if self.up.pending:
+                if (self._can_defer_level() and not (fast or skipped or restarted or b)
+                        and self.gyro.hist and self.gyro.hist[0][0] <= stamp <= self.gyro.hist[-1][0]
+                        and (self.gyro.lost_t is None or stamp >= self.gyro.lost_t)):
+                    self.up.catch_up(self.raw_off, self.imu_t)
+                else:
+                    self.up.pending.clear()
             if self.fresh_due:
                 # Scans are kept back only if the device is carried at a walk: lying still, the map is level.
                 self.fresh_due = False
@@ -3270,16 +3692,19 @@ class MapFrame:
             elif self.fresh:
                 if stamp - self.fresh["t"] >= NEW_LEVEL_S:
                     held_back = self._begun()
-            elif (KEEP_LEVEL and stamp - self.level_t >= LEVEL_EVERY_S
-                  and not (self.refit and self.refit.get("matching"))):
+            elif KEEP_LEVEL and not (self.refit and self.refit.get("matching")):
                 # While scans are held back to be fitted too (self.refit): see _keep_level.
                 # Only defer the tilt during the actual search, not while collecting scans.
-                self.level_t = stamp
-                self._keep_level()
+                self._maybe_keep_level(stamp)
             self._tunnel_height(stamp, (p.x, p.y, p.z))
             x, y, z = move_point(self.T, p.x, p.y, p.z)
+            if self.log and KEEP_LEVEL:
+                if fast or skipped or restarted or b:
+                    self.open_revisit = self.reach_t = None
+                else:
+                    self._log_open_revisit(stamp, (p.x, p.y, p.z), z)
             q = q_mul(self.T[0], q)
-            off = q_mul(q, q_inv(self.gyro.at(stamp)))   # now, while the gyro's sample of then is still kept
+            off = q_mul(q, gyro_inv)
             self.q_hist.append((stamp, off, self.reach or 0.0))
             while self.q_hist[0][0] < stamp - BEFORE_CAR_S - 10.0:
                 self.q_hist.popleft()
@@ -3302,14 +3727,16 @@ class MapFrame:
             if self.imu_t is not None:
                 self.det.add_pose(self.imu_t, x, y, z)
             z = self._height(z)
-            said = (x, y, z)
             if self.smoke:
                 # Until its map is found in the one drawn before, where this instance has the device says
                 # nothing of where it is: the pose held goes out, turned as the device is.
                 sm = self.smoke
-                said = (sm["x"], sm["y"], sm["z"])
+                x, y = sm["x"], sm["y"]
                 z = self.z_out = sm["z"]
             self._remember_z(z)
+            if self.leaving and "settle" in self.leaving:
+                z = self._landing_output(stamp, z)
+            said = (x, y, z)
             if self.log and self.imu_t is not None:
                 self.log.row("o", self.imu_t, said[0], said[1], self.last["z"], z)
             msg.header.frame_id = self.frame
@@ -3404,23 +3831,35 @@ class MapFrame:
                 return self._joined(lv, raw_xyz)   # as tied: its walls would fit anywhere
             self._level(lv["tied"])
 
-    def _up_in_map(self, *window):
+    def _up_in_map(self, *window, centered=False):
         """Which way is up in the map frame as it now is: (along x, along y,
         degrees off the frame's own up, when it was read), or None."""
-        got = self.up.slope(*window) if self.up else None
+        got = self.up.slope(*window, centered=centered) if self.up else None
         if got is None:
             return None
-        x, y, z = move_point((self.T[0], (0.0, 0.0, 0.0)), got[0], got[1], 1.0)
+        # Both inputs are immutable tuples. A tilt changes the rotation even
+        # when Plumb returns the same slope; translation never affects gravity.
+        q = self.T[0]
+        previous = self._up_projection
+        if previous is not None and previous[0] is got and previous[1] is q:
+            return previous[2]
+        x, y, z = q_rotate(q, got[0], got[1], 1.0)
         # A sideways or inverted tie has no usable upward slope. In
         # particular, a negative z must not bypass the positive tilt limit.
-        if z <= 1e-9 or not all(map(math.isfinite, (x, y, z))):
+        if not (z > 1e-9 and math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
             return None
-        return (x / z, y / z, math.degrees(math.atan2(math.hypot(x, y), z)), got[2])
+        result = (x / z, y / z, math.degrees(math.atan2(math.hypot(x, y), z)), got[2])
+        self._up_projection = got, q, result
+        return result
 
     def _tilt(self, slope, pivot):
         """Tilt the frame about pivot (map frame) so that what lies along x and y rises by slope."""
-        move = shift_frame(IDENTITY, 0.0, pivot, (0.0, 0.0, 0.0), slope)
-        self.T = (q_mul(move[0], self.T[0]), move_point(move, *self.T[1]))
+        tilt = _tilt_rotation(slope) or IDENTITY[0]
+        # No yaw or shift: the translation p + R(-p) keeps the pivot fixed.
+        x, y, z = pivot
+        dx, dy, dz = q_rotate(tilt, -x, -y, -z)
+        move = (tilt, (x + dx, y + dy, z + dz))
+        self.T = (q_mul(tilt, self.T[0]), move_point(move, *self.T[1]))
         self.leaned[0] += slope[0]
         self.leaned[1] += slope[1]
 
@@ -3505,7 +3944,28 @@ class MapFrame:
         xyz = thin(np.concatenate(fr["clouds"]))
         return xyz @ np.asarray(q_matrix(self.T[0]), np.float32).T + np.asarray(self.T[1], np.float32)
 
-    def _keep_level(self):
+    def _can_defer_level(self):
+        # Only continuous mapping. Never replay samples into a new tie or lift.
+        return (KEEP_LEVEL and self.ride_z0 is None and not self.leaving and not self.fresh
+                and not self.bridge and not self.smoke and not self.lost)
+
+    def _maybe_keep_level(self, stamp):
+        due = self.up.level_due
+        if due is not None and stamp < due:
+            return
+        if not self.up.has_level_window():
+            self.up.level_due = None
+            self.up.first_level = True
+            return
+        # Follow the sensor clock, not the arrival of each slightly late pose.
+        # Never replay missed ticks or build up a large tilt while held.
+        tick = due if due is not None and stamp - due < LEVEL_EVERY_S else stamp
+        self.up.level_due = tick + LEVEL_EVERY_S
+        elapsed = min(stamp - self.level_t, 2 * LEVEL_EVERY_S)
+        self.level_t = stamp
+        self._keep_level(LEVEL_STEP_DEG if self.up.first_level else LEVEL_RATE_DEG_S * elapsed)
+
+    def _keep_level(self, max_step_deg=LEVEL_STEP_DEG):
         """Point-LIO's map leans as it goes; tilt the frame on by as much, so
         that what is drawn from here on is level and the height is counted
         along the real vertical.
@@ -3563,11 +4023,16 @@ class MapFrame:
         straight on are. What is read is 16 s' worth, so a lean that young is
         followed part of the way only.
         """
-        up = self._up_in_map(LEVEL_WINDOW_S, 0.8 * LEVEL_WINDOW_S)
+        up = self._up_in_map(LEVEL_WINDOW_S, LEVEL_MIN_S, centered=True)
         if up is None or up[2] > LEVEL_MAX_DEG:
             return
-        most = math.tan(math.radians(LEVEL_STEP_DEG))
-        k = min(1.0, most / max(math.hypot(up[0], up[1]), 1e-9))
+        self.up.first_level = False
+        # Several ticks may share a fully corrected IMU row. Preserve the
+        # transform object too: background cloud work checks its identity.
+        if up[2] < 1e-7:
+            return
+        most = math.tan(math.radians(max_step_deg))
+        k = min(1.0, most / math.hypot(up[0], up[1]))
         self._tilt((up[0] * k, up[1] * k), move_point(self.T, *self.up.where(up[3])[1:]))
         said = math.degrees(math.atan(math.hypot(self.leaned[0] - self.leaned[2], self.leaned[1] - self.leaned[3])))
         if said >= 1.0:
@@ -4133,6 +4598,7 @@ class MapFrame:
         self.fusion = Fusion()
         self.wall_history = WallHistory()
         self.open_height = OpenHeight()
+        self.open_revisit = self.reach_t = None
         self.distant = None
         self.band_budget = 80000
         self.car = CarWalls()
@@ -4222,6 +4688,7 @@ class MapFrame:
         reach = scan_reach(msg, *at) if at else None
         with self.lock:
             self.reach = reach
+            self.reach_t = self.imu_t if reach is not None else None
             if reach is not None and self.imu_t is not None and not (self.bridge and self.bridge.get("glass")):
                 # (Not behind glass: the scans are laid where a Point-LIO has them that is not believed there.)
                 self.det.add_scan(self.imu_t, reach)
@@ -4348,6 +4815,7 @@ class MapFrame:
         else:
             with self.lock:
                 log, self.log = self.log, None
+                self.open_revisit = None
             log.close()
             rospy.loginfo("[map-frame] test data: recording stopped")
 

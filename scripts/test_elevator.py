@@ -541,6 +541,36 @@ def test_short_imu_loss_does_not_cut_braking_short():
     assert kinds(events) == ["start", "abort"] and events[-1][1] == "imu gap", events
 
 
+def test_idle_samples_still_update_the_rest_level_without_starting_a_push():
+    det = RideDetector()
+    for i in range(801):
+        assert det.add_imu(i / 200., 0., 0., G, 0., 0., 0.) == []
+    level = det._base
+    for i in range(801, 1001):
+        assert det.add_imu(i / 200., 0., 0., G + .04, 0., 0., 0.) == []
+    assert level < det._base < level + .04
+    assert det.state == "idle" and det.v == det.h == 0.
+
+
+def test_smoothing_keeps_real_and_interpolated_samples_at_the_cutoff():
+    det = RideDetector()
+    det._smooth(0., G + 1.)
+    det._fill.append((0., 2.))
+    mean, variance = det._smooth(det.BOX_S, G)
+    assert mean == 1. and variance == .25
+    assert det._smooth(det.BOX_S + 1e-9, G) == (0., 0.)
+    assert not det._fill and len(det._win) == 2
+
+
+def test_smoothing_clamps_roundoff_without_losing_small_positive_variances():
+    # Isolate the residual left by the running sum when the last large sample expires.
+    for residual in (-1e-16, 0.0, float("nan"), 1e-16, RideDetector.QUIET_MAX ** 2):
+        det = RideDetector()
+        det._sumsq = residual
+        mean, variance = det._smooth(0.0, G)
+        assert mean == 0.0 and variance == max(0.0, residual)
+
+
 def test_gap_fill_does_not_supply_quiet_samples_or_bridge_long_outages():
     def window(gap):
         det = RideDetector()
@@ -571,6 +601,26 @@ def test_ride_without_a_stop_ends_when_the_space_opens_up():
     assert events[1][2] < 12 + 1.5
 
 
+def test_open_space_needs_the_last_ten_post_start_scans():
+    det = RideDetector(car_max_m=4.0)
+    det._t_ride = 10.0
+    det.add_scan(10.0, 8.0)  # exactly at the start does not count
+    for i in range(det.OPEN_SCANS - 1):
+        det.add_scan(10.1 + i / 10, 7.0)
+    assert det._left_the_car(11.0) is None
+    det.add_scan(11.0, 6.0)  # must strictly exceed the threshold
+    for i in range(det.OPEN_SCANS - 1):
+        det.add_scan(11.1 + i / 10, 6.4 if i == 0 else 8.0)
+    assert det._left_the_car(12.0) is None
+    det.add_scan(9.9, 1.0)  # late pre-ride reading neither counts nor breaks the streak
+    det.add_scan(12.0, 7.0)
+    assert det._left_the_car(12.0) == "lidar reaches 6.4 m"
+    det.add_scan(12.1, 7.5)
+    assert det._left_the_car(12.1) == "lidar reaches 7.0 m"
+    det.add_scan(12.2, 1.2)
+    assert det._left_the_car(12.2) is None
+
+
 def test_a_recording_replays_to_the_same_verdict():
     import os
     import tempfile
@@ -585,6 +635,23 @@ def test_a_recording_replays_to_the_same_verdict():
         os.remove(f.name)
     assert [e[1] for e in now] == kinds(events) == ["start", "stop"]
     assert abs(now[1][2] - events[1][1]) < 0.05
+
+
+def test_replay_keeps_field_order_and_skips_incomplete_samples():
+    from io import StringIO
+    from unittest.mock import call, patch
+    import replay_ride
+
+    rows = StringIO("# t0=100\n\ni,0.1,1,2,3,4,5,6\no,0.2,7,8,9,10\n"
+                    "s,0.3,1.5\ne,0.4,start,0.100\ni,0.5,1,2,3,4,5\n"
+                    "s,bad,2\ni,0.6,1,2,3,4,5,6e-")
+    with patch("builtins.open", return_value=rows), patch.object(replay_ride, "RideDetector") as detector:
+        detector.return_value.add_imu.return_value = [("start", 0.1)]
+        seconds, now, then = replay_ride.replay("ride.csv")
+    assert detector.return_value.method_calls == [
+        call.add_imu(0.1, 1, 2, 3, 4, 5, 6), call.add_pose(0.2, 7, 8, 9), call.add_scan(0.3, 1.5)]
+    assert seconds == 0.6  # last readable timestamp, even when the sample was cut short
+    assert now == [(0.1, "start", 0.1)] and then == [(0.4, "start", "0.100")]
 
 
 if __name__ == "__main__":

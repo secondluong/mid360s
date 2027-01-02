@@ -5,7 +5,7 @@
 
 import math
 
-from pace import STRIDE_M, GaitProfile, Pace, Stride
+from pace import STRIDE_M, GaitProfile, Pace, Shake, Stride
 
 
 def walk(p, t, steps, gap):
@@ -13,6 +13,23 @@ def walk(p, t, steps, gap):
         t += gap
         p.step(t)
     return t
+
+
+def test_shake_reads_the_latest_window_even_after_skipping_samples():
+    shake = Shake()
+    assert shake.now == 0.0
+    shake.add(12.)
+    assert shake.now == 0.0
+    shake.add(8.)
+    assert shake.now == 2.0
+    for _ in range(Shake.N // 2):
+        shake.add(9.)
+        shake.add(11.)
+    assert shake.now == 1.0
+    assert shake.now == 1.0  # Repeated reads must not advance the window.
+    for _ in range(Shake.N):
+        shake.add(10.)
+    assert shake.now == 0.0
 
 
 def test_one_who_takes_no_step_stands():
@@ -32,6 +49,22 @@ def test_one_walking_goes_a_stride_a_step():
     assert abs(speed - 0.70 / 0.53) < 1e-9 and sigma == Pace.WALK_SIGMA and most == Pace.MOST
     p.stride = 0.60                 # learned meanwhile
     assert abs(p.say(t + 0.2, 2.0)[0] - 0.60 / 0.53) < 1e-9
+
+
+def test_period_rechecks_age_and_stride_between_steps_and_refreshes_on_new_steps():
+    p = Pace(.7)
+    t = walk(p, 10., p.KEPT_STEPS, .5)
+    assert p.period(t) == .5
+    p.stride = .6
+    assert p.say(t + .1, 2.)[0] == 1.2
+    assert p.period(t + 1.25) == .5
+    assert p.period(t + 1.251) is None
+    t = walk(p, t, p.KEPT_STEPS, .75)
+    assert p.period(t) == .75
+    assert p.say(1., 0.)[0] == -1.
+    assert p.period(1.) is None
+    t = walk(p, 1., p.WALK_STEPS, .625)
+    assert p.period(t) == .625
 
 
 def test_the_first_steps_and_the_last_say_no_more_than_that_he_is_on_foot():

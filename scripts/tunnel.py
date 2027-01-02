@@ -47,7 +47,9 @@ NEAR_M = 0.5      # nearer than this is the wearer
 def _cell_groups(xyz, cell):
     """Point-to-cell indices and counts, in the same x/y/z order as sorted keys."""
     axes = xyz.T if cell == 1.0 else xyz.T / cell
-    i, j, k = np.floor(axes).astype(np.int64, order="C")
+    # Cast after flooring (not truncating negative coordinates), without
+    # materializing another full scan of floating-point coordinates.
+    i, j, k = np.floor(axes, out=np.empty(axes.shape, dtype=np.int64), casting="unsafe")
     x0, y0, z0 = int(i.min()), int(j.min()), int(k.min())
     # Use Python ints for the volume check: a single distant return must
     # not overflow the product or turn a sparse scan into a huge array.
@@ -61,42 +63,119 @@ def _cell_groups(xyz, cell):
                                 return_inverse=True, return_counts=True)
         return inv, cnt
 
-    key = ((i - x0) * ny + (j - y0)) * nz + (k - z0)
-    if volume <= min(65536, 4 * len(xyz)):
-        counts = np.bincount(key)
-        occupied = np.flatnonzero(counts)
-        # Compact the holes once; the nine moment sums below still need
-        # only one entry per occupied cell.
-        index = np.empty(len(counts), dtype=np.intp)
-        index[occupied] = np.arange(len(occupied))
-        return index[key], counts[occupied]
+    # Large halls often span 50–100k cells. Bound both the absolute
+    # table size and the work per return; isolated outliers still sort.
+    if volume <= min(131072, 12 * len(xyz)):
+        # Shift the linear key once. With ny*nz <= 2**17 and each axis
+        # spanning at most 2**17 cells, this bound keeps even the
+        # unshifted products in int64. Rebase extreme scans first.
+        if max(abs(x0), abs(y0), abs(z0)) <= 1 << 40:
+            origin = (x0 * ny + y0) * nz + z0
+        else:
+            i -= x0
+            j -= y0
+            k -= z0
+            origin = 0
+        # Own the final key so all three integer rows can be released.
+        i *= ny
+        i += j
+        key = i * nz
+        key += k
+        key -= origin
+        del i, j, k, axes
+        # Only occupied cells need counts. Number them in key order;
+        # the volume cap keeps every label well within int32.
+        used = np.zeros(volume, dtype=bool)
+        used[key] = True
+        occupied = np.flatnonzero(used)
+        del used
+        labels = np.empty(volume, dtype=np.int32)
+        labels[occupied] = np.arange(len(occupied), dtype=np.int32)
+        # Every key was marked above, so no uninitialised slot is read.
+        del occupied
+        inv = labels[key]
+        del labels, key
+        inv = inv.astype(np.intp, copy=False)
+        return inv, np.bincount(inv)
 
     # Wide outdoor scans: keep memory proportional to the point count.
+    key = ((i - x0) * ny + (j - y0)) * nz + (k - z0)
+    del i, j, k, axes
     _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
     return inv, cnt
+
+
+def _plane_candidates(cov, cell):
+    """Reject only cells that cannot pass the two eigenvalue cutoffs."""
+    # A plane has w0 < flat <= wide < w1 <= w2. At either cutoff t,
+    # det(C - tI) = (w0-t)(w1-t)(w2-t) must therefore be negative.
+    flat = FLAT_M ** 2
+    span = (WIDE_M * cell) ** 2 - flat
+    a, b, c = (cov[:, i, i] - flat for i in range(3))
+    xy, xz, yz = cov[:, 0, 1], cov[:, 0, 2], cov[:, 1, 2]
+    minor = b*c - yz*yz
+    xy2, xz2 = xy*xy, xz*xz
+    det_flat = a*minor + 2*xy*xz*yz - c*xy2 - b*xz2
+    # Shift the same determinant by span, reusing its principal minors.
+    minors = minor + a*(b+c) - xy2 - xz2
+    det_wide = det_flat - span*(minors - span*(a+b+c-span))
+    # Each covariance entry scales as cell². Leave borderline cells
+    # to the original solver, including both strict threshold tests.
+    margin = 1e-10 * cell**6
+    return ~((det_flat > margin) | (det_wide > margin))
 
 
 def faces(xyz, cell=CELL, least=LEAST):
     """Which way the surfaces in a scan face: (n, 3) unit normals, one for
     each cell of `cell` m whose points, `least` or more, lie flat."""
+    return _faces(xyz, cell, least, overwrite_input=False)
+
+
+def _faces(xyz, cell, least, *, overwrite_input):
     if not len(xyz):
         return np.zeros((0, 3))
     inv, cnt = _cell_groups(xyz, cell)
-    ok = cnt >= least
-    if not ok.any():
+    eligible = np.flatnonzero(cnt >= least)
+    if not eligible.size:
         return np.zeros((0, 3))
     m = len(cnt)
+    # Convert once for the three means and six covariance entries.
+    # Divide the private sums directly to preserve rounding at the cutoffs.
+    cnt = cnt.astype(np.float64, copy=False)
     # Keep each coordinate contiguous for bincount. Centre each axis
     # separately, preserving the order of the original measurements.
     d = []
     for x in np.ascontiguousarray(xyz.T, dtype=np.float64):
-        mean = np.bincount(inv, x, m) / cnt
-        d.append(x - mean[inv])
-    cov = np.empty((m, 3, 3))
+        mean = np.bincount(inv, x, m)
+        mean /= cnt
+        # x can alias xyz. Only the private rotated scan is disposable.
+        if overwrite_input:
+            x -= mean[inv]
+            d.append(x)
+        else:
+            d.append(x - mean[inv])
+    # Keep the original cell labels for accumulation, but only build
+    # covariance matrices for cells with enough returns to fit a plane.
+    sizes = cnt[eligible]
+    cov = np.empty((len(eligible), 3, 3))
     for a in range(3):
-        for b in range(a, 3):
-            cov[:, a, b] = cov[:, b, a] = np.bincount(inv, d[a] * d[b], m) / cnt
-    w, v = np.linalg.eigh(cov[ok])
+        for b in range(a + 1, 3):
+            values = np.bincount(inv, d[a] * d[b], m)[eligible]
+            values /= sizes
+            cov[:, a, b] = cov[:, b, a] = values
+            del values
+        # All cross terms using this private centered axis are now complete.
+        np.square(d[a], out=d[a])
+        values = np.bincount(inv, d[a], m)[eligible]
+        values /= sizes
+        cov[:, a, a] = values
+        del values
+    del d, inv, cnt, eligible, sizes, mean, x
+    # Small batches cost less to solve directly. Keep unusual grid
+    # scales on the original path, especially where the cutoffs reverse.
+    if len(cov) >= 48 and 0.5 <= cell <= 2.0 and FLAT_M <= WIDE_M * cell:
+        cov = cov[_plane_candidates(cov, cell)]
+    w, v = np.linalg.eigh(cov)
     flat = (w[:, 0] < FLAT_M ** 2) & (w[:, 1] > 4 * w[:, 0]) & (w[:, 1] > (WIDE_M * cell) ** 2)
     return v[flat, :, 0]
 
@@ -114,10 +193,24 @@ def held(normals):
     return max(0.0, float(w[0] / w[1])), math.atan2(v[1, 0], v[0, 0])
 
 
+def _level_scan(xyz, rot):
+    """Filter and rotate before allocating the surface grid."""
+    keep = np.flatnonzero(np.einsum("ij,ij->i", xyz, xyz) > NEAR_M ** 2)
+    # Gather one axis at a time in the product dtype. A float64 rotation
+    # then needs no extra cast of the whole filtered float32 scan.
+    matrix = np.asarray(rot)
+    points = np.empty((3, len(keep)), dtype=np.result_type(matrix, xyz))
+    x, y, z = xyz.T
+    points[0] = x[keep]
+    points[1] = y[keep]
+    points[2] = z[keep]
+    del keep  # Release the indices before allocating the rotated coordinates.
+    return (matrix @ points).T
+
+
 def scan_faces(xyz, rot):
     """Normals in Point-LIO's frame, without the wearer."""
-    far = xyz[np.einsum("ij,ij->i", xyz, xyz) > NEAR_M ** 2]
-    return faces(far @ np.asarray(rot).T)
+    return _faces(_level_scan(xyz, rot), CELL, LEAST, overwrite_input=True)
 
 
 def scan_held(xyz, rot):
@@ -238,9 +331,9 @@ class _HeightTrack:
 
     maxlen = 1800  # 1 Hz
 
-    def __init__(self):
+    def __init__(self, width=9):
         # t, xyz, local up, published height, continuous-run start
-        self._data = np.empty((2*self.maxlen, 9), dtype=np.float64)
+        self._data = np.empty((2*self.maxlen, width), dtype=np.float64)
         self._count = 0
 
     def __len__(self):
@@ -261,6 +354,71 @@ class _HeightTrack:
 
     def clear(self):
         self._count = 0
+
+
+class OpenRevisit:
+    """Diagnostic only: compare open-space revisits in one raw LIO frame.
+
+    A similar ceiling on another floor is not a height reference. Both
+    visits must be close in raw 3D and agree on local up. Never return a
+    translation or use these observations to decide floor identity.
+    """
+
+    def __init__(self):
+        self.track = _HeightTrack(width=10)  # last column: horizontal path length
+        self.clear()
+
+    def clear(self):
+        self.track.clear()
+        self.check = HeightCheck()
+        self.last = None
+        self.distance = 0.
+
+    def add(self, t, point, up, height, eligible):
+        """Feed continuous poses, marking only open, vertically held views eligible.
+
+        Clear on a lift, a lost pose or a frame change. Return a fresh log
+        observation (age, two projected rises, discrepancy, warning) or None.
+        """
+        if (not all(map(math.isfinite, (t, *point, *up, height)))
+                or not math.isclose(math.hypot(*up), 1., abs_tol=1e-5)):
+            self.clear()
+            return
+        if self.last is not None:
+            stamp, previous, z = self.last
+            if not 0 < t-stamp < .4 or abs(height-z) > .55 or math.dist(point, previous) > 2:
+                self.clear()
+            else:
+                self.distance += math.hypot(point[0]-previous[0], point[1]-previous[1])
+        if self.last is None:
+            self.start = self.due = t
+        self.last = t, tuple(point), height
+        if t < self.due:
+            return
+        self.due += 1.
+        if not eligible:
+            self.check.votes.clear()
+            return
+
+        rows = self.track.rows
+        lo = rows[:, 0].searchsorted(t-1800)
+        hi = rows[:, 0].searchsorted(t-30, side="right")
+        past = rows[lo:hi]
+        check = self.check
+        check.observation = None
+        if len(past) and self.distance >= 40:
+            delta = np.asarray(point) - past[:, 1:4]
+            dist2 = np.einsum("ij,ij->i", delta, delta)
+            j = int(dist2.argmin())
+            # Don't substitute a more distant point when the closest one
+            # lacks travel. HeightCheck applies the 3 m, 0.4 m and 2° limits.
+            if self.distance - past[j, 9] >= 40:
+                check.observe(t, point, np.asarray(up), height, past[j], delta[j], False)
+        self.track.append((t, *point, *up, height, self.start, self.distance))
+        if check.observation is None:
+            check.votes.clear()
+            return
+        return (*check.observation, int(check.conflict))
 
 
 class ReturnHeight:

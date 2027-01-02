@@ -8,9 +8,10 @@ import math
 
 import numpy as np
 
-from tunnel import (Motion, ReturnHeight, StopTrial, Tunnel, _cell_groups, _peak,
-                    _project_scan, _scan_basis, _shift, _spread_support, _texture,
-                    faces, held, scan_held)
+from tunnel import (FLAT_M, WIDE_M, Motion, OpenRevisit, ReturnHeight, StopTrial, Tunnel,
+                    _cell_groups, _level_scan, _peak, _plane_candidates, _project_scan, _scan_basis,
+                    _shift, _spread_support, _texture,
+                    faces, held, scan_faces, scan_held)
 
 
 def wall(rng, a, b, z0, z1, n):
@@ -63,6 +64,93 @@ def test_cell_groups_match_sorted_coordinates_across_dense_and_sparse_scans():
             np.testing.assert_array_equal(actual, counts)
 
 
+def test_cell_groups_floor_either_side_of_signed_grid_boundaries():
+    for dtype in (np.float32, np.float64):
+        edge = np.arange(-4, 5, dtype=dtype)
+        x = np.column_stack((np.nextafter(edge, dtype(-np.inf)), edge,
+                             np.nextafter(edge, dtype(np.inf)))).ravel()
+        xyz = np.column_stack((x, x[::-1], np.roll(x, 1)))
+        for cell in (1., .5, 1.5):
+            coords = np.floor(xyz / cell).astype(np.int64)
+            _, labels, sizes = np.unique(coords, axis=0, return_inverse=True, return_counts=True)
+            actual, counts = _cell_groups(xyz, cell)
+            np.testing.assert_array_equal(actual, labels.reshape(-1))
+            np.testing.assert_array_equal(counts, sizes)
+
+
+def test_dense_grid_offsets_do_not_change_read_only_scan_coordinates():
+    rng = np.random.default_rng(246)
+    for dtype in (np.float32, np.float64, np.int64):
+        xyz = np.asfortranarray(rng.integers(-4, 4, (2048, 3)), dtype=dtype)
+        xyz.setflags(write=False)
+        before = xyz.copy()
+        _, labels, sizes = np.unique(before, axis=0, return_inverse=True, return_counts=True)
+        actual, counts = _cell_groups(xyz, 1.)
+        np.testing.assert_array_equal(actual, labels.reshape(-1))
+        np.testing.assert_array_equal(counts, sizes)
+        np.testing.assert_array_equal(xyz, before)
+
+
+def test_dense_grid_linear_offset_handles_large_signed_origins():
+    # A compact grid can be far enough from zero that x*ny*nz alone
+    # would overflow int64. The 256-cell step is exact even at 2**60.
+    rng = np.random.default_rng(307)
+    local = rng.integers([0, -16, -4], [2, 16, 4], (6000, 3))
+    local[:, 0] *= 256
+    local[:2] = [[0, -16, -4], [256, 15, 3]]
+    _, expected, counts = np.unique(local, axis=0, return_inverse=True, return_counts=True)
+    for base in (2**40, 2**40 + 1, 2**60):
+        for origin in (base, -base):
+            xyz = (local + [origin, 0, 0]).astype(np.float64)
+            xyz.setflags(write=False)
+            inv, actual = _cell_groups(xyz, 1.)
+            np.testing.assert_array_equal(inv, expected.reshape(-1))
+            np.testing.assert_array_equal(actual, counts)
+
+
+def test_dense_grid_labels_and_counts_cross_the_16_bit_limit():
+    # The grid can hold more than 65536 distinct cells, and one cell
+    # can have more than 65536 returns. Neither value may wrap.
+    n = 65537
+    points = np.zeros((2*n, 3))
+    points[:n, 0] = np.arange(n)[::-1]
+    points[n:, 0] = n-1
+    # Check distinct labels first, then a high count on the same grid.
+    labels, counts = _cell_groups(points[:n], 1.)
+    np.testing.assert_array_equal(labels, np.arange(n)[::-1])
+    assert len(counts) == n and np.all(counts == 1)
+    labels, counts = _cell_groups(points, 1.)
+    assert labels.dtype == np.intp
+    np.testing.assert_array_equal(labels[:n], np.arange(n)[::-1])
+    assert np.all(labels[n:] == n-1)
+    assert len(counts) == n and np.all(counts[:-1] == 1) and counts[-1] == n+1
+
+
+def test_dense_grid_preserves_holes_and_repeated_returns():
+    # Six cells spanned, three occupied. Vary the number of returns
+    # without moving either edge of the grid.
+    x = np.array([2., -3., 0., 2., -3., 0., 2.])
+    for n in (5, 6, 7):
+        points = np.column_stack((x[:n], np.zeros((n, 2))))
+        labels, counts = _cell_groups(points, 1.)
+        np.testing.assert_array_equal(labels, [2, 0, 1, 2, 0, 1, 2][:n])
+        np.testing.assert_array_equal(counts, [2, 1 + int(n >= 6), 2 + int(n == 7)])
+
+
+def test_wide_hall_cell_labels_agree_across_the_table_size_limit():
+    rng = np.random.default_rng(70)
+    # 128 x 128 x 8 cells, including empty rows and repeated returns.
+    xyz = rng.uniform([-64., -64., -4.], [64., 64., 4.], (12000, 3))
+    xyz[:2] = [[-64., -64., -4.], [63., 63., 3.]]
+    for points in (xyz, xyz[:10000], np.vstack([xyz, [64., 63., 3.]])):
+        inv, counts = _cell_groups(points, 1.)
+        cells, expected, sizes = np.unique(np.floor(points), axis=0,
+                                          return_inverse=True, return_counts=True)
+        np.testing.assert_array_equal(inv, expected.reshape(-1))
+        np.testing.assert_array_equal(counts, sizes)
+        np.testing.assert_array_equal(cells[inv], np.floor(points))
+
+
 def test_sparse_outlier_cannot_change_the_normals_of_a_dense_scan():
     # A single distant return forces sparse grouping but isn't a surface.
     # Adding it must not change the order or weight of existing normals.
@@ -73,6 +161,71 @@ def test_sparse_outlier_cannot_change_the_normals_of_a_dense_scan():
         actual = faces(np.vstack([points, [1000., -1000., 200.]]))
         np.testing.assert_array_equal(actual, expected)
         assert held(actual) == held(expected)
+
+
+def test_faces_preserve_cell_order_when_sparse_cells_are_skipped():
+    # Four corners span a plane but fall just short of the point threshold.
+    corners = np.array([[.1, .1, .5], [.1, .9, .5], [.9, .1, .5], [.9, .9, .5]])
+    floor5 = np.vstack((corners, [.5, .5, .5]))
+    wall6 = np.vstack((floor5, [.2, .2, .5]))[:, ::-1]
+    points = np.vstack((wall6 + [3., 0., 0.], corners, floor5 + [1., 0., 0.],
+                        corners + [2., 0., 0.]))
+    np.testing.assert_allclose(np.abs(faces(points)), [[0., 0., 1.], [1., 0., 0.]], atol=1e-12)
+    np.testing.assert_allclose(np.abs(faces(points, least=6)), [[1., 0., 0.]], atol=1e-12)
+    assert faces(points, least=7).shape == (0, 3)
+
+
+def test_faces_use_each_cells_population_at_the_width_cutoff():
+    # Each plane has 0.16 total squared deviation on each in-plane axis.
+    # Dividing by 15 passes the width cutoff; dividing by 17 fails it.
+    corners = np.array([[.3, .3, .5], [.3, .7, .5], [.7, .3, .5], [.7, .7, .5]])
+    groups = []
+    for i, n in enumerate((15, 4, 17, 7)):
+        points = np.vstack((corners, np.full((n - 4, 3), .5)))
+        groups.append((points[:, ::-1] if i == 3 else points) + [i, 0., 0.])
+    cloud = np.vstack(groups)[::-1]
+    cloud.setflags(write=False)
+    np.testing.assert_allclose(np.abs(faces(cloud)), [[0., 0., 1.], [1., 0., 0.]], atol=1e-12)
+
+
+def test_faces_prefilter_leaves_borderline_cells_to_the_solver():
+    flat, wide = FLAT_M**2, WIDE_M**2
+    spectra = np.array([
+        [flat/10, wide*2, .08],                   # flat and wide
+        [flat*2, wide*2, .08],                    # too thick
+        [flat/10, wide/2, .08],                   # too narrow
+        [np.nextafter(flat, 0.), wide*2, .08],
+        [np.nextafter(flat, 1.), wide*2, .08],
+        [flat/10, np.nextafter(wide, 0.), .08],
+        [flat/10, np.nextafter(wide, 1.), .08],
+    ])
+    rng = np.random.default_rng(265)
+    for _ in range(16):
+        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        cov = (q * spectra[:, None, :]) @ q.T
+        np.testing.assert_array_equal(_plane_candidates(cov, 1.),
+                                      [True, False, False, True, True, True, True])
+
+
+def test_faces_prefilter_matches_individual_cells_in_order():
+    # Each small call takes the direct path. The full batch is large
+    # enough to prefilter, with thick and narrow cells between planes.
+    rng = np.random.default_rng(266)
+    for cell in (.25, .5, 1., 2.):
+        groups = []
+        for i in range(72):
+            points = rng.uniform(.05, .95, (32, 3))
+            if i % 3 == 0:
+                points[:, i % 2] = .5
+            elif i % 3 == 1:
+                points[:, :2] *= .01
+            groups.append((points + [i, 0., 0.]) * cell)
+        expected = np.vstack([faces(group, cell) for group in groups])
+        assert 0 < len(expected) < len(groups)
+        np.testing.assert_array_equal(faces(np.vstack(groups), cell), expected)
+
+    thick = np.array([[x, y, z] for x in (.2, .8) for y in (.2, .8) for z in (.2, .8)])
+    assert faces(np.vstack([thick + [i, 0., 0.] for i in range(64)])).shape == (0, 3)
 
 
 def test_a_tunnel_holds_the_pose_across_and_not_along():
@@ -120,6 +273,80 @@ def test_the_wearer_himself_is_not_a_wall():
     body = np.column_stack([rng.normal(0.0, 0.003, 2000) + 0.3, rng.uniform(-0.2, 0.2, 2000), rng.uniform(-0.3, 0.1, 2000)])
     ratio, _ = scan_held(np.vstack([tunnel(rng), body]), LEVEL)   # a flat of him 0.3 m off, facing along the tunnel
     assert ratio < 0.02, ratio
+
+
+def test_level_scan_filters_before_promotion_and_keeps_axis_order():
+    c, s = math.cos(.31), math.sin(.31)
+    rotation = ((c, 0., s), (0., 1., 0.), (-s, 0., c))
+    for dtype in (np.float32, np.float64):
+        # In float32 the small y component can round away at the cutoff.
+        xyz = np.array([[.5, 0., 0.], [.5, .00005, 0.], [1., 2., -3.],
+                        [-.5, 0., 0.], [.3, -.4, .1], [-2., .5, 3.]], dtype=dtype)
+        for points in (xyz, np.asfortranarray(xyz), xyz[::-1], xyz[:1], xyz[:0]):
+            points.setflags(write=False)
+            keep = np.flatnonzero(np.einsum("ij,ij->i", points, points) > .5**2)
+            selected = np.stack([axis[keep] for axis in points.T])
+            for rot in (rotation, np.asarray(rotation, np.float32)):
+                expected = (np.asarray(rot) @ selected).T
+                actual = _level_scan(points, rot)
+                assert actual.dtype == expected.dtype and actual.flags.f_contiguous
+                np.testing.assert_array_equal(actual, expected)
+
+
+def test_tilted_plane_preserves_all_cross_terms_before_squaring():
+    # All three cross terms are nonzero, so squaring any axis too early changes the normal.
+    x, y = np.meshgrid(np.linspace(.15, .85, 9), np.linspace(.2, .8, 9))
+    y += .2 * (x - .5)
+    z = .5 + .4 * (x - .5) - .3 * (y - .5)
+    points = np.asfortranarray(np.column_stack((x.ravel(), y.ravel(), z.ravel())) + 1.)
+    original = points.copy()
+    expected = np.array([-.4, .3, 1.])
+    expected /= np.linalg.norm(expected)
+    for normals in (faces(points), scan_faces(points, np.eye(3))):
+        assert normals.shape == (1, 3)
+        np.testing.assert_allclose(abs(normals[0] @ expected), 1., rtol=0., atol=1e-12)
+    np.testing.assert_array_equal(points, original)
+
+
+def test_centering_only_reuses_private_rotated_coordinates():
+    rng = np.random.default_rng(303)
+    cloud = rng.uniform(1., 4., (512, 3))
+    cloud[:, 2] = 1.25
+    for sparse in (False, True):
+        if sparse:
+            cloud[0] = (-500., 250., 40.)
+        for dtype in (np.float32, np.float64):
+            xyz = cloud.astype(dtype)
+            for data in (xyz, np.asfortranarray(xyz), xyz[::-2]):
+                original = data.copy()
+                for writable in (True, False):
+                    points = data.view()
+                    points.setflags(write=writable)
+                    expected = faces(points)
+                    assert len(expected) > 0
+                    np.testing.assert_array_equal(points, original)
+                    for rot in (np.eye(3, dtype=dtype), np.eye(3)):
+                        np.testing.assert_array_equal(scan_faces(points, rot), expected)
+                        np.testing.assert_array_equal(points, original)
+
+
+def test_scan_faces_keeps_the_range_cutoff_and_rotation_across_layouts():
+    # The boundary points alone would form a plane in the first cell.
+    near = np.tile([[.5, 0., 0.], [0., .5, 0.], [0., 0., .5]], (4, 1))
+    assert len(faces(near)) == 1
+    for points in (near, near[:0]):
+        assert scan_faces(points, LEVEL).shape == (0, 3)
+
+    xyz = np.vstack((near, room(np.random.default_rng(87))))
+    c, s = math.cos(.31), math.sin(.31)
+    rotation = ((c, 0., s), (0., 1., 0.), (-s, 0., c))
+    for data in (xyz, np.asfortranarray(xyz, dtype=np.float32), xyz[::-2]):
+        far = data[np.einsum("ij,ij->i", data, data) > .5**2]
+        expected = faces(far @ np.asarray(rotation).T)
+        actual = scan_faces(data, rotation)
+        assert actual.shape == expected.shape and len(actual) > 10
+        # Eigenvector sign is arbitrary across linear algebra libraries.
+        np.testing.assert_allclose(np.abs((actual * expected).sum(axis=1)), 1., rtol=0., atol=1e-12)
 
 
 def test_in_under_and_out_over_by_the_median_of_five():
@@ -914,6 +1141,49 @@ def test_slow_height_warning_and_recovery_do_not_steer_the_map():
                     assert not h.check.conflict, (out, back, i)
                 elif 150 <= i <= 210:
                     assert h.check.conflict, (out, back, i)
+
+
+def _open_trip(*, outward=True, returning=True, turn=25, rise=0., interruption=None):
+    detector = OpenRevisit()
+    rows = []
+    for k in range(4*turn+1):
+        t = k/2
+        back = t > turn
+        x = min(t, 2*turn-t)
+        height = -.02*t
+        if t == turn:
+            if interruption == "restart":
+                detector.clear()
+            if interruption == "missing":
+                detector.add(t, (x, 0., float("nan")), (0., 0., 1.), height, False)
+        if interruption == "jump" and back:
+            height -= .7
+        for sub in range(2):
+            if interruption == "gap" and t == turn:
+                continue
+            dt = sub*.25
+            z = rise*min(1.,max(0.,(t+dt-turn)/10))
+            point = (x+(-dt if back or t==turn else dt), 0., z)
+            got = detector.add(t+dt, point, (0.,0.,1.), height+z, returning if back else outward)
+            if got is not None:
+                rows.append(got)
+    return rows
+
+
+def test_open_revisit_reports_a_sustained_discrepancy_only_on_distinct_matches():
+    rows = _open_trip()
+    assert len(rows) == 6
+    assert [row[-1] for row in rows] == [0, 0, 1, 1, 1, 1]
+    np.testing.assert_allclose(rows[-1], (50., 0., 0., -1., 1))
+    assert not _open_trip(turn=19)  # time alone cannot replace 40 m of travel
+    assert not _open_trip(outward=False)
+    assert not _open_trip(returning=False)
+    assert not _open_trip(rise=3.)  # same horizontal path on another floor
+
+
+def test_open_revisit_resets_across_tracking_and_height_discontinuities():
+    for cause in ("gap", "restart", "jump", "missing"):
+        assert not _open_trip(interruption=cause), cause
 
 
 def test_slow_height_warning_rejects_stops_repeats_and_ambiguous_evidence():

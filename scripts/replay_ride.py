@@ -15,22 +15,26 @@ def replay(path, car_max_m=3.5):
     """Returns (seconds recorded, events now, events then); an event is (t, kind, value)."""
     det = RideDetector(car_max_m=car_max_m)
     now, then, t = [], [], 0.0
-    for line in open(path, errors="replace"):
-        kind, _, rest = line.strip().partition(",")
-        f = rest.split(",")
-        try:
-            t = float(f[0])
-            if kind == "i" and len(f) == 7:
-                for ev in det.add_imu(t, *map(float, f[1:])):
-                    now.append((t,) + ev)
-            elif kind == "o" and len(f) >= 4:
-                det.add_pose(t, float(f[1]), float(f[2]), float(f[3]))
-            elif kind == "s" and len(f) == 2:
-                det.add_scan(t, float(f[1]))
-            elif kind == "e" and len(f) == 3:
-                then.append((t, f[1], f[2]))
-        except ValueError:
-            continue  # a line cut short when the power went
+    with open(path, errors="replace") as stream:
+        for line in stream:
+            fields = line.strip().split(",")
+            if len(fields) < 2:
+                continue
+            kind = fields[0]
+            try:
+                t = float(fields[1])
+                if kind == "i" and len(fields) == 8:
+                    for ev in det.add_imu(t, float(fields[2]), float(fields[3]), float(fields[4]),
+                                          float(fields[5]), float(fields[6]), float(fields[7])):
+                        now.append((t,) + ev)
+                elif kind == "o" and len(fields) >= 5:
+                    det.add_pose(t, float(fields[2]), float(fields[3]), float(fields[4]))
+                elif kind == "s" and len(fields) == 3:
+                    det.add_scan(t, float(fields[2]))
+                elif kind == "e" and len(fields) == 4:
+                    then.append((t, fields[2], fields[3]))
+            except ValueError:
+                continue  # a line cut short when the power went
     return t, now, then
 
 
